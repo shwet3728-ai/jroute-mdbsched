@@ -1,0 +1,1127 @@
+                                                                    BOOST: Concurrent Access to Host Memory
+                                                                      and HBM to Accelerate LLM Inference
+                                                   Anish Saxena†                              Jae Hyung Ju†                           Hritvik Taneja                         Po-An Tsai
+                                                      Georgia Tech                              Georgia Tech                            Georgia Tech                       Nvidia Research
+                                                      Atlanta, USA                              Atlanta, USA                            Atlanta, USA                       Westford, USA
+
+                                                                          Aamer Jaleel                         Christos Kozyrakis                   Moinuddin Qureshi
+                                                                         Nvidia Research                    Nvidia Research & Stanford                    Georgia Tech
+                                                                         Westford, USA                           Santa Clara, USA                         Atlanta, USA
+                                         Abstract                                                                                 interconnect. Host memory bandwidth is lower than HBM band-
+
+
+
+
+arXiv:2609.13592v1 [cs.DC] 11 Sep 2026
+                                         GPU memory bandwidth and capacity limit throughput in large lan-                         width, but is often a significant fraction of it. For example, Nvidia’s
+                                         guage model (LLM) inference. The GPU memory system consists of                           Grace Hopper [16, 39] has host memory with approximately 9%
+                                         a primary tier of high-bandwidth memory (HBM) and a secondary                            to 11% of the HBM bandwidth depending on SKU. Therefore, the
+                                         tier of host memory connected via CPU-to-GPU interconnect. Cur-                          overall memory bandwidth of a system that utilizes both HBM and
+                                         rent serving systems treat the tiers hierarchically: they serve exclu-                   host memory is approximately 1.1x that of an HBM-only system.
+                                         sively from HBM when data fits, and otherwise prefetch data from                            Ideally, the system should exploit the combined bandwidth of
+                                         host memory to HBM before use. In both cases, the host memory                            both tiers, improving the Time-Per-Output-Token (TPOT) by up to
+                                         bandwidth is never well utilized. Prefetching expands capacity by                        1.1x. The host tier also adds capacity to batch more requests and
+                                         utilizing host memory, but consumes HBM bandwidth for writes, re-                        raise system throughput. For instance, if a system uses 20% of the
+                                         ducing the bandwidth available for demand loads. We observe that                         HBM capacity to store KV cache, then 10% additional capacity from
+                                         fully utilizing both host and HBM bandwidth requires each wave                           the host tier increases the KV space by 50%, allowing up to 1.5x
+                                         of GPU threadblocks to access both tiers concurrently and in pro-                        more concurrent requests and up to 1.5x higher throughput.
+                                         portion to their bandwidth ratio. Existing bandwidth-proportional                           Existing systems do not fully utilize the available memory band-
+                                         placement strategies fail to provide concurrency because they are                        width and capacity. Fig. 1-(a) shows that when HBM capacity is
+                                         not aware of GPU waves, and the large 2MB GPU page size.                                 sufficient to hold the model weights and KV cache, data is served
+                                            This paper presents BOOST, the first runtime system that pro-                         exclusively from HBM, leaving host memory idle. When the work-
+                                         vides concurrent and proportional access to both GPU memory tiers,                       ing set exceeds HBM capacity, as Fig. 1-(b) shows, current sys-
+                                         extracting the combined bandwidth of host memory and HBM for                             tems [9, 65] place a portion of the data in the host memory and
+                                         LLM inference without kernel changes. The key insight in BOOST is                        migrate (prefetch) the data from host memory to HBM before use.
+                                         to use kernel access patterns to make page allocation and runtime                        However, migrating data from the host to HBM consumes HBM
+                                         data management wave-aware. For static model weights, BOOST                              write bandwidth, reducing the available HBM read bandwidth that
+                                         applies modulo-based page placement that eliminates access-ratio                         serve GPU demand loads. Even an ideal prefetcher that fully over-
+                                         variance; for dynamically provisioned attention key-value (KV)                           laps migration delivers less read bandwidth than HBM alone, be-
+                                         pairs, it makes the free KV page pool wave-aware. We integrate                           cause every prefetching incurs HBM writes. The fundamental prob-
+                                         BOOST into vLLM and evaluate on a Grace Hopper system. At iso-                           lem is that current systems treat the two tiers as a hierarchy rather
+                                         batch size, BOOST improves Time-per-Output-Token (TPOT) by                               than peers, and data is directly served only from HBM.
+                                         4.3% over HBM-only serving, whereas prefetching degrades TPOT                               To fully extract system-wide memory bandwidth, data accesses
+                                         by 6%. In high-throughput serving, BOOST improves throughput                             must satisfy two properties: concurrency and proportionality. The
+                                         by 31% on average, outperforming prefetching by 15%.                                     first property dictates that accesses must concurrently go to both
+                                                                                                                                  tiers, even over short timescales. The second property dictates that
+                                                                                                                                  accesses be split proportionally to the bandwidth ratio of each
+                                         1    Introduction                                                                        tier. For example, if host memory has 10% of HBM bandwidth, it
+                                         The memory system of the GPU determines the processing speed                             should receive 10x fewer accesses than HBM. We note that violating
+                                         of modern Large Language Models (LLMs) [2, 7, 33, 69]. The de-                           the second property can cause slowdown compared to HBM-only
+                                         code phase of LLM inference is autoregressive, where hundreds                            serving. For example, if more than a proportional share of accesses
+                                         of gigabytes of model weights and attention key-value (KV) pairs                         go to host memory, the system would become bottlenecked by host
+                                         are fetched from GPU memory at every iteration, making LLM                               bandwidth while HBM bandwidth remains underutilized.
+                                         decoding limited by memory bandwidth, and often capacity.                                   Prior works on heterogeneous GPU memory [3, 4, 11] achieve
+                                            The GPU memory system consists of two tiers. The first tier                           proportionality by randomly assigning pages across tiers in propor-
+                                         is High-Bandwidth Memory (HBM), the primary tier for serving                             tion to their bandwidth ratio. Developed a decade ago for 4KB pages,
+                                         memory requests. The second tier is host memory located at the                           these schemes obtained concurrency implicitly: a wave touched
+                                         CPU and connected to the GPU via a coherent CPU-to-GPU (C2G)                             thousands of pages, so a proportional share reached the host tier
+                                                                                                                                  within every wave. Modern GPUs use 2MB pages to limit TLB
+                                         † Equal contribution. Anish and Jae can be reached at {asaxena317,jhju}@gatech.edu
+
+                                                                                                                              1
+                                                    Anish Saxena† , Jae Hyung Ju† , Hritvik Taneja, Po-An Tsai, Aamer Jaleel, Christos Kozyrakis, and Moinuddin Qureshi
+
+
+          SMs                          SMs                               SMs                           Modulo-based        Dynamic KV head       CTA-level wave-
+                                                                                                      page placement        chunk mapping          awareness
+                                       Prefetch     C2G                               C2G
+                                                                                                In HBM                       …          …
+   HBM                          HBM                               HBM                           Remote
+            CPU Memory                     CPU Memory                         CPU Memory          tier                      Req KV
+  Effective BW = !"#            Effective BW < HBM            Effective BW = HBM + C2G                   Virt. Pages                                   CTA wave
+                                                                                                         (Alloc time)       KV pool (runtime)         (execution)
+  (a) HBM-only serving            (b) Prefetching             (c) Goal: CAP Accesses                                (d) Our Solution: BOOST
+
+Figure 1: (a) LLM serving systems use HBM exclusively, leaving host CPU memory idle. (b) To improve serving capacity, current
+systems migrate (prefetch) data, degrading HBM demand bandwidth. (c) Our goal is to perform concurrent and proportional
+(CAP) accesses at each wave to fully utilize system bandwidth. (d) BOOST facilitates CAP accesses by making page placement
+and runtime data management aware of CTA-level kernel data access patterns.
+
+pressure, so a wave touches only tens of pages, and random place-                  bandwidth ratios in multiples of 0.25. Thread specialization is in-
+ment that is proportional on average deviates widely within a wave,                effective because memory divergence prevents request coalescing.
+which underutilizes the host tier or, worse, stalls on it and idles the            Our second insight is to use CTA-level wave-awareness to guide data
+HBM. Our evaluations show that such a random page allocation                       management, enabling CAP for typical LLM kernels.
+policy does not benefit LLMs. Deployed serving systems, mean-                      Third, handling dynamic data. CTAs in attention kernels access
+while, use the host tier only through prefetching; serving inference               dynamically allocated KV cache. By default, the serving system
+directly from data placed across both tiers remains unexplored.                    adds and removes KV pages [30] from the pool of free KV pages
+   The goal of our work is to enable Concurrent and Proportional                   at runtime without being wave-aware. Over time, the dynamic
+(CAP) memory accesses to both tiers of the GPU memory system,                      allocation and freeing of KV pages make the mapping from vir-
+as shown in Fig. 1-(c). However, LLM serving systems are complex,                  tual address to CTAs near-random, which no static placement can
+with multiple abstraction layers between physical memory and the                   correct. Moreover, recent attention kernels [49, 61] dynamically
+runtime data accessed by kernels, which render page-to-data map-                   partition the KV cache of each request into chunks when mapping
+ping opaque to the kernel and complicate CAP accesses. Moreover,                   KV to CTAs. Because the chunk boundaries change over time, it is
+making low-level modifications to highly optimized kernels is both                 challenging to find a static data placement across tiers that achive
+intrusive and impractical, as some kernels are closed source [12].                 wave-awareness at CTA-level. Our third insight is that, despite the
+Ideally, we want to enable CAP without requiring kernel changes.                   dynamism, chunks often align with KV head and request bound-
+   In this paper, we present BOOST, the first runtime system that                  aries due to the inherit parallelism. By mapping certain KV head of
+enables CAP memory access, extracting the additive bandwidth                       selected requests to the host tier, we can approximately maintain
+of both host and HBM tier for LLM inference, without any kernel                    the desired memory ratio for attention kernels.
+modifications. BOOST distributes data to both memory tiers, thus                      We integrate BOOST into vLLM and evaluate three LLMs on
+also increasing the usable memory capacity to maximize system                      a Grace Hopper system with a host to HBM bandwidth ratio of
+throughput. The core idea behind BOOST is to leverage access                       10%. In iso-batch low-latency serving, BOOST improves TPOT by
+patterns in key LLM kernels to guide page placement and runtime                    4.3% over HBM-only serving, while prefetching degrades TPOT by
+data management, facilitating CAP transparently to the kernel                      6%. In high-throughput serving, BOOST improves throughput by
+(Fig. 1-(d)). BOOST overcomes three key challenges.                                31% on average: the added host capacity provides most of this gain,
+First, page placement. Each wave (set of concurrently executing                    and concurrent access contributes a further 4% that no capacity-
+threadblocks) accesses tens of megabytes of data, spanning only                    only mechanism provides. BOOST outperforms prefetching by 15%
+tens of 2MB pages, so random allocation varies the access ratio                    owing to its higher demand load bandwidth.
+across waves. We want deterministic access ratio to the two tiers                     Overall, our paper makes the following contributions:
+even with a few pages. We find that kernels that use static data, such                   • We make the key observation that performance of LLM
+as model weights, access virtually contiguous memory during its                            serving can be improved by exploiting the bandwidth of
+waves. Therefore, we propose Modulo-Based Page Placement (MPP):                            both HBM and host memory. To do so, we need Concurrent
+for an HBM-to-host bandwidth ratio of 𝐾, MPP allocates the first 𝐾                         and Proportional (CAP) accesses to both tiers. We show that
+pages to HBM and the (𝐾 + 1)𝑡ℎ page to host memory. MPP enables                            prior placement schemes provide proportionality but lose
+CAP for static data even with a few 2MB pages.                                             concurrency when GPUs moved from 4KB to 2MB pages.
+Second, granularity. Kernel launch parameters (warps per thread-                         • We present BOOST, the first solution that enables CAP ac-
+block and total threadblocks) vary significantly. We could guide                           cesses for LLM serving through wave-aware modulo page
+MPP using data access patterns at the thread, warp, or thread-                             placement for static model weights and wave-aware run-
+block level (also known as cooperative thread arrays, or CTAs). Our                        time management for dynamic data, without kernel changes.
+characterization on GH200 GPU reveals that CTA size shows little                         • We show that BOOST provides a 4.3% TPOT improvement
+variance (4 or 8 warps) but warp specialization (different warps in a                      at iso-batch and a 31% average throughput speedup over
+CTA access different tiers) is too coarse: 4-warp CTAs only support                        HBM-only serving (with 4% owing to concurrent accesses
+                                                                                           to both tiers), outperforming prefetching by 15%.
+                                                                               2
+BOOST : Concurrent Access to Host Memory and HBM to Accelerate LLM Inference
+
+
+2 Background and Motivation                                                        2.4    Requirements for Additive Bandwidth
+2.1 Large Language Model Inference                                                 To fully utilize the HBM+C2G bandwidth (1 +𝛼), accesses from SMs
+                                                                                   must satisfy two properties. Proportionality requires that 𝛼 ratio of
+Large language models (LLMs) dominate modern GPU workloads.
+                                                                                   accesses reach host relative to HBM [3, 11]. Concurrency, a property
+The decode phase generates tokens autoregressively and reloads the
+                                                                                   we identify in this work, requires that the accesses within every
+model weights every iteration, so it dominates end-to-end latency,
+                                                                                   wave reach both tiers in proportion. We show that violating either
+increasingly so for reasoning models [36]. Decoding is memory
+                                                                                   property impedes performance. Existing schemes which use host
+bandwidth-bound: attention and MLP kernels for dense LLMs, and
+                                                                                   tier are either migration-based that move data to HBM before use,
+expert kernels for Mixture-of-Experts (MoE) models, repeatedly
+                                                                                   or placement-based that serve data from the tier where it resides.
+fetch the KV cache and model weights. DeepSeek R1 [19], for in-
+stance, holds 670GB of weights, and its KV cache adds 1GB per
+user at 32K context. Serving systems [15, 17, 31, 41, 68] layer ker-
+                                                                                   2.5    Page Migration Schemes
+nel and scheduling optimizations [5, 30, 49, 61] between a kernel                  Migration-based schemes stage data from the host tier in HBM
+and its demand loads, so the memory system observes complex ac-                    before the SMs consume it, in two forms: prefetching in serving
+cess patterns. We target the bandwidth-bound decode phase under                    systems, and fault-driven migration in CUDA unified memory.
+prefill-decode (PD) disaggregation [69], in both low-latency (mini-                Prefetching. When the model and KV cache exceed HBM capacity,
+mizing TPOT) and high-throughput (maximizing TPS) serving; the                     serving systems offload data to host memory and prefetch it to
+latter is also capacity-bound.                                                     HBM before use [9, 24, 43, 55, 65]. Prefetching enables larger work-
+                                                                                   loads to fit in the system but degrades demand bandwidth. Each
+2.2    Kernel Execution on GPUs                                                    byte read from host memory incurs a write to HBM, consuming
+GPUs execute kernels using a hierarchical scheduling model that                    bandwidth on the HBM interface. The writes to HBM are recurrent,
+maps computation to the streaming multiprocessors (SMs). The                       as the offloaded data exceeds the HBM staging buffer capacity, so
+kernel is divided into many threadblocks (also known as coopera-                   staged bytes are evicted after use and fetched again at the next
+tive thread arrays, or CTAs), depending on problem size. Each CTA                  decode iteration. The writes reduce effective demand bandwidth
+comprises several warps of 32 threads. The GPU scheduler assigns                   from the ideal (1 + 𝛼) to (1 − 𝛼); even an ideal prefetcher that fully
+multiple CTAs to SMs depending on available resources (register                    overlaps migration with computation cannot exceed this bound.
+files, shared memory, and warps), and once assigned, a CTA occu-                   In contrast, concurrently loading from both tiers attains (1 + 𝛼)
+pies SM resources until it completes execution. Within each active                 demand bandwidth, a (1+𝛼)/(1−𝛼) advantage over any prefetcher.
+threadblock, the SM can dynamically schedule warps in and out of                   At 𝛼 = 10%, this benefit is 22%, and grows with increasing 𝛼 (§6.1).
+execution based on their readiness. LLM kernels can launch thou-                   Impact of Prefetching on Demand Bandwidth. Fig. 3 shows the
+sands of threadblocks, and typically, hundreds of threadblocks are                 system bandwidth utilization for Llama-3.3 70B running on a Grace
+active at each cycle. We refer to the set of active threadblocks across            Hopper system using vLLM [55] (evaluation details in §5). The
+all SMs in the GPU as a wave.                                                      serving system offloads one out of every 𝐾 layers and prefetches it
+                                                                                   asynchronously before use, where 1/𝐾 approximates the bandwidth
+2.3    GPUs with Heterogeneous Memory Systems                                      ratio required to hide the migration latency from the host tier to
+GPU memory systems are heterogeneous, comprising two memory                        HBM. Prefetching to HBM leads to two problems: (i) the migration
+tiers: the primary local memory (typically HBM) and a secondary                    degrades the HBM read bandwidth available for demand accesses
+host memory tier accessible through CPU-to-GPU (C2G) intercon-                     (by 211GB/s in Fig. 3-left), and (ii) staging requires a buffer in HBM,
+nect [21]. As shown in Fig. 2, GPUs have access to CPU memory                      marginally reducing usable capacity. To maximize performance,
+through cache-coherent C2G links with load-store semantics. How-                   a system must launch demand accesses (not prefetches) to both
+ever, the secondary tier provides only a fraction of HBM’s band-                   memory tiers, rendering data migrations unnecessary.
+width. We define 𝛼 as the ratio of C2G read bandwidth to HBM
+bandwidth. In Nvidia’s Grace Hopper (GH200) system [16, 39], 𝛼
+ranges from 9% to 11% as C2G read bandwidth is 450GB/s and HBM                                                                     C2G Read
+                                                                                                                                               Prefetch
+bandwidth ranges between 4TB/s to 4.9TB/s depending on the SKU.                                                                                 Engine
+Unlike traditional PCIe-connected systems where one CPU drives                                                                     HBM Write
+
+multiple GPUs, we focus on tightly-coupled CPU-GPU systems                                                                         HBM Read
+like GH200 with a measured bandwidth ratio of 10% (§3 to §5). We                                                                               Demand
+                                                                                                                                                Loads
+further analyze future systems with different 𝛼 (§5.12 to §6.1).                                                                    GPU SM
+
+                                        C2G
+               Ld-St          SMs                        CPU
+              Access                                     Mem                       Figure 3: Left: Demand bandwidth to the SM in HBM-only
+               GPU           HBM         CPU                                       baseline and prefetching for Llama-3.3 70B on GH200, both at
+                                                                                   batch size of 10 (details in §5). Middle: Breakdown of system
+Figure 2: The GPU memory system connects HBM and host                              bandwidth utilization. Right: Lifecycle of offloaded data. The
+CPU memory (attached via C2G links) to the GPU in parallel.                        prefetch engine migrates data from the C2G tier to HBM
+                                                                                   before use, reducing demand bandwidth available to the SMs.
+                                                                               3
+                                                 Anish Saxena† , Jae Hyung Ju† , Hritvik Taneja, Po-An Tsai, Aamer Jaleel, Christos Kozyrakis, and Moinuddin Qureshi
+
+
+CUDA Unified Memory. CUDA performs automatic migration
+via cudaMallocManaged that moves pages on faults toward the                                                     10% of HBM BW
+accessing processor to optimize locality. Unfortunately, once the
+working set (model+KV state) exceeds HBM, such a demand-based
+migration demotes the HBM into a page cache which gets thrashed
+on every iteration, because each page access brings in the faulted
+page and evicts another page. This makes decoding effectively a
+sequential on-demand fetch of non-HBM-resident pages, degrading
+performance significantly—we measure a 5× throughput degrada-
+tion (evaluations in §5.7). The migrations also consume HBM write
+bandwidth similar to prefetching. Both migration schemes serve
+every byte from HBM and do not issue demand loads to the host
+tier, so they provide neither proportionality nor concurrency.                   Figure 4: Top: Bandwidth usage of random page placement
+                                                                                 (BAPP-R) over HBM-only accesses. BAPP-R incurs a 3.5%
+2.6    Page Placement Schemes                                                    lower usage while the ideal bandwidth improvement is 10.4%.
+                                                                                 Bottom: Bandwidth utilization of HBM and C2G links over
+Placement schemes instead treat the two tiers as peers, and data
+                                                                                 time for BAPP-R. The temporal variance in bandwidth uti-
+resides where it is placed while the SMs issue demand loads to both
+                                                                                 lization degrades system bandwidth utilization.
+tiers, so no migration occurs. Note that serving systems use the
+host tier only through prefetching (Fig. 3). No prior work applies                 CUDA does not expose bandwidth-aware allocation: cudaMalloc
+placement-based serving to LLM inference. We implement both                     allocates only on HBM, the Virtual Memory Management (VMM)
+schemes of this family and present its first characterization.                  API provides full manual control but no automatic bandwidth-aware
+Bandwidth-Aware Page Placement. Prior works on data man-                        algorithm, and NVIDIA recommends manually partitioning data us-
+agement for heterogeneous memory [3, 4, 11] aim to achieve pro-                 ing cudaMemSet APIs. We implement bandwidth-aware page place-
+portionality through driver-level bandwidth-aware page placement,               ment with the VMM API, but find that it degrades performance
+which distributes pages so a randomly selected 𝛼 fraction resides               compared to our Linux-API-based design (details in §4.4).
+in the host tier (BAPP-R). BAPP-R was developed a decade ago for                Linux Weighted Interleaving. The Linux kernel supports deter-
+GPUs that used small pages (e.g., 4KB) and obtained concurrency                 ministic weighted interleaving of pages across memory tiers via
+implicitly, because a wave typically accesses tens of megabytes and             the set_mempolicy() interface [28], which places pages across
+therefore touches thousands of 4KB pages. However, modern GPUs                  NUMA nodes proportionally to relative tier bandwidth, typically
+use 2MB pages to limit TLB pressure, and BAPP-R fails to achieve                for CPU workloads. The interleaving is agnostic to the consumer:
+concurrency even with bandwidth-proportional placement. No im-                  pages stripe across the address range with no knowledge of which
+plementation of BAPP-R exists for modern GPUs or systems, so we                 thread—or, on a GPU, which kernel or CTA—consumes which page.
+implement it ourselves. To characterize placement, we use a con-                The striping can cross kernel boundaries, so an individual kernel
+trolled microbenchmark: an add kernel that streams 1GB through                  may receive a host share above 𝛼, underutilizing HBM and incur-
+thousands of CTAs across several waves, emulating the access pat-               ring slowdown. Moreover, data a CTA reads over its lifetime need
+tern of LLM attention, expert, and MLP kernels (§3.2) with trivial              not align to 2MB pages—on the Llama-3.3 down-projection, one
+compute, so any bandwidth loss is attributable to placement alone.              page holds 73 of the 128 columns a CTA computes—so the footprint
+Impact of BAPP-R on Demand Bandwidth. Fig. 4 shows that                         of a CTA spans 1.75 pages, and when one page is host-resident,
+BAPP-R degrades demand bandwidth to SMs by 115GB/s (3.5%)                       the host loads stall the SM and delay its co-issued HBM loads. Fi-
+below the HBM-only baseline, against an ideal improvement of                    nally, striping is fixed at allocation and cannot maintain the 𝛼 ratio
+10.4%. We find that BAPP-R guarantees proportional access only on               for the KV pages that the serving system provisions and frees at
+average over the full kernel, not within each wave, which creates               runtime. As a result, weighted interleaving fails to improve system
+variable bandwidth ratios across waves. To illustrate, consider a               bandwidth utilization. Because no implementation exists for GPU
+biased coin with 𝑃 (heads) = 10%: across hundreds of flips roughly              memory, we implement it ourselves and evaluate it in §5.7.
+10% are heads, but windows of few tens of flips deviate significantly.
+BAPP-R behaves the same. Across the full kernel (hundreds of 2MB                 2.7     Goal of Our Work
+pages) the placement ratio is 10% ± 1.5% over 100 kernel instances);             Table 1 compares existing schemes and outlines their key limita-
+within a wave it varies far more, 10% ± 3.6% (over 2,000 waves). The             tions. No existing scheme provides per-wave concurrency or main-
+variance is asymmetrically harmful. Waves that over-access HBM                   tains the 𝛼 ratio for dynamic KV data. This work aims to extract the
+underutilize the C2G link, and, more critically, waves that over-                additive HBM+host bandwidth for LLM inference, in addition to
+access the host tier stall on its lower bandwidth and underutilize               scaling capacity. In our solution, all data accesses from SMs should
+HBM, degrading overall system bandwidth utilization. Reverting                   be demand loads concurrently to both tiers and in proportion to
+to 64KB pages does not work because the resulting TLB misses                     their bandwidth ratio, while performing no data migration at run-
+degrade HBM bandwidth below 1000GB/s, less than one-third of                     time, as prefetching consumes bandwidth. Ideally, we want to make
+its maximum bandwidth (not shown in figure). Deterministic page                  minimal changes, especially avoiding intrusive modifications to
+interleaving could fix this randomness-induced variance.                         performance-critical kernels in LLM serving systems.
+                                                                            4
+BOOST : Concurrent Access to Host Memory and HBM to Accelerate LLM Inference
+
+
+Table 1: Summary of comparisons of current and proposed
+
+                                                                                                        Threadblocks
+schemes. All schemes add host capacity but fail to provide
+per-wave concurrency and do not maintain the 𝛼 ratio for
+dynamic KV data. † No GPU/LLM implementation exists (§5).
+                                                                                                                       (a) Variable BW ratio
+                                                                                                Access to
+                                                                                                  HBM
+                                Migration                    Placement              Goal
+                                                                                                 Access to
+                         Prefetching cudaMalloc BAPP-R†      Weighted interleave†
+ Property                                                                                      remote mem
+                             [55]     Managed     [4]                [28]
+ Use host capacity          ✓             ✓          ✓                ✓              ✓                                      Waves (time)
+ Migration-free              ✗            ✗          ✓                ✓              ✓
+                                                                                                                        (b) CAP Accesses       (c)
+ Proportional accesses       ✗            ✗          ✓                ✓              ✓
+ Per-wave concurrency        ✗            ✗          ✗                ✗              ✓
+ Works for dyn. data         ✗            ✗          ✗                ✗              ✓
+                           HBM          HBM        Ratio            Access                     Figure 6: (a) Variable access ratio with BAPP-R. (b) Determin-
+ Key limitation                                                                      —
+                           writes     thrashing   variance         unaware                     istic access ratio with CAP accesses. (c) Add-kernel speedup
+                                                                                               at varying access ratios.
+3    Fully Utilizing System Memory Bandwidth
+To achieve our goal, we propose BOOST, a runtime system that
+                                                                                               3.1    Wave-aware Modulo Page Placement
+performs concurrent access to host memory and HBM to accelerate                                We could enable CAP by maintaining two pointers for HBM- and
+LLM serving. The core idea behind BOOST is to leverage access                                  host-resident data and editing the kernel. We implement this route
+patterns in LLM kernels to guide page placement and runtime                                    in a handwritten matmul kernel, which maps host memory with
+data management decisions. BOOST requires addressing three key                                 cudaHostRegister and fetches an 𝛼 fraction of weights from the
+questions. §3.1: Developing a page placement policy that allows                                host tier. The handwritten kernel gains 7.3%, 99% of the CAP bound,
+for concurrent data access without access ratio variance (Fig. 6-(a))                          so kernel editing extracts nearly the full benefit. However, two
+or kernel code changes. §3.2: Finding the correct granularity of                               properties of decode kernels make per-kernel editing impractical.
+access pattern at the kernel that guides decisions. §3.3: Handling                             The matmul path that dominates dense-decode runtime dispatches
+important LLM kernels (like attention) that access dynamically                                 to the closed-source cuBLAS library [12]. The open kernels are nu-
+provisioned data such as KV pairs.                                                             merous and specialized: vLLM ships 92 custom CUDA kernels [31],
+                                                                                               FlashAttention-3 compiles 401 forward-pass instantiations, and
+                           SMs
+                         CTA wave (SMs)               Placing data for                         CUTLASS generates its GEMM kernels from templates. A CAP
+                                                        concurrent                             edit recurs across every instantiation and forces re-autotuning af-
+                                        C2G           access to tiers?
+                                                                                               ter tile-level changes. Prior serving and memory systems adopt
+                                                      Access-pattern
+                     HBM                               granularity?
+                                                                                               transparency as a design goal [25], as does BOOST. Thus, our first
+                                CPU Memory
+                                                                                               challenge is performing CAP without kernel changes.
+                  Effective BW = HBM + C2G          Handling Dynamic
+                             Goal                    Data Kernels?
+                                                                                                  Page placement must be aware of the access pattern of each
+                                                                                               wave, which we term wave-awareness. Expert and MLP kernels
+                                                                                               use contiguous virtual memory for model weights and assign each
+Figure 5: Key questions in enabling concurrent and propor-                                     threadblock a virtually contiguous region. Each wave accesses tens
+tional memory access to fully utilize system bandwidth.                                        of megabytes, spanning tens of 2MB pages (§3.2). To hold an exact
+Concurrent and Proportional Access (CAP). We introduce the                                     ratio across these few pages, we use modulo-based page place-
+bandwidth-optimal access pattern ‘CAP’ (Fig. 6-(b)). CAP requires                              ment (MPP): for an HBM-to-host bandwidth ratio of 𝐾 = 1/𝛼,
+partitioning accesses such that exactly 𝛼/(1 +𝛼) of them are to host                           MPP allocates the first 𝐾 pages to HBM and the (𝐾+1)𝑡ℎ page to
+while 1/(1 + 𝛼) are to HBM to ensure bandwidth proportionality. If                             the host tier. For 𝛼 = 10%, MPP matches 𝛼 exactly with 11 pages.
+access ratio to host memory is higher than 𝛼, we might experience
+a slowdown. Moreover, CAP requires performing these accesses                                     Insight-1: Modulo-based page placement (MPP) maintains the
+concurrently. Thus, both memory tiers saturate at every wave, elim-                              exact bandwidth ratio at every threadblock wave, eliminating
+inating temporal variance to fully utilize system bandwidth.                                     the ratio variance of random placement (Table 1).
+   We first measure the gain that CAP accesses deliver when ker-
+nel code is freely editable. We handcraft the add kernel of §2.6 to                               To analyze MPP, we measure the execution time of the Llama-3.3
+perform CAP: the data resides in both tiers, a fixed subset of warps                           70B matmul kernel (fused_gate_up CUTLASS kernel [1]) across
+reads from the host tier, and the remaining warps read from HBM                                batch sizes. Fig. 7 plots the average, minimum, and maximum
+(writes stay HBM-local). Fig. 6-(c) sweeps the host share of accesses.                         speedup of MPP and BAPP-R on GH200 (§5) over 20 runs, with a
+The speedup peaks at 7.4% at a host share of 8.3%, the measured                                portion of data now in the host tier. MPP outperforms BAPP-R with
+optimum near the proportional share 𝛼/(1 + 𝛼) = 9.1%, and incurs                               practically no variance, whereas BAPP-R varies widely and slows
+6.7% slowdown host ratio considerably exceeds proportional share.                              execution on average in every case (up to 25%). The average MPP
+The peak of 7.4%, against the 10.4% ideal, is the practical CAP bound                          speedup matches the maximum BAPP-R speedup, so MPP delivers
+for this system because it is difficult for the SMs to saturate both                           deterministic bandwidth improvement over random allocation.
+tiers at once (§6.1). Next, we approach this bound for complex LLM                                MPP is per-kernel, unlike Linux weighted interleaving that stripes
+serving systems without kernel modifications or data duplication.                              data across kernel boundaries, so individual kernels can receive
+                                                                                           5
+                                                                         Anish Saxena† , Jae Hyung Ju† , Hritvik Taneja, Po-An Tsai, Aamer Jaleel, Christos Kozyrakis, and Moinuddin Qureshi
+
+
+                              Modulo page placement          Random page placement                                                10
+
+
+                                                                                                                    Speedup (%)
+                         10
+                                                                                                                                   5
+
+
+           Speedup (%)
+                         0
+                                                                                                                                   0
+                         10
+                         20                                                                                                       5 4-w eve
+                                                                                                                                        arp l
+                                                                                                                                    8-w /CTA
+                                                                                                                                        a
+                                                                                                                                   16 rp/CT
+                                                                                                                                  d-l-w A
+                         30
+                                                                                                                                        arp
+                                                                                                                                      4-C TA/C
+                               1               4            16                64
+                                                                                                                          rea             TA
+                                                                                                                                      9-C SM
+                                                                                                                                          TA
+                                                                                                                                      CT SM
+                                                                                                                                             /
+                                                                                                                                             /
+                                               Batch size
+                                                                                                                     Th                  A-lev el
+                                                                                                         Figure 9: Speedup of Llama-70B up-projection on GH200
+  Figure 7: Performance of random and modulo-based page
+                                                                                                         compared to HBM-only with different access partitioning.
+  placement for Llama3.3-70B fused gate+up projection mat-
+  mul kernel (GH200 GPU, details in §5.1) at different batch
+  sizes. Modulo-based page placement consistently outper-                                                  Concurrency requires that we confine host accesses to a subset of
+  forms random page placement.                                                                          CTAs. When the accesses of a single CTA span both tiers, the host
+                                                                                                        loads stall the SM and delay the co-issued HBM loads, so the SM
+  a host share above 𝛼 (§2.6). Thus, BOOST preserves per-kernel                                         loses HBM bandwidth. The slowdown is shown with thread-level
+  proportional access by allocating each weight tensor separately, so                                   partitioning in Fig. 9. Restricting host accesses to an 𝛼 fraction of
+  the placement pattern restarts at every tensor and kernel’s host                                      CTAs instead lets the remaining CTAs saturate HBM and overlap
+  data stays bounded by 𝛼 to maximize performance.                                                      with the latency-bound CTAs.
+
+  3.2         CTA Specialization for CAP Accesses                                                           Insight-2: Guiding page placement on memory tiers using CTA
+  Complex GPU kernels set the number of warps and threadblocks                                              wave accesses facilitates CAP for typical kernels.
+  (CTAs) at runtime. Our second challenge is choosing the granu-
+  larity that guides page placement: the thread, warp, or CTA level.                                        This insight also keeps each CTA on a single tier for its lifetime:
+  Characterization. Fig. 8 plots the CTA size and grid size of the                                       an 𝛼/(1+𝛼) fraction of the CTAs fetch from the host tier exclusively.
+  Qwen3-Next 80B kernel on GH200 across the ShareGPT [50] and                                            CTA-level placement gains 7.1% (Fig. 9), 96% of the 7.4% CAP bound
+  LongWriter [6] datasets. The CTA size is 4 or 8 warps, with low                                        compared to 99% for the handwritten kernel (§3.1). Placement alone
+  variance, whereas the grid size and active CTAs per wave vary                                          recovers the gain of kernel editing, obviating kernel changes.
+  widely. Every configuration runs 264K active threads per wave                                             Even with CTA-level placement, the footprint of a CTA need not
+  (132 SMs × 2K threads). Thread- or warp-level granularity might                                        align to page boundaries: on the Llama-70B down-projection, the
+  therefore seem best, given their low size variance.                                                    footprint of one CTA spans 1.75 pages (§2.6), so under MPP one
+                                                                                                         of these pages could land on the host tier which splits CTA-level
+                                         ShareGPT           LongWriter                                   accesses, incurring slowdown. For such kernels, BOOST allocates at
+                                         0.4
+                                                                                                         the granularity of superpages: contiguous page groups sized to the
+       0.6                                                           0.6
+
+Fraction
+                                                                                                         least common multiple of the CTA footprint and the page size, so
+       0.4                                                           0.4                                 CTA footprint does not span a superpage boundary. BOOST places
+                                         0.2
+       0.2                                                           0.2                                 each superpage in one tier and applies MPP across superpages,
+       0.0 4 warps                                 0                                     0    0
+                                8 warps 0.0 0-3
+                                           3k   k
+                                                                     0.0   4   2    52       84          limiting CTA-level accesses to one memory tier (§4).
+                                           6k
+                                            9k
+                                              -6k
+                                              -9k                        26    79   14   15
+                 (a) CTA Size                      (b) Grid Size           (c) CTAs/Wave
+                                         10     +
+                                                                                                         3.3     Wave-aware Page-to-Data Mappings
+                                                                                                         Modulo page placement works for expert and MLP kernels because
+  Figure 8: Profiling of Qwen3-Next 80B’s expert compute ker-                                            their threadblocks access contiguous, statically-allocated weights.
+  nel (GH200 GPU) for ShareGPT and LongWriter datasets.                                                  Enabling CAP for attention is difficult because serving systems
+  Active threads are 264K, CTA size variation is low, but CTAs                                           use paged attention [30], which inserts a free pool of KV pages
+  per wave vary widely depending on problem size.                                                        between virtual memory and threadblock data. As requests arrive
+     Fig. 9 shows the Llama-3.3 70B up-projection performance un-                                        and complete, the pool provisions and frees KV pages, and the
+  der each granularity. Thread-level partitioning introduces warp                                        churn makes the mapping from virtual pages to the active wave
+  divergence and prevents memory-request coalescing. Warp spe-                                           near-random over time, even under MPP. Our third challenge is
+  cialization, where warps within a CTA target different tiers, is too                                   maintaining CAP despite this dynamic mapping.
+  coarse: a 4-warp CTA represents only bandwidth ratios in multi-                                            The problem is that the placement is fixed at allocation, while the
+  ples of 0.25, and widening the CTA to 16 warps refines control but                                     free pool reassigns pages to data at runtime (§2.6). Static allocation-
+  degrades the kernel. Confining a subset of SMs to host accesses                                        time policies (MPP, BAPP-R, Weighted Interleaving) are unable
+  (‘4-CTA/SM’) lowers memory-level parallelism and underutilizes                                         to dictate a page-to-data mapping that changes dynamically. The
+  HBM. CTA specialization avoids these failures: hundreds to thou-                                       pages a wave touches are decided by the allocation order of the free
+  sands of CTAs run per wave (Fig. 8), giving fine control, and CTAs                                     pool, so an interleave that is proportional over the address range
+  execute independently on SMs without synchronization overhead.                                         still loses the per-wave ratio once blocks churn.
+                                                                                                    6
+BOOST : Concurrent Access to Host Memory and HBM to Accelerate LLM Inference
+
+
+                        8                                                                    4     BOOST Design and Implementation
+
+
+          Speedup [%]
+                        6                                                                    BOOST enables CAP accesses on every wave of LLM serving with-
+                        4                                                                    out kernel changes. It places data across both HBM and host mem-
+                        2                                                                    ory, so it increases the usable capacity over HBM-only serving in
+                        0                                                                    addition to raising bandwidth utilization. Every access is a cache-
+                              head            modulo            BAPP-R
+                                                                                             coherent demand load to one tier, and BOOST performs no data
+Figure 10: Speedup of FlashAttention3 [49] kernel for                                        migration at runtime and is simple to implement.
+Llama3.1-8B on GH200 for different mappings. Managing
+page-to-KV head chunk mapping maximizes TPOT speedup.                                        4.1    Design Overview
+   CAP for dynamic data therefore needs awareness of the data                                Fig. 12 shows the two components of BOOST. The Page Allocation
+structures the kernel accesses, beyond kernel- and CTA-awareness.                            Manager (PAM) places pages at allocation time and realizes the
+Placing an 𝛼 fraction of whole requests on the host tier would                               wave-aware placement of §3.1 and §3.2. The Data Shape Remapper
+satisfy proportionality, but unknown context lengths could let long                          (DSR) manages dynamic KV data at runtime and realizes the run-
+requests land on the host tier and raise tail latency, so we partition                       time fulfillment of §3.3. Prior heterogeneous-memory work [4] and
+at a finer granularity. We observe that recent attention kernels [30,                        CPU-NUMA systems [28] place pages bandwidth-proportionally at
+49, 61] assign each KV head to different threadblocks and chunk                              the memory allocator and the device driver. These layers observe
+the context of a head across further threadblocks, so the CTAs in a                          only the address space. CAP additionally requires awareness of
+wave process different KV head chunks.                                                       kernel access patterns and runtime management of dynamic data
+                                                                                             structures (§3), and only the serving system has this information, be-
+  Insight-3: Attention kernel threadblocks operate on ‘KV head                               cause it loads the model weights and manages the KV pool. BOOST
+  chunks’, and mapping 𝛼 fraction of chunks to pages in host tier                            therefore implements both components inside the serving system.
+  at runtime facilitates CAP accesses.                                                       Both components run on the CPU, and BOOST adds no GPU code.
+
+   Dynamic-data kernels need two levels: linear placement for aver-                                             CTA wave          KV Pool
+age proportionality, and a separate runtime fulfillment mechanism                                                 (SMs)          Manager      DSR
+                                                                                                                                 (runtime)
+that maintains the per-wave ratio under churn—which static inter-                                               C2C
+leaving techniques cannot provide (the dynamic-data row of table 1).                                      HBM                   Model loader
+The runtime fulfillment maps chunks greedily to keep an 𝛼 frac-                                                                  (alloc-time) PAM
+                                                                                                                   DRAM
+tion of active chunks on the host tier at runtime. As Fig. 10 shows,                                                            LLM Serving System
+this chunk-aware policy outperforms MPP and BAPP-R, yielding
+                                                                                                         Figure 12: Design overview of BOOST.
+end-to-end TPOT speedup even when only the attention kernel per-
+forms CAP. Head-chunk mapping gains 5.9% on FlashAttention-3                                 4.2    Page Allocation Manager (PAM) Design
+(81% of the CAP bound), and the fulfillment holds the host fraction
+                                                                                             PAM resides in the allocation path of the serving system and places
+within ±1% of the ideal ratio at runtime (§5). We address practi-
+                                                                                             pages according to the data each kernel accesses. For statically
+cal challenges (fragmentation, tensor reshaping) in §4.5. Fig. 11
+                                                                                             allocated data, such as the model weights of expert and MLP kernels,
+summarizes the key insights of our design.
+                                                                                             PAM applies modulo page placement (MPP) across the two tiers, and
+                                                                                             uses superpages for kernels whose CTA footprint misaligns with
+      VA (Alloc-time)                Experts (kernel)         GPU
+                                                           (execution)                       pages (§3.2). For dynamically mapped data, such as the KV pairs
+    In HBM                                                                                   of the attention kernel, allocation-time placement alone cannot
+    In C2C                                                           Wave of                 hold the per-wave ratio (§3.3), so PAM provides the first of the
+      tier                                                            CTAs                   two management levels. PAM applies linear page placement (LPP),
+                                         Experts
+                            MPP
+                                                                                             which partitions the virtual address space contiguously: the first
+                                             No Modifications                                1/(𝛼 + 1) of pages map to HBM and the last 𝛼/(𝛼 + 1) map to
+          (a) Modulo page placement for static mapping                                       the host tier (Fig. 11-bottom left). Because LPP makes the tier of
+               KV pool                                   Attention          GPU
+                                                                                             a page a fixed function of its virtual address, DSR controls the
+          KV                               Req
+         head (runtime)                                   (Kernel)       (execution)         physical placement of a KV block by choosing its virtual address.
+                                           KV
+        chunks
+                                                                               Wave of
+                                                                                             PAM overrides the default allocation routines of the serving system,
+                  …
+                                                                                CTAs         enabling kernels to perform CAP accesses transparently.
+                              …
+                                         Target: α      New Curr.                            4.3    Data Shape Remapper (DSR) Design
+  LPP                   Free Lists        chunks          No Modifications
+                                                                                             DSR provides the second management level for dynamic data. DSR
+             (b) Data management for dynamic mapping                                         extends the runtime of the serving system so that the per-wave
+                                                                                             ratio is maintained approximately rather than exactly. The KV
+Figure 11: Top: MPP ensures CAP with static data (model                                      block manager of the serving system requests and frees blocks of
+weights). Bottom: Wave-aware LLM system for CAP with dy-                                     KV pairs, and each block holds a fixed number of pairs (often 16).
+namic KV data. LPP is linear (BW-proportional) placement.                                    DSR maintains a bandwidth-proportional access ratio at every wave
+                                                                                         7
+                                                  Anish Saxena† , Jae Hyung Ju† , Hritvik Taneja, Po-An Tsai, Aamer Jaleel, Christos Kozyrakis, and Moinuddin Qureshi
+
+
+through two mechanisms. First, DSR maps the KV head chunks                       to limit TLB thrashing), PAM calls mmap with mbind to select the
+within each block to the two tiers through LPP-allocated virtual                 node and cudaHostRegister to expose it to the GPU, then zeros
+memory. Second, DSR fulfills block requests so that an 𝛼 fraction                it to force physical backing. For MPP, PAM maps 𝐾 superpages
+of the active KV head chunks stays on the host tier.                             to HBM and one superpage to the host tier in turn, and LPP allo-
+Block-level KV Head Chunk Partitioning. DSR partitions KV                        cations are similarly bandwidth-proportional. When 𝐾 = 1/𝛼 is
+data along two axes—attention heads and requests. Kernels assign                 not an integer, PAM sets 𝐾 = ⌈1/𝛼⌉, which keeps the host fraction
+different KV heads to different threadblocks, but many LLMs expose               below 𝛼; a fraction above 𝛼 oversubscribes the host tier and incurs
+too few heads for fine control. Qwen3-30B, for example, has four KV              slowdown (§3). A small residual variance remains, because the final
+heads, and placing one head on the host tier already sends 25% of                wave of a kernel holds fewer CTAs than the rest. However, elimi-
+the KV accesses there, far above the 𝛼 = 10% target. DSR therefore               nating this variance requires the wave count in advance, which are
+defines two block types. A single-head-host block maps one head to               not currently exposed by parameterized CUTLASS kernels.
+the host tier and the remaining heads to HBM. An all-local block
+maps all heads to HBM. For a target of 1/𝑀 of the KV data on                      4.5     DSR Implementation Details
+the host tier with 𝐻 heads, DSR maintains single-head-host and                   Virtual Memory Integration. DSR extends the KV block man-
+all-local blocks in the ratio 𝐻 to 𝑀 − 𝐻 , so the host-resident share            ager to maintain two free lists, one for each block type. The two
+of KV data averages 1/𝑀 over time.                                               lists exploit the existing virtual memory indirection of the serving
+Wave-aware Block Fulfillment. As requests arrive and complete,                   system to control physical placement, so DSR requires no per-page
+the allocator tracks the distribution of free blocks to hold the target          tracking and no changes to the allocation logic of the kernels.
+ratio. When a new request needs KV cache, DSR assigns the single-                Tensor Layout Reordering. A single KV block, holding 16 tokens
+head-host type if the free single-head-host fraction exceeds 𝐻 /𝑀,               across all layers and heads, occupies approximately 2.5MB in models
+and assigns the all-local type otherwise. This greedy policy keeps               like Llama-3.3 70B-FP8. The block size misaligns with the 2MB page
+the host-fetched fraction of KV head chunks near 𝛼 across request                size, so the heads of one block straddle page boundaries and DSR
+lengths and arrival patterns. All blocks of a request share one type,            cannot place a single head on the host tier directly. DSR resolves the
+which reduces temporal variance across waves.                                    misalignment by reordering the tensor layout. The paged attention
+    The greedy policy meets two boundary conditions when a free                  kernels of vLLM describe tensors using base pointers, dimension
+list empties. When the single-head-host list empties, DSR assigns                lengths, and strides, which permits non-contiguous virtual memory
+the all-local type and the host fraction falls below 𝛼. The system for-          as long as the access pattern stays regular. DSR reshapes the KV
+feits part of the bandwidth benefit but incurs no slowdown, because              tensor to place heads as the outermost dimension, so the data of
+only a fraction above 𝛼 oversubscribes the host tier (§3). When the              each head becomes contiguous and aligns to the LPP partition. The
+all-local list empties, DSR examines the number of free single-head-             reordered layout preserves the locality optimizations of the kernel
+host blocks. Typically, the shortage stems from an imbalance in                  within each head and bounds the host access ratio by 1/𝐻 even
+request lengths, and DSR appends single-head-host blocks to a re-                under maximum imbalance. When 𝐻 > 𝑀, DSR mixes blocks with
+quest of the all-local type. The assignment is sticky, so the request            ⌊𝐻 /𝑀⌋ and ⌈𝐻 /𝑀⌉ host heads to maintain the target ratio.
+continues to receive single-head-host blocks and the mixing of
+block types stays confined to that request. When total available                  5 Evaluation Results
+blocks are low and the system faces critical memory pressure, DSR
+defers to the scheduler of the serving system.                                    5.1 Methodology
+                                                                                 Serving System. We extend vLLM (v0.17.0) and our changes are
+4.4    PAM Implementation Details                                                approximately 800 LoC (Python and PyTorch).
+Superpages. MPP at page granularity assumes the weight footprint                 Models. We evaluate two recent LLMs for our main evaluations:
+of each CTA aligns to a page boundary. In practice, a CTA computes               Qwen3-Next-80B MoE [53] and Llama3.3-70B [18] dense LLM. We
+an output tile of 64–256 columns, and each column spans the full                 also evaluate the larger Qwen2.5-72B [47], for scalability study with
+contraction dimension of the weight. The contraction dimension                   tensor parallelism. Unless specified, all models are in FP8.
+of some kernels is a non-power-of-2 value, such as 28K on the                    Workloads. We use synthetic workloads with varying context
+Llama down-projection, so each FP8 column occupies 28KB and                      lengths. For the dense model we use an input/output length of
+the footprint of one CTA reaches 3.5MB, which spans page bound-                  256/2K, 512/4K, 1K/8K. For the MoE model we use a smaller in-
+aries (§3.2). For such kernels, PAM sizes superpages to the least                put/output length of 64/512, 128/1K, 256/2K. We also show sensitiv-
+common multiple of the per-CTA footprint and the page size (e.g.,                ity to increasing context length (§5.9) and batch sizes (§5.10).
+LCM(3.5MB, 2MB) = 14MB for Llama-70B down-projection), places                    Experimental Setup. We use a Grace Hopper system (GH200) with
+each superpage in one tier, and applies MPP across superpages to                 96GB HBM and 480GB CPU memory. Peak GPU HBM bandwidth
+bound the host fraction to 𝛼 relative to HBM.                                    is 3.63TiB/s and CPU memory bandwidth is 476GiB/s. GPU con-
+Interleaving on Cache-Coherent Systems. We implement PAM                         nects to the CPU memory tier via cache-coherent NVLink C2C at
+in vLLM’s model_loader. Grace Hopper is cache-coherent, so the                   419GiB/s. We measure peak HBM and C2G bandwidth at 3330GiB/s
+OS exposes GPU memory as a NUMA node and standard Linux                          and 350GiB/s, respectively (𝛼=10%). All main evaluations use the
+APIs interleave CPU and GPU memory in one contiguous virtual                     Grace Hopper system. We evaluate systems with higher 𝛼 of 12%
+range. For each 2MB region (MAP_HUGETLB, over the 64KB default,                  using H100-based emulation of the host tier (details in §5.12).
+                                                                             8
+BOOST : Concurrent Access to Host Memory and HBM to Accelerate LLM Inference
+
+
+                         Qwen3-Next-80B-FP8 Llama3.3-70B-FP8                                     Qwen3-Next-80B-FP8 Llama3.3-70B-FP8
+                      1.10                                                                1.50
+
+
+
+
+                                                                     Throughput Speedup
+       TPOT Speedup
+                      1.05                                                                1.25
+                      1.00                                                                                                                             Baseline
+                                                                                          1.00                                                         Prefetch
+                      0.95                                                                                                                             BOOST
+                      0.90                                                                0.75
+                      0.85 512   1K     2K    2K       4K      8K                         0.50 512        1K      2K       2K      4K      8K
+                                      Output Length                                                            Output Length
+Figure 13: Left: TPOT speedup for Llama3.3 dense LLM (batch size of 10) and Qwen3-Next MoE (batch size of 88) for low latency
+serving, normalized to HBM-only baseline. BOOST improves TPOT by 4.3% on average (geometric mean) while prefetching
+degrades TPOT by 6% for iso-batch serving. Right: Normalized throughput speedup in high throughput serving, where batch
+size scales to fill the available memory capacity. BOOST provides 31% average throughput speedup, 15% higher than prefetching.
+
+
+Serving Scenarios and Metrics. All experiments use prefill-decode                                 5.2    Key Results: TPOT and Throughput Speedup
+disaggregation, the standard production configuration [42, 54]. Our                               Fig. 13 plots normalized TPOT for low-latency serving (left) and sys-
+GH200 node has a single GPU, so the prefill and decode instances                                  tem throughput for high-throughput serving (right) across Qwen3-
+time-share the GPU, and we report the metrics of the decode in-                                   Next and Llama-3.3 at varying context lengths, normalized to the
+stance. We evaluate all systems under two representative LLM                                      HBM-only baseline. At the same batch size, BOOST improves TPOT
+serving scenarios (§5.5 provides the performance decomposition):                                  by 4.3% on average. Prefetching degrades TPOT by 6%, making
+      • Low-Latency Serving. The goal is to minimize time-per-                                    BOOST 11% faster. BOOST provides consistent TPOT benefit for
+        output-token (TPOT). We fix the maximum runnable batch                                    both dense and MoE models. Prefetching, however, suffers more for
+        size (batch of 88 requests for Qwen3-Next and 10 requests                                 the MoE: dynamic expert activation patterns introduce variability
+        for Llama-70B) and measure TPOT as the average time to                                    in layer execution time, causing prefetches to miss their timing
+        generate each output token during the decode phase. The                                   window. This leads to a 9.3% average TPOT degradation for the
+        batch size is fixed, so any TPOT change stems solely from                                 MoE. BOOST is unaffected because it performs cacheline-granular
+        the additional system bandwidth utilization.                                              demand access to both tiers concurrently, requiring no orchestra-
+      • High-throughput Serving. The goal is to maximize to-                                      tion of data movement, which has the added benefit of reducing
+        kens per second (TPS) throughput. The serving system                                      implementation complexity and finetuning requirements.
+        automatically adjusts the batch size to fully utilize the avail-                             BOOST improves system throughput by 31% on average, and up
+        able memory capacity. We measure TPS as the total number                                  to 40%, as the 10% additional capacity from the host tier substantially
+        of tokens generated (including the first token) divided by                                increases the runnable batch size. The added capacity drives most
+        the total execution time. The auto-scaled batch lets the                                  of this throughput gain; §5.5 isolates the bandwidth-concurrency
+        added capacity of the host tier raise concurrency, so TPS                                 component at about 4%. Prefetching improves throughput by 17%
+        captures the capacity and bandwidth benefits together.                                    on average but suffers from data migrations that consume HBM
+                                                                                                  read bandwidth. Throughput improvement of Qwen3-Next 80B is
+Evaluated Policies.                                                                               higher because it is more capacity-constrained at 80GB out of 96GB
+                                                                                                  taken by model weights, so only about 16GB is available for KV
+      • Baseline. The baseline system allocates all data in HBM                                   cache. By improving effective GPU capacity by 10%, or about 9.6GB,
+        without using C2G memory. The setup represents standard                                   BOOST provides 60% additional space for KV, while also increasing
+        LLM serving when the model fits in the GPUs and does not                                  system bandwidth. BOOST is functional for all vLLM kernels that
+        utilize the additional host tier memory bandwidth.                                        access model weights or KV pairs, including FlashAttention-3 [49]
+      • Prefetch. Asynchronous prefetching in vLLM [55] stores                                    and closed-source cuBLAS routines [12] used by MLP kernels.
+        one out of every K layers in host memory (1/𝐾 approximates
+        1/(1 + 𝛼)) and asynchronously prefetches it to HBM before                                 5.3    Memory Bandwidth Utilization
+        use (we use 𝐾 = 12 to maximize speedup).
+      • BOOST. We evaluate our solution that employs MPP for                                      We measure the average bandwidth utilization in the low-latency
+        static model weights and LPP with runtime 𝛼 management                                    serving setup with the 4K-context workload. Using Nvidia Nsight
+        for dynamic KV data. The placement modulus is 12: one of                                  Systems [40], we measure average utilization of the decode phase
+        every 12 pages resides on the host tier, a host share of 8.3%                             of a request. Fig. 14 shows the total bandwidth utilization (left) and
+        that matches the measured-optimal share of §3.                                            normalized HBM and C2G bandwidth utilization for various policies.
+                                                                                                  Prefetching degrades the demand bandwidth utilization available
+   We additionally evaluate CUDA’s driver-based migration pol-                                    to the SMs by 7.8% compared to HBM-only serving, as writes due to
+icy, cudaMallocManaged. Finally, we evaluate BAPP-R and Lin-                                      data migration contend with demand reads over the simplex HBM
+uxed weighted interleaving policies, representing SoTA bandwidth-                                 interface. BOOST improves the system bandwidth utilization by 3%
+aware page placement [4, 11, 28].                                                                 over HBM-only serving and by 12% over prefetching.
+                                                                                             9
+                                                                             Anish Saxena† , Jae Hyung Ju† , Hritvik Taneja, Po-An Tsai, Aamer Jaleel, Christos Kozyrakis, and Moinuddin Qureshi
+
+
+                    Baseline           Prefetch                   BOOST     Reads         Writes             Table 3: BOOST speedup decomposition for Llama-3.3 70B
+                    3000                                   0.8
+                                                                                                             (1K/8K). The capacity-matched baseline holds the same ca-
+
+
+   SM Demand
+                                         Bandwidth Util.
+                    2800                                                                                     pacity as BOOST in HBM, isolating bandwidth-induced gains.
+                                                           0.6
+                    2600
+
+ Bandwidth (GB/s)
+                    2400                                   0.4                                                 Configuration                       Capacity (BS)      Throughput (TPS)      TPOT (ms)
+
+                    2200                                   0.2                                                 HBM-only (85% HBM mem-util)         81.6GB (BS=6)                222            27.1
+
+                    2000                                   0.0                       0                         HBM-capacity (95% HBM)
+                                                                                                               BOOST (85% HBM + CPU-mem)
+                                                                                                                                                   91.2GB (BS=10)
+                                                                                                                                                   91.2GB (BS=10)
+                                                                                                                                                                             344 (1.55x)
+                                                                                                                                                                             359 (1.62x)
+                                                                                                                                                                                               29.0
+                                                                                                                                                                                               27.9
+                               Total                             HBM Rd   HBM Wr      C2G Rd
+Figure 14: Bandwidth utilization (left) and its breakdown
+(right) of HBM and C2G for Llama-3.3 (512/4K context).                                                       setting, BAPP-R causes a 0.4% and 2.7% TPOT degradation for the
+BOOST improves bandwidth utilization (HBM+C2G) by 3%                                                         MoE and dense LLM, respectively. In contrast, BOOST provides
+over HBM-only baseline and by 12% over prefetching.                                                          consistent TPOT gains of 4.5% and 4.2% for the MoE and dense LLM.
+                                                                                                             Random placement suffers from the ratio variance of table 1—the
+5.4                 Performance Contribution Breakdown                                                       access ratio to the two tiers varies across waves, which degrades
+We isolate the contributions of PAM and DSR using system through-                                            bandwidth utilization. We measure the average memory bandwidth
+put: PAM alone on the expert and MLP kernels (BOOST-MLP-only)                                                utilization for BAPP-R using Nsight Systems (not plotted for brevity)
+versus the full system (BOOST), which adds DSR to the attention                                              and find that it degrades demand bandwidth to the SMs by 3.6%
+kernel. Table 2 reports throughput for Llama-3.3 70B, normalized                                             compared to HBM-only serving and by 6.4% compared to BOOST.
+to HBM-only at the maximum runnable batch of 10. The expert                                                  The lower bandwidth utilization results in worse TPOT for BAPP-R.
+and MLP kernels hold most of the decode time in large models, so
+PAM alone delivers 1.23x. Adding DSR for attention yields a further                                                                         Qwen3-Next-80B                   Llama3.3-70B
+7.2% (1.32x total). DSR contributes less than PAM because attention                                                                 1.10
+
+                                                                                                                 Normalized TPOT
+                                                                                                                                                  Baseline          BAPP-R          BOOST
+occupies roughly 30% of decode runtime (Nsight); model weights                                                                      1.05
+dominate, and PAM serves them. The contribution of DSR—9 of the                                                                     1.00
+
+                                                                                                                (Same Batch Size)
+32 points in Table 2, or 28% of the total gain—is bounded near the                                                                  0.95
+runtime share of attention. This share grows at long context, where                                                                 0.90
+the attention footprint grows relative to the weights. Overall, the                                                                 0.85   512   1K      2K      2K                  4K     8K
+two optimizations are additive.                                                                                                                         Output Length
+Table 2: Performance of BOOST for Llama-3.3 70B (512/4K
+                                                                                                             Figure 15: TPOT speedup of BOOST and BAPP-R for Qwen3-
+in/out context) with PAM (BOOST-MLP-only) and with both
+                                                                                                             Next and Llama-3.3. BAPP-R provides 0.4% and 2.7% TPOT
+PAM+DSR (BOOST). Our optimizations are additive.
+                                                                                                             degradation for MoE and dense LLM, respectively.
+   Model/ Config                   HBM-only                      BOOST (MLP-only)    BOOST
+   Llama-3.3 70B                   1026                          1263 (1.23x)        1352 (1.32x)
+                                                                                                             5.7            Comparison: OS and CUDA Schemes
+                                                                                                            We evaluate OS and CUDA capacity-expansion schemes in table 4.
+                                                                                                            Weighted interleave provides proportionality and raises throughput
+5.5                 Isolation of Capacity and Bandwidth Gains                                               by 30%, but lacks concurrency and fails to improve iso-batch TPOT
+BOOST raises throughput two ways: the host tier enlarges the                                                (0.99), while BOOST delivers 35% throughput and 4% TPOT speedup
+runnable batch, and concurrent access to both tiers raises demand                                           at the 512/4K configuration of table 4. Weighted interleave splits the
+bandwidth. Isolating them requires an HBM-only baseline with                                                footprint of a CTA across tiers and stripes across kernel boundaries
+the same total capacity as BOOST. Lacking a GH200 above 96GB,                                               (§2.6). BOOST resolves these problems with superpages and per-
+we run BOOST below full HBM utilization and grant the HBM-                                                  tensor MPP (§3.2, §3.1). BOOST confines the accesses of each CTA
+only baseline equal total capacity entirely in HBM (table 3). For                                           to one tier through MPP and superpages (§4) and bounds the host
+Llama-3.3 70B at 1K/8K context, this capacity-matched baseline                                              fraction of accesses by every kernel to at most 𝛼.
+raises throughput by 55% over the HBM-only reference, a capacity                                               Proportional interleave maps contiguous pages to each tier, so
+component available to any unified-memory mechanism. At equal                                               the accesses of early waves target HBM and those of late waves
+capacity and batch, BOOST improves both throughput and TPOT                                                 target the host tier; this reduces to on-demand fetching and drops
+by a further 4%. This bandwidth-concurrency component is unique                                             performance to 0.6x on the up-projection, a 67% slowdown. cud-
+to BOOST; no capacity-only mechanism provides it (table 4), and it                                          aMallocManaged migrates pages toward the accessing processor:
+is consistent with the 4.3% iso-batch TPOT gain of Fig. 13.                                                 it matches HBM-only when the working set fits in HBM (1.00),
+                                                                                                            but once the set exceeds HBM the migrations thrash HBM as a
+5.6                 Comparison: BAPP-R                                                                      page cache, and each access reduces to an on-demand host fetch
+We implement BAPP-R by performing bandwidth-proportional and                                                (throughput of 0.19x, a 5× slowdown). BOOST performs no migra-
+random page allocation for both model weights and KV pairs. As                                              tion; it pins placement through mbind and lets the SM issue 64B
+Fig. 15 shows for Llama-3.3 and Qwen3-Next models for low-latency                                           cache-coherent demand loads to both tiers.
+                                                                                                       10
+BOOST : Concurrent Access to Host Memory and HBM to Accelerate LLM Inference
+
+
+Table 4: Comparison of capacity expansion techniques using                                                        5.10                Sensitivity: Batch Size
+Llama3.3-70B (512/4K). Existing techniques fail to deliver
+                                                                                                                  Fig. 18 plots kernel-level speedup at a fixed 64/512 input/output con-
+consistent speedup (per-row maximum in bold). All four
+                                                                                                                  text across batch sizes. The Qwen3-Next MoE slows by 2% at batch
+techniques (columns) use identical batch sizes.
+                                                                                                                  16: at low batch, few experts activate, so few threadblocks launch
+                                                                                                                  and the access ratio becomes imbalanced. The slowdown vanishes
+                                                  Weighted       Proportional
+     Llama Norm. perf
+                                                  interleave      interleave
+                                                                                 cudaMallocManaged   BOOST        as the batch grows, and BOOST reaches roughly 6% speedup at
+           up-proj kernel                            1.06            0.60               1.00
+         down-proj kernel                            0.99            1.00               1.00
+                                                                                                      1.07
+                                                                                                      1.03
+                                                                                                                  batch 256 and sustains it at 1024, where all 512 experts activate
+          Iso-batch TPOT                             0.99            0.75               1.00          1.04        (each decode token routes to 10 experts plus one shared). The dense
+         Max throughput                              1.30            1.08               0.19          1.35        Llama-3.3 shows the opposite trend: speedup falls from 7% at batch
+                                                                                                                  8 to 6% at batch 64, and turns into a 0.5% slowdown at batch 256.
+5.8                    Impact on Tail Latency                                                                     Grace Hopper does not L2-cache loads from GPU to host [16], so at
+Fig. 16 plots the P99 inter-token latency (ITL), the 99th percentile                                              large batch a weight tile is split across threadblocks that compute
+of the per-token latency during decode, against request rate for                                                  subsets of the batch; inter-threadblock reuse at L2 then matters,
+BOOST and BAPP-R (Llama-3.3 70B, LongWriter). Requests arrive                                                     host loads bypass it, and BOOST loses performance.
+with Poisson inter-arrival times. BOOST holds a lower P99 ITL than                                                Out-of-the-box (OOTB) models. We evaluate two more models
+BAPP-R at every serviceable request rate, by 3–13% (7.8% geometric                                                to confirm these regimes: Qwen3-30B MoE and DeepseekCoder-
+mean), reflecting its higher demand bandwidth. Both systems share                                                 33B [20] dense model. The MoEs incur slowdown at batch 16, where
+the same host-tier capacity and saturate near 0.55 req/s, so under                                                only a few experts activate, and gain as the batch grows, reaching
+a fixed P99 ITL service level agreement, BOOST sustains a higher                                                  3.7–6.2% at batch 256. The dense models gain at low batch sizes but
+request rate. The primary advantage of BOOST over BAPP-R is                                                       start to incur slowdown at batch 256, where multiple CTAs share a
+lower per-token latency at each request rate.                                                                     weight tile and host loads bypass the L2.
+
+                                          50                                                                                              Qwen3-Next-80B-FP8     Llama3.3-70B-FP8
+                                                       BAPP-R                                                                        1.10             Baseline        BOOST
+
+
+                           P99 ITL [ms]
+                                                                                                                    Kernel Speedup
+                                          40           BOOST
+                                                                                                                                     1.05
+                                          30                                                                                         1.00
+                                          20                                                                                         0.95
+                                            0.0      0.1       0.2    0.3       0.4   0.5      0.6                                   0.90 16
+                                                               Request rate [/s]                                                               64   256 1024     8
+                                                                                                                                                         Batch Size
+                                                                                                                                                                      16      64   256
+                                                                                                                  Figure 18: Speedup of expert kernel from a MoE model
+Figure 16: P99 ITL versus request rate for BOOST and BAPP-R
+                                                                                                                  (Qwen3-Next) and matmul kernel from a dense model
+on the decode instance (Llama-3.3 70B, LongWriter). BOOST
+                                                                                                                  (Llama3.3) across different batch sizes.
+reduces P99 ITL by 7.8% (geometric mean) over BAPP-R
+across the serviceable load range.
+                                                                                                                  5.11                Performance of DSR’s Approximate CAP
+5.9                    Context Length Variation                                                                   DSR holds the host fraction of KV cache accesses near the ideal ratio
+We evaluate Llama-3.3 model with longer output context lengths                                                    at runtime, even when a model exposes few KV heads. Fig. 19 plots
+and plot throughput speedup in Fig. 17 normalized to HBM-only                                                     the realized host fraction over a Qwen3-30B run (four KV heads)
+serving. We fix the (synthetic) input context to 1K. BOOST consis-                                                on LongWriter at 2.5 req/s, against the configured ideal of 8.3% (one
+tently outperforms prefetching across all context lengths by 11% on                                               of every 12 pages on the host tier, §5.1). The rolling median stays
+average. BOOST’s speedup drops slightly from 25% at 16K context                                                   between 7.7% and 9.2% throughout, within ±1% of the ideal ratio,
+to 19% at 32K context. Overall, BOOST scales to longer context                                                    and the rolling min–max band stays equally narrow. The worst-case
+workloads, making it viable for reasoning and agentic systems.                                                    granularity bound is 1/𝐻 = 25% (§4), yet the realized deviation is
+                                                                                                                  just 1%, an order of magnitude below this bound, because the block-
+                                                                                                                  type mix of DSR spreads single-head-host blocks across requests.
+                                                      Baseline           Prefetch         BOOST
+
+
+
+
+Throughput Speedup
+                     1.3                                                                                          DSR thus approaches the determinism of MPP for dynamic KV data,
+                     1.2                                                                                          despite the indirection of the free pool.
+                     1.1
+                     1.0
+                     0.9                                                                                          5.12                Bandwidth Ratio Ablation with NVLinks
+                     0.8                                                                                          We emulate a higher bandwidth ratio (𝛼 = 12%) with two NVLink-
+                     0.7                       16K                      24K                    32K
+                                                                 Context Length                                   connected H100 GPUs (80GB each); NVLink provides cache-coherent
+                                                                                                                  load-stores with latency and caching behavior similar to the Grace
+Figure 17: Normalized throughput speedup of Llama3.3
+                                                                                                                  CPU [16]. The LLM runs on one H100, and the second serves only
+model with longer context (output fixed at 8K). BOOST scales
+                                                                                                                  its memory, measured at 2.81TiB/s HBM and 351GiB/s over NVLink.
+to long context workloads.
+                                                                                                                  Fig. 20 compares the expert (Qwen3-Next) and matmul (Llama-3.3)
+                                                                                                             11
+                                                                                                  Anish Saxena† , Jae Hyung Ju† , Hritvik Taneja, Po-An Tsai, Aamer Jaleel, Christos Kozyrakis, and Moinuddin Qureshi
+
+
+                                                 Qwen3-30B-BF16, LongWriter (2.5 req/s)
+
+
+KV Host Ratio [%]
+                10.0                                                                                                             the SM budget, whereas an H100 needs only 62% for HBM. Future
+                 7.5                                                                                                             systems must provision enough SMs and buffers to drive both tiers.
+                 5.0                                                                                                             Performance Model. To project BOOST onto future systems, we
+                 2.5                                                                                                             build an analytical throughput model. Rather than slow cycle-level
+                                                 rolling [min, max]     rolling median (w=1413)       ideal=8.33%
+                 0.00                                                                                                            simulation or coarse roofline bounds, it models LLM operators at
+                                                                 60                       120                        180         tens-to-hundreds of microseconds, shards their FLOPs and bytes by
+                                                                         Time [s]
+                                                                                                                                 parallelization scheme, and maps them onto hardware. It captures
+     Figure 19: DSR keeps the host ratio of KV cache near ideal                                                                  heterogeneous memory through a critical-path timing model with
+     despite low number of attention heads (H=4).                                                                                slack analysis that accounts for prefetching across L2 and HBM.
+                                                                                                                                 We implement it in Python. We validate it against published GB200
+    kernel speedups on GH200 and the H100 emulation. BOOST reaches
+                                                                                                                                 NVL72 measurements of DeepSeek-V3/R1 decode [54] (2K context,
+    9.6% average latency speedup on the H100 versus 6.3% on GH200,
+                                                                                                                                 HBM-only, DP+EP). It predicts peak per-GPU decode throughput
+    because the H100 offers a higher 𝛼. BOOST thus benefits systems
+                                                                                                                                 within −6.0% in FP8 (8,539 vs 9,087 tok/s/GPU) and +4.9% in a mixed
+    with higher-bandwidth secondary tiers.
+                                                                                                                                 FP4 configuration with FP8 attention (14,041 vs 13,386 tok/s/GPU).
+                                                                                                                                    The Grace Blackwell (GB200) [38] pairs two GPUs per CPU (𝛼 =
+                                                 Qwen3-Next-80B-FP8                Llama3.3-70B-FP8                              3%); future Vera-class systems [8] reach 900GB/s C2G bandwidth
+
+
+
+                    Kernel Speedup
+                                     1.10                                                                                        (𝛼 up to 44%). Fig. 22 projects BOOST and idealized prefetching on
+                                     1.05                                                                                        GB200 for DeepSeek R1 [19] in FP4 at 128K context (TP=2), scaling
+                                     1.00                                                                                        𝛼 from 2.5% to 40%, normalized to HBM-only. BOOST gains rise
+                                     0.95                                                                                        with 𝛼, approaching 3x and exceeding prefetching by up to 60%, so
+                                     0.90           GH200             H100         GH200              H100                       BOOST scales to future systems.
+                                                                       GPU Platform
+    Figure 20: Speedup of expert kernel from a MoE model
+                                                                                                                                                                 3.0
+    (Qwen3-Next) and matmul kernel from a dense model                                                                                                                   Prefetching        BOOST
+
+
+
+                                                                                                                                            Throughput Speedup
+                                                                                                                                                                 2.5
+    (Llama3.3) across different hardware platforms. Input ac-                                                                                                    2.0
+    tivations use batch size of 256 (MoE) and 64 (dense). H100-                                                                                                  1.5
+    emulation provides better speedup due to higher 𝛼.                                                                                                           1.0
+                                                                                                                                                                 0.5
+                                                                                                                                                                 0.0
+     5.13                     Larger Models with Tensor Parallelism                                                                                                         .5%   =5
+                                                                                                                                                                                       %        0%        0%        0%
+                                                                                                                                                                       =2                  =1        =2        =4
+     Our GH200 node is single-GPU, so we extend the H100 emula-
+     tion (§5.12) to evaluate scalability on larger models with tensor                                                            Figure 22: Projected normalized throughput speedup of
+     parallelism (TP). Fig. 21 shows TPOT speedup normalized to HBM-                                                              BOOST and prefetching for GB200 running DeepSeek R1 FP4
+     only for Qwen2.5-72B (batch 6) and Llama3.3-70B (batch 4) at TP=2                                                            at 128K context/user at varying 𝛼 (high-TPS setting). BOOST
+     for low-latency serving, both in BF16. BOOST improves TPOT by                                                                outperforms prefetching by up to 60%.
+     6.5% on average, extending to multi-GPU systems.
+                                                                                                                                  6.2     Applicability of BOOST
+                                                               Baseline              BOOST
+                                                                                                                                  Generality. BOOST remains useful even when the working set
+                                                1.10
+
+
+                                 TPOT Speedup
+                                                                                                                                  fits entirely in HBM, unlike prefetching which lowers demand
+                                                1.05                                                                              bandwidth. The host tier holds idle bandwidth regardless of capacity
+                                                1.00                                                                              pressure, and BOOST converts this bandwidth into a 4.3% iso-batch
+                                                0.95                                                                              TPOT gain (Fig. 13); the added capacity then arrives as a further
+                                                                                                                                  benefit when workloads grow (§5.5). BOOST also requires no kernel
+                                                0.90      Qwen2.5-72B              Llama3.3-70B                                   changes, so unmodified models benefit out of the box (§5.10). Finally,
+     Figure 21: TPOT speedup normalized to HBM-only serving                                                                       our design assumes only a cache-coherent secondary tier, making
+     for larger models with tensor parallelism (TP=2) on H100-                                                                    BOOST extensible to other tiered memory systems.
+     emulation. BOOST improves TPOT by 6.5% on average.                                                                           Decoding Regimes. BOOST targets the memory-bandwidth-bound
+                                                                                                                                  decode instances, and two regimes limit its gains. First, BOOST de-
+     6 Discussion                                                                                                                 grades when many CTAs share one weight tile, because host loads
+                                                                                                                                  bypass the L2 [16] and break the reuse. Hopper caps the MLP out-
+     6.1 Future Hardware Design                                                                                                   put tile at 𝑁 =128, so beyond batch 128 (256 on Blackwell) multiple
+     Scaling BOOST to larger future batches needs two things. First, the                                                          CTAs share a tile, as in prefill. BOOST therefore confines placement
+     GPU must L2-cache host loads, as in prior works [35, 62], to retain                                                          to decode, placing a fraction of weights on the host tier under co-
+     performance under high inter-threadblock reuse (§5.10). Second, the                                                          location; L2 caching of host loads [35, 62] would lift this limit (§6.1).
+     SMs must saturate both tiers at once: on an H200, HBM saturation                                                             Second, BOOST loses at small MoE batches, where few experts
+     uses 84% of the SMs and the host tier needs another 20%, exceeding                                                           activate and too few CTAs launch to hide the latency of host-routed
+                                                                                                                            12
+BOOST : Concurrent Access to Host Memory and HBM to Accelerate LLM Inference
+
+
+CTAs: Qwen3-Next slows 2% at batch 16 (Fig. 18), but the slow-                      7.2    CPU Tiered Memory Management
+down vanishes with scale, and BOOST gains 6% at the kernel level                    Nimble [60] improves page-migration throughput in the OS kernel.
+at batch 1K. To sustain consistent gains, we recommend decode                       Adaptive Migration Policy [22] selects a migration policy from ap-
+batch sizes of 64–1K for MoE and 8–128 for dense models (up to                      plication behavior. Soar [34] guides migration with loaded latency
+256 on Blackwell owing to dedicated TMEM for output tiles).                         and memory-level parallelism beyond page hotness. Colloid [56]
+Interconnects. BOOST is functional wherever the GPU issues load-                    places pages proactively to minimize loaded access latency, and Het-
+stores to a host tier. Our H100 emulation (Fig. 20) realizes a multi-               eroOS [27] extends cooperative placement into the hypervisor to
+GPU NVLink configuration, where one GPU serves memory for                           cut migrations. These policies suit latency-sensitive CPUs with un-
+another. BOOST also runs on PCIe, but its low bandwidth ratio (𝛼 ≈                  known access patterns, but they treat memory as a hierarchy rather
+2%) yields marginal gains, as we expect for CXL. High-bandwidth                     than peers, so they incur migration overhead and do not provide
+NVLink-attached and disaggregated memory are the strongest fit                      bandwidth-proportional placement, similar to serving systems.
+on future high-𝛼 systems (§6.1).
+                                                                                    7.3    GPU Memory Capacity Expansion
+                                                                                    FlexGen [51] and ZeRO-Offload [48] offload model weights and op-
+6.3    BOOST Design Considerations
+                                                                                    timizer state to CPU memory for training on memory-constrained
+System integration. BOOST places its mechanisms in the serving                      GPUs. For inference, MoE-Lightning [9], PRESERVE [65], Pie [58],
+system because that layer alone sees the access pattern of each                     and others [10, 29, 59, 64] prefetch weights and KV data to HBM,
+kernel and the allocation of each tensor that CAP requires; the OS                  scheduling migration to overlap with computation; others offload to
+is agnostic to kernel boundaries (§2.6), and cuBLAS [12] admits no                  SSD [43] or speculate [71], and MoonCake [46] pools CPU memory
+kernel edits. BOOST modifies only the weight loader and KV-pool                     across nodes for warm KV state such as prefix cache. These schemes
+manager, assigns pages through mmap and mbind, and performs no                      expand capacity but treat the tiers hierarchically and expend HBM
+migration: PAM places all pages statically while the kernels issue                  write bandwidth. They target the compute-bound high-throughput
+demand loads, and DSR changes only the assignment of KV data to                     regime, where spare compute hides migration latency. BOOST
+those pages at runtime (§4). It adds no GPU fragmentation, since                    instead treats the tiers as peers with SM-issued cache-coherent
+vLLM partitions HBM into fixed KV blocks at startup [31], and                       loads, achieving additive bandwidth in the bandwidth-bound on-
+reserves 9.6GB (2% of CPU capacity) in 1GB pages.                                   line regime, where no compute slack exists. InfiniGen [32] and
+Requirements for transparent CAP. BOOST obviates kernel                             NEO [26] are orthogonal, reducing the volume of KV fetched and
+changes by relying on three properties of LLM kernels. First, cache-                offloading attention computation to the CPU respectively, while
+coherent load-stores let the SM reach the host tier with ordinary                   BOOST accelerates the demand traffic across both tiers.
+loads, so BOOST needs no message passing or in-kernel orchestra-
+tion. Second, high-performance kernels such as paged attention                      7.4    LLM Serving Systems
+and tiled GEMMs address virtual tensors and ignore physical place-                  Frameworks such as vLLM [31], TRT-LLM [41], and SGLang [68]
+ment, so BOOST reassigns pages through mmap and mbind and                           layer many optimizations. Kernel optimizations—FlashAttention [13,
+reconstructs the same tensor without changing the access pattern.                   14, 49], FlashDecode [23], FlashInfer [61], operator fusion [37, 45,
+Third, tiling, per-CTA resource use, and TMA produce a steady                       66, 70], and megakernels [57]—tile caches and cut memory traffic
+per-CTA access stream, so BOOST places each CTA on one tier and                     and launch overhead, raising compute efficiency; they complement
+routes an 𝛼 fraction to the host tier. BOOST does not split a CTA                   BOOST, which raises bandwidth utilization. Scheduling optimiza-
+across tiers, which stalls the SM (§3); it interleaves across CTAs                  tions such as continuous batching [63], prefill chunking [5], and
+at page granularity. The handwritten kernel of §3.1 beats BOOST                     KV migration [52], and memory schemes such as LLM-aware al-
+by 0.2 points (7.3% versus 7.1%), too little to justify editing various             location [67] and PagedAttention [30], remain HBM-centric. vAt-
+kernels and models against the single 800-LoC change of BOOST.                      tention [44] removes non-contiguous virtual memory via CUDA
+                                                                                    VMM and complements BOOST: it removes the reshaping in DSR
+                                                                                    while PAM makes page management CAP-compliant.
+7 Related Work
+7.1 Page Management for GPU Memory System                                           8     Conclusion
+Agarwal et al. [3] migrate CPU data to HBM with one-touch ac-                       LLM decode is memory-bandwidth-bound, yet current serving sys-
+cess and nearby-page prefetching, regulating aggressiveness by                      tems underutilize the host memory bandwidth. Extracting addi-
+bandwidth utilization. Such migration reduces to linear placement,                  tive bandwidth of both tiers requires concurrent and bandwidth-
+which slows our add kernel by 72% (LPP). BATMAN [11] controls                       proportional accesses (CAP) within every wave, which existing place-
+migration direction to hold a target local-access rate, preserving                  ment and migration schemes do not provide. We present BOOST,
+proportionality. LLM inference has predictable access patterns, and                 a runtime system that performs CAP through wave-aware page
+any migration spends HBM bandwidth on writes, limiting gains;                       placement for static weights and runtime KV-pool management for
+BOOST migrates nothing and places pages directly. Agarwal et                        dynamic KV data, without kernel changes. BOOST improves TPOT
+al. [4] show full bandwidth needs bandwidth-proportional place-                     by 4.3% where prefetching degrades it by 6%, and raises throughput
+ment (BAPP-R). We are the first to show that both proportionality                   by 31% on average—with 4% bandwidth-improvement that only
+and concurrency are required, which BAPP-R fails to provide.                        BOOST’s concurrent access provides—15% above prefetching.
+                                                                               13
+                                                             Anish Saxena† , Jae Hyung Ju† , Hritvik Taneja, Po-An Tsai, Aamer Jaleel, Christos Kozyrakis, and Moinuddin Qureshi
+
+
+Acknowledgments                                                                                [20] Daya Guo, Qihao Zhu, Dejian Yang, Zhenda Xie, Kai Dong, Wentao Zhang,
+                                                                                                    Guanting Chen, Xiao Bi, Yu Wu, YK Li, et al. 2024. DeepSeek-Coder: When
+We thank the reviewers of ISCA-2026 and MICRO-2026 for their                                        the Large Language Model Meets Programming–The Rise of Code Intelligence.
+valuable feedback, and Prof. Tushar Krishna for providing access                                    arXiv preprint arXiv:2401.14196 (2024).
+                                                                                               [21] John Hennessy, David Patterson, and Christos Kozyrakis. 2025. Computer Archi-
+to Grace Hopper node through Georgia Tech’s CRNCH Cluster for                                       tecture: a Quantitative Approach, 7th edition. Morgan Kaufmann.
+initial experiments. Anish was partly funded by Nvidia Graduate                                [22] Taekyung Heo, Yang Wang, Wei Cui, Jaehyuk Huh, and Lintao Zhang. 2020.
+Fellowship. This work was supported by NSF grant 233304.                                            Adaptive page migration policy with huge pages in tiered memory systems. IEEE
+                                                                                                    Trans. Comput. 71, 1 (2020), 53–68.
+                                                                                               [23] Ke Hong, Guohao Dai, Jiaming Xu, Qiuli Mao, Xiuhong Li, Jun Liu, Kangdi
+                                                                                                    Chen, Yuhan Dong, and Yu Wang. 2024. Flashdecoding++: Faster large language
+                                                                                                    model inference with asynchronization, flat gemm optimization, and heuristics.
+References                                                                                          Proceedings of Machine Learning and Systems 6 (2024), 148–161.
+ [1] 2026. https://docs.nvidia.com/cutlass/latest/                                             [24] Yitao Hu, Xiulong Liu, Guotao Yang, Linxuan Li, Kai Zeng, Zhixin Zhao, Sheng
+ [2] Deepak Bhaskar Acharya, Karthigeyan Kuppan, and B Divya. 2025. Agentic                         Chen, Laiping Zhao, Wenxin Li, and Keqiu Li. 2025. TightLLM: Maximizing
+     ai: Autonomous intelligence for complex goals–a comprehensive survey. IEEE                     Throughput for LLM Inference via Adaptive Offloading Policy. IEEE Trans.
+     Access (2025).                                                                                 Comput. (2025).
+ [3] Neha Agarwal, David Nellans, Mike O’Connor, Stephen W Keckler, and Thomas F               [25] Wenhao Huang, Zhaolin Duan, Laiping Zhao, Yuhao Zhang, Yanjie Wang, Yiming
+     Wenisch. 2015. Unlocking bandwidth for GPUs in CC-NUMA systems. In 2015                        Li, Yihan Wang, Yichi Chen, Zhihang Tang, Kang Chen, Deze Zeng, Wenxin Li,
+     IEEE 21st International Symposium on High Performance Computer Architecture                    and Keqiu Li. 2026. µShare: Non-Intrusive Kernel Co-Locating on NVIDIA GPUs.
+     (HPCA). IEEE, 354–365.                                                                         In 2026 IEEE International Symposium on High Performance Computer Architecture
+ [4] Neha Agarwal, David Nellans, Mark Stephenson, Mike O’Connor, and Stephen W                     (HPCA). 1–14. https://doi.org/10.1109/HPCA68181.2026.11408561
+     Keckler. 2015. Page placement strategies for GPUs within heterogeneous memory             [26] Xuanlin Jiang, Yang Zhou, Shiyi Cao, Ion Stoica, and Minlan Yu. 2025. Neo: Saving
+     systems. In Proceedings of the Twentieth International Conference on Architectural             gpu memory crisis with cpu offloading for online llm inference. Proceedings of
+     Support for Programming Languages and Operating Systems. 607–618.                              Machine Learning and Systems 7 (2025).
+ [5] Amey Agrawal, Nitin Kedia, Ashish Panwar, Jayashree Mohan, Nipun Kwatra,                  [27] Sudarsun Kannan, Ada Gavrilovska, Vishal Gupta, and Karsten Schwan. 2017.
+     Bhargav Gulavani, Alexey Tumanov, and Ramachandran Ramjee. 2024. Taming                        Heteroos: Os design for heterogeneous memory management in datacenter. In
+     { Throughput-Latency } tradeoff in { LLM } inference with { Sarathi-Serve } . In               Proceedings of the 44th Annual International Symposium on Computer Architecture.
+     18th USENIX Symposium on Operating Systems Design and Implementation (OSDI                     521–534.
+     24). 117–134.                                                                             [28] Michael Kerrisk. [n. d.]. Set_mempolicy(2) - linux manual page. https://man7.
+ [6] Yushi Bai, Jiajie Zhang, Xin Lv, Linzhi Zheng, Siqi Zhu, Lei Hou, Yuxiao Dong,                 org/linux/man-pages/man2/set_mempolicy.2.html
+     Jie Tang, and Juanzi Li. 2024. LongWriter: Unleashing 10,000+ Word Generation             [29] Rui Kong, Yuanchun Li, Weijun Wang, Linghe Kong, and Yunxin Liu. 2025.
+     from Long Context LLMs. arXiv preprint arXiv:2408.07055 (2024).                                Serving MoE models on resource-constrained edge devices via dynamic expert
+ [7] Sean Betts. 2023. Peering inside GPT-4: Understanding its mixture of experts                   swapping. IEEE Trans. Comput. (2025).
+     (MOE) architecture. https://medium.com/@seanbetts/peering-inside-gpt-4-                   [30] Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng,
+     understanding-its-mixture-of-experts-moe-architecture-2a42eb8bdcb3                             Cody Hao Yu, Joseph Gonzalez, Hao Zhang, and Ion Stoica. 2023. Efficient
+ [8] NADDOD Blog. [n. d.]. Nvidia Vera Rubin NVL144: Next-generation high-                          memory management for large language model serving with pagedattention. In
+     performance computing platform.           https://www.naddod.com/blog/nvidia-                  Proceedings of the 29th Symposium on Operating Systems Principles. 611–626.
+     vera-rubin-nvl144-next-generation-high-performance-computing-platform?                    [31] Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng,
+     srsltid=AfmBOopp_TZf23xSuJa5PGTZOh6p3s2g9yXIgh7CMn6LjSrl2-JAsFZN                               Cody Hao Yu, Joseph E. Gonzalez, Hao Zhang, and Ion Stoica. 2023. Efficient
+ [9] Shiyi Cao, Shu Liu, Tyler Griggs, Peter Schafhalter, Xiaoxuan Liu, Ying Sheng,                 Memory Management for Large Language Model Serving with PagedAtten-
+     Joseph E Gonzalez, Matei Zaharia, and Ion Stoica. 2025. MoE-Lightning: High-                   tion. In Proceedings of the ACM SIGOPS 29th Symposium on Operating Systems
+     Throughput MoE Inference on Memory-constrained GPUs. In Proceedings of the                     Principles.
+     30th ACM International Conference on Architectural Support for Programming                [32] Wonbeom Lee, Jungi Lee, Junghwan Seo, and Jaewoong Sim. 2024. { InfiniGen } :
+     Languages and Operating Systems, Volume 1. 715–730.                                            Efficient generative inference of large language models with dynamic { KV }
+[10] Hongtao Chen, Weiyu Xie, Boxin Zhang, Jingqi Tang, Jiahao Wang, Jianwei Dong,                  cache management. In 18th USENIX Symposium on Operating Systems Design
+     Shaoyuan Chen, Ziwei Yuan, Chen Lin, Chengyu Qiu, et al. 2025. KTransformers:                  and Implementation (OSDI 24). 155–172.
+     Unleashing the Full Potential of CPU/GPU Hybrid Inference for MoE Models. In              [33] Aixin Liu, Bei Feng, Bing Xue, Bingxuan Wang, Bochao Wu, Chengda Lu, Cheng-
+     Proceedings of the ACM SIGOPS 31st Symposium on Operating Systems Principles.                  gang Zhao, Chengqi Deng, Chenyu Zhang, Chong Ruan, et al. 2024. Deepseek-v3
+     1014–1029.                                                                                     technical report. arXiv preprint arXiv:2412.19437 (2024).
+[11] Chiachen Chou, Aamer Jaleel, and Moinuddin Qureshi. 2017. BATMAN: Tech-                   [34] Jinshu Liu, Hamid Hadian, Hanchen Xu, and Huaicheng Li. 2025. Tiered memory
+     niques for maximizing system bandwidth of memory systems with stacked-                         management beyond hotness. In 19th USENIX Symposium on Operating Systems
+     DRAM. In Proceedings of the International Symposium on Memory Systems. 268–                    Design and Implementation (OSDI 25). 731–747.
+     280.                                                                                      [35] Ugljesa Milic, Oreste Villa, Evgeny Bolotin, Akhil Arunkumar, Eiman Ebrahimi,
+[12] NVIDIA Corporation. [n. d.].       https://docs.nvidia.com/cuda/pdf/CUBLAS_                    Aamer Jaleel, Alex Ramirez, and David Nellans. 2017. Beyond the socket:
+     Library.pdf                                                                                    NUMA-aware GPUs. In Proceedings of the 50th Annual IEEE/ACM Interna-
+[13] Tri Dao. 2023. Flashattention-2: Faster attention with better parallelism and                  tional Symposium on Microarchitecture (Cambridge, Massachusetts) (MICRO-
+     work partitioning. arXiv preprint arXiv:2307.08691 (2023).                                     50 ’17). Association for Computing Machinery, New York, NY, USA, 123–135.
+[14] Tri Dao, Dan Fu, Stefano Ermon, Atri Rudra, and Christopher Ré. 2022. Flashat-                 https://doi.org/10.1145/3123939.3124534
+     tention: Fast and memory-efficient exact attention with io-awareness. Advances            [36] Niklas Muennighoff, Zitong Yang, Weijia Shi, Xiang Lisa Li, Li Fei-Fei, Hannaneh
+     in neural information processing systems 35 (2022), 16344–16359.                               Hajishirzi, Luke Zettlemoyer, Percy Liang, Emmanuel Candès, and Tatsunori
+[15] Hugging Face. 2025. Large Language Model Text Generation Inference. https:                     Hashimoto. 2025. s1: Simple test-time scaling. arXiv preprint arXiv:2501.19393
+     //github.com/huggingface/text-generation-inference                                             (2025).
+[16] Luigi Fusco, Mikhail Khalilov, Marcin Chrapek, Giridhar Chukkapalli, Thomas               [37] Nandeeka Nayak, Xinrui Wu, Toluwanimi O Odemuyiwa, Michael Pellauer, Joel S
+     Schulthess, and Torsten Hoefler. 2024. Understanding data movement in tightly                  Emer, and Christopher W Fletcher. 2024. Fusemax: Leveraging extended einsums
+     coupled heterogeneous systems: A case study with the Grace Hopper superchip.                   to optimize attention accelerator design. In 2024 57th IEEE/ACM International
+     arXiv preprint arXiv:2408.11556 (2024).                                                        Symposium on Microarchitecture (MICRO). IEEE, 1458–1473.
+[17] In Gim, Zhiyao Ma, Seung-seob Lee, and Lin Zhong. 2025. Pie: A Programmable               [38] NVIDIA. 2024. NNVIDIA GB200 NVL72. https://www.nvidia.com/en-us/data-
+     Serving System for Emerging LLM Applications. In Proceedings of the ACM                        center/gb200-nvl72/.
+     SIGOPS 31st Symposium on Operating Systems Principles. 415–430.                           [39] NVIDIA. 2024. Nvidia Grace Hopper superchip architecture whitepaper. https:
+[18] Aaron Grattafiori, Abhimanyu Dubey, Abhinav Jauhri, Abhinav Pandey, Ab-                        //resources.nvidia.com/en-us-grace-cpu/nvidia-grace-hopper.
+     hishek Kadian, Ahmad Al-Dahle, Aiesha Letman, Akhil Mathur, Alan Schel-                   [40] Nvidia. 2025. Nvidia Nsight System User Guide. https://docs.nvidia.com/nsight-
+     ten, Alex Vaughan, et al. 2024. The llama 3 herd of models. arXiv preprint                     systems/UserGuide/index.html
+     arXiv:2407.21783 (2024).                                                                  [41] Nvidia. 2025. TensorRT-LLM: A TensorRT Toolbox for Optimized Large Language
+[19] Daya Guo, Dejian Yang, Haowei Zhang, Junxiao Song, Ruoyu Zhang, Runxin                         Model Inference. https://github.com/NVIDIA/TensorRT-LLM
+     Xu, Qihao Zhu, Shirong Ma, Peiyi Wang, Xiao Bi, et al. 2025. Deepseek-r1:                 [42] LMSYS Org. [n. d.]. Deploying DeepSeek with PD disaggregation and large-scale
+     Incentivizing reasoning capability in llms via reinforcement learning. arXiv                   expert parallelism on 96 h100 gpus. https://lmsys.org/blog/2025-05-05-large-
+     preprint arXiv:2501.12948 (2025).                                                              scale-ep/
+                                                                                          14
+BOOST : Concurrent Access to Host Memory and HBM to Accelerate LLM Inference
+
+
+[43] Xiurui Pan, Endian Li, Qiao Li, Shengwen Liang, Yizhou Shan, Ke Zhou, Yingwei                  Symposium on Microarchitecture (MICRO). 339–351. https://doi.org/10.1109/
+     Luo, Xiaolin Wang, and Jie Zhang. 2025. InstAttention: In-Storage Attention                    MICRO.2018.00035
+     Offloading for Cost-Effective Long-Context LLM Inference. In 2025 IEEE Inter-             [63] Gyeong-In Yu, Joo Seong Jeong, Geon-Woo Kim, Soojeong Kim, and Byung-
+     national Symposium on High Performance Computer Architecture (HPCA). IEEE,                     Gon Chun. 2022. Orca: A distributed serving system for { Transformer-Based }
+     1510–1525.                                                                                     generative models. In 16th USENIX Symposium on Operating Systems Design and
+[44] Ramya Prabhu, Ajay Nayak, Jayashree Mohan, Ramachandran Ramjee, and                            Implementation (OSDI 22). 521–538.
+     Ashish Panwar. 2025. vattention: Dynamic memory management for serving llms               [64] Hanfei Yu, Xingqi Cui, Hong Zhang, Hao Wang, and Hao Wang. 2025. Taming
+     without pagedattention. In Proceedings of the 30th ACM International Conference                Latency-Memory Trade-Off in MoE-Based LLM Serving via Fine-Grained Expert
+     on Architectural Support for Programming Languages and Operating Systems,                      Offloading. arXiv:2502.05370 [cs.LG] https://arxiv.org/abs/2502.05370
+     Volume 1. 1133–1150.                                                                      [65] Ahmet Caner Yüzügüler, Jiawei Zhuang, and Lukas Cavigelli. 2025. PRESERVE:
+[45] Le Qin, Junwei Cui, Weilin Cai, and Jiayi Huang. 2025. Chimera: Communication                  Prefetching Model Weights and KV-Cache in Distributed LLM Serving. arXiv
+     Fusion for Hybrid Parallelism in Large Language Models. In Proceedings of                      preprint arXiv:2501.08192 (2025).
+     the 52nd Annual International Symposium on Computer Architecture (ISCA ’25).              [66] Yujia Zhai, Chengquan Jiang, Leyuan Wang, Xiaoying Jia, Shang Zhang, Zizhong
+     Association for Computing Machinery, New York, NY, USA, 498–513. https:                        Chen, Xin Liu, and Yibo Zhu. 2023. Bytetransformer: A high-performance
+     //doi.org/10.1145/3695053.3731025                                                              transformer boosted for variable-length inputs. In 2023 IEEE International Parallel
+[46] Ruoyu Qin, Zheming Li, Weiran He, Jialei Cui, Feng Ren, Mingxing Zhang,                        and Distributed Processing Symposium (IPDPS). IEEE, 344–355.
+     Yongwei Wu, Weimin Zheng, and Xinran Xu. 2025. Mooncake: Trading more                     [67] Chen Zhang, Kuntai Du, Shu Liu, Woosuk Kwon, Xiangxi Mo, Yufeng Wang,
+     storage for less computation—a { KVCache-centric } architecture for serving                    Xiaoxuan Liu, Kaichao You, Zhuohan Li, Mingsheng Long, et al. 2025. JENGA: Ef-
+     { LLM } chatbot. In 23rd USENIX conference on file and storage technologies (FAST              fective memory management for serving LLM with heterogeneity. In Proceedings
+     25). 155–170.                                                                                  of the ACM SIGOPS 31st Symposium on Operating Systems Principles. 446–461.
+[47] Qwen, :, An Yang, Baosong Yang, Beichen Zhang, Binyuan Hui, Bo Zheng, Bowen               [68] Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue Livia Sun, Jeff Huang,
+     Yu, Chengyuan Li, Dayiheng Liu, Fei Huang, Haoran Wei, Huan Lin, Jian Yang,                    Cody Hao Yu, Shiyi Cao, Christos Kozyrakis, Ion Stoica, Joseph E Gonzalez,
+     Jianhong Tu, Jianwei Zhang, Jianxin Yang, Jiaxi Yang, Jingren Zhou, Junyang                    et al. 2024. Sglang: Efficient execution of structured language model programs.
+     Lin, Kai Dang, Keming Lu, Keqin Bao, Kexin Yang, Le Yu, Mei Li, Mingfeng Xue,                  Advances in neural information processing systems 37 (2024), 62557–62583.
+     Pei Zhang, Qin Zhu, Rui Men, Runji Lin, Tianhao Li, Tianyi Tang, Tingyu Xia,              [69] Yinmin Zhong, Shengyu Liu, Junda Chen, Jianbo Hu, Yibo Zhu, Xuanzhe Liu,
+     Xingzhang Ren, Xuancheng Ren, Yang Fan, Yang Su, Yichang Zhang, Yu Wan,                        Xin Jin, and Hao Zhang. 2024. { DistServe } : Disaggregating prefill and decoding
+     Yuqiong Liu, Zeyu Cui, Zhenru Zhang, and Zihan Qiu. 2025. Qwen2.5 Technical                    for goodput-optimized large language model serving. In 18th USENIX Symposium
+     Report. arXiv:2412.15115 [cs.CL] https://arxiv.org/abs/2412.15115                              on Operating Systems Design and Implementation (OSDI 24). 193–210.
+[48] Jie Ren, Samyam Rajbhandari, Reza Yazdani Aminabadi, Olatunji Ruwase,                     [70] Donglin Zhuang, Zhen Zheng, Haojun Xia, Xiafei Qiu, Junjie Bai, Wei Lin, and
+     Shuangyan Yang, Minjia Zhang, Dong Li, and Yuxiong He. 2021. { Zero-offload } :                Shuaiwen Leon Song. 2024. { MonoNN } : Enabling a New Monolithic Opti-
+     Democratizing { billion-scale } model training. In 2021 USENIX Annual Technical                mization Space for Neural Network Inference Tasks on Modern { GPU-Centric }
+     Conference (USENIX ATC 21). 551–564.                                                           Architectures. In 18th USENIX Symposium on Operating Systems Design and
+[49] Jay Shah, Ganesh Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, and                     Implementation (OSDI 24). 989–1005.
+     Tri Dao. 2024. Flashattention-3: Fast and accurate attention with asynchrony              [71] Xiangwen Zhuge, Xu Shen, Zeyu Wang, Fan Dang, Xuan Ding, Danyang Li, Yahui
+     and low-precision. Advances in Neural Information Processing Systems 37 (2024),                Han, Tianxiang Hao, and Zheng Yang. 2025. SpecOffload: Unlocking Latent GPU
+     68658–68685.                                                                                   Capacity for LLM Inference on Resource-Constrained Devices. arXiv preprint
+[50] ShareGPT. 2023. ShareGPT. https://www.kaggle.com/datasets/roschildrui/                         arXiv:2505.10259 (2025).
+     sharegpt-v3-unfiltered-cleaned-split. Accessed: 2025-10-10.
+[51] Ying Sheng, Lianmin Zheng, Binhang Yuan, Zhuohan Li, Max Ryabinin, Beidi
+     Chen, Percy Liang, Christopher Ré, Ion Stoica, and Ce Zhang. 2023. Flexgen:
+     High-throughput generative inference of large language models with a single
+     gpu. In International Conference on Machine Learning. PMLR, 31094–31116.
+[52] Biao Sun, Ziming Huang, Hanyu Zhao, Wencong Xiao, Xinyi Zhang, Yong Li, and
+     Wei Lin. 2024. Llumnix: Dynamic scheduling for large language model serving.
+     In 18th USENIX symposium on operating systems design and implementation (OSDI
+     24). 173–191.
+[53] Qwen Team. 2025. Qwen3 Technical Report. arXiv:2505.09388 [cs.CL] https:
+     //arxiv.org/abs/2505.09388
+[54] The SGLang Team. 2025. Deploying DeepSeek on GB200 NVL72 with pd and
+     large scale EP (part II): 3.8X prefill, 4.8x Decode throughput - LMSYS blog.
+     https://www.lmsys.org/blog/2025-09-25-gb200-part-2/
+[55] Meta vLLM Team and NVIDIA. 2026. Driving Vllm Wideep and large-scale
+     serving toward maturity on Blackwell (Part I). https://vllm.ai/blog/dsr1-gb200-
+     part1
+[56] Midhul Vuppalapati and Rachit Agarwal. 2024. Tiered Memory Management:
+     Access Latency is the Key!. In Proceedings of the ACM SIGOPS 30th Symposium
+     on Operating Systems Principles. 79–94.
+[57] Mengdi Wu, Xinhao Cheng, Shengyu Liu, Chunan Shi, Jianan Ji, Kit Ao, Praveen
+     Velliengiri, Xupeng Miao, Oded Padon, and Zhihao Jia. 2025. Mirage: A Multi-
+     Level Superoptimizer for Tensor Programs. In 19th USENIX Symposium on Oper-
+     ating Systems Design and Implementation (OSDI 25). USENIX Association, Boston,
+     MA.
+[58] Yi Xu, Ziming Mao, Xiangxi Mo, Shu Liu, and Ion Stoica. 2024. Pie: Pooling cpu
+     memory for llm inference. arXiv preprint arXiv:2411.09317 (2024).
+[59] Leyang Xue, Yao Fu, Zhan Lu, Luo Mai, and Mahesh Marina. 2025. MoE-Infinity:
+     Efficient MoE Inference on Personal Machines with Sparsity-Aware Expert Cache.
+     arXiv:2401.14361 [cs.LG] https://arxiv.org/abs/2401.14361
+[60] Zi Yan, Daniel Lustig, David Nellans, and Abhishek Bhattacharjee. 2019. Nimble
+     page management for tiered memory systems. In Proceedings of the Twenty-Fourth
+     International Conference on Architectural Support for Programming Languages
+     and Operating Systems. 331–345.
+[61] Zihao Ye, Lequn Chen, Ruihang Lai, Wuwei Lin, Yineng Zhang, Stephanie Wang,
+     Tianqi Chen, Baris Kasikci, Vinod Grover, Arvind Krishnamurthy, et al. 2025.
+     Flashinfer: Efficient and customizable attention engine for llm inference serving.
+     arXiv preprint arXiv:2501.01005 (2025).
+[62] Vinson Young, Aamer Jaleel, Evgeny Bolotin, Eiman Ebrahimi, David Nellans,
+     and Oreste Villa. 2018. Combining HW/SW Mechanisms to Improve NUMA
+     Performance of Multi-GPU Systems. In 2018 51st Annual IEEE/ACM International
+                                                                                          15
+

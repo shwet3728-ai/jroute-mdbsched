@@ -1,0 +1,37 @@
+\section{Limitations, Threats to Validity, and Future Work}
+
+\subsection{Limitations}
+
+This study has clear limits, and they affect how the results should be read.
+
+\textbf{Proxy energy, not physical energy.} The main energy value used in the real runs is $E_{\mathrm{proxy}}=P_{\mathrm{idle}}\cdot t_{\mathrm{latency}}+k_{\mathrm{in}}n_{\mathrm{in}}+k_{\mathrm{out}}n_{\mathrm{out}}$ with fixed coefficients. We did not calibrate this against NVML/DCGM/RAPL power measurements. Because of that, the results cannot be used as proof of real joule savings.
+
+\textbf{Hardware and measurement limits.} The runs were done on a MacBook Air M3 (8 GB). There was no NVIDIA GPU, CUDA stack, NVML/DCGM logging, or HBM byte-counter access. We did not measure GPU power, DRAM power, PCIe/NVLink traffic, or actual KV-cache bytes moved.
+
+\textbf{Simulation-only MDB-Sched evaluation.} MDB-Sched was tested through parameterized proxy/simulation cases, not through a live scheduler controlling real memory placement. The 768/27 case results show that the modeled logic is consistent, not that a production scheduler will behave the same way.
+
+\textbf{Single-model real inference.} Both real runs used one local model per run (\texttt{qwen2.5-coder:3b} for Ollama; \texttt{opencode/big-pickle} for Big Pickle). The ``small'' and ``large'' settings were prompt modes, not different model capacities. This means the experiment does not measure a real multi-model routing frontier.
+
+\textbf{Low and narrow correctness measure.} \texttt{accuracy\_on\_known} is based on script-specific exact/numeric checks. In the Big Pickle run, 107 of 500 rows were unknown and were excluded from that denominator. The reported values (0.0178 and 0.0051) are useful as diagnostics, but they are not a broad quality benchmark.
+
+\textbf{J-ROUTE prototype did not improve the result.} In the Big Pickle run, \texttt{jroute\_proxy} selected the large path in 500/500 rows and matched \texttt{always\_large} exactly. The heuristic cascade escalated in 493/500 rows and increased proxy energy and latency without improving accuracy.
+
+\textbf{Case-accounting ambiguity.} MDB-Sched evidence includes 768 grid cases and 27 sensitivity cases (795 reported case evaluations). The older ``768/795'' wording can be read ambiguously unless this split is stated clearly. We do not count unresolved cases as passed.
+
+\textbf{No calibrated $p_{\mathrm{cal}}$.} The routing formulation needs a calibrated correctness probability. The prototype used fixed guessed probabilities, so the quality constraint was not learned or calibrated from data.
+
+\textbf{No joint end-to-end system.} J-ROUTE and MDB-Sched were not deployed together as one runtime controller. We did not run an A/B test of the combined design under real concurrent load.
+
+\subsection{Threats to Validity}
+
+\textbf{Internal validity.} The proxy energy model and token-count proxy may rank options differently than real hardware would. The fixed $p_{\mathrm{small}}/p_{\mathrm{large}}$ values used in the J-ROUTE proxy script are assumptions, not calibrated model outputs.
+
+\textbf{Construct validity.} \texttt{accuracy\_on\_known} measures only script-specific exact/numeric correctness on known rows. The cross-check measures keyword/topic relevance, not answer correctness.
+
+\textbf{External validity.} The results come from one local machine (MacBook Air M3, 8 GB), one model per run, and prompt-mode proxies. They may not generalize to GPU clusters, real multi-model fleets, or production traffic.
+
+\textbf{Conclusion validity.} We did not report confidence intervals, hypothesis tests, or repeated hardware trials. The observed differences, including the negative results, should be read as descriptive evidence.
+
+\subsection{Future Work}
+
+The next steps should be done in order. First, run the same design on an NVIDIA GPU server with NVML/DCGM power logging and clear measurement windows. Second, measure bytes moved (weights, KV reads/writes, spills) with profiler or runtime counters. Third, test real small/medium/large models and a real cascade with verifier-based acceptance. Fourth, train and calibrate $p_{\mathrm{cal}}$ and report calibration error. Fifth, implement MDB-Sched inside a real serving stack (such as a vLLM/SGLang-class system) and measure TTFT/TBT under load. Sixth, run A/B tests with repeated trials and confidence intervals. Seventh, evaluate J-ROUTE and MDB-Sched together under realistic concurrency and workload drift. Only after that would a claim about physical energy reduction be justified.

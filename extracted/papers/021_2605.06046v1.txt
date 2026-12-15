@@ -1,0 +1,1514 @@
+                                            Requests of a Feather Must Flock Together: Batch
+                                              Size vs. Prefix Homogeneity in LLM Inference
+                                                     Saksham Rathi                                   Preeti                                Mythili Vutukuru
+                                              Indian Institute of Technology             Indian Institute of Technology               Indian Institute of Technology
+                                                         Bombay                                     Bombay                                       Bombay
+                                                      Mumbai, India                              Mumbai, India                                Mumbai, India
+                                               sakshamrathi@cse.iitb.ac.in                    preeti@cse.iitb.ac.in                       mythili@cse.iitb.ac.in
+
+                                        Abstract
+                                        Auto-regressive token generation in large language mod-
+
+
+
+
+arXiv:2605.06046v1 [cs.LG] 7 May 2026
+                                        els is memory-bound because it requires “attending to” key
+                                        and value tensors (KV cache) of all previous tokens. Prior
+                                        work aims to improve the efficiency of this decode process by
+                                        batching multiple requests together, and maximizing batch
+                                        size subject to GPU memory constraints. The key obser-                            (a) Prefill and Decode          (b) Radix Tree
+                                        vation of our work is that with prefix-sharing workloads,                         Figure 1. LLM Inference Primitives
+                                        smaller, prefix-homogeneous batches – where all requests
+                                                                                                              techniques [32, 37], memory management methods [17, 31,
+                                        share a common prefix – can achieve higher decode through-
+                                                                                                              42], quantization [9, 21], and kernel-level optimizations [27,
+                                        put than larger, heterogeneous batches, due to better spatial
+                                                                                                              41], efficiently serving LLM workloads, especially under real-
+                                        and temporal locality during KV cache accesses. However,
+                                                                                                              istic high-throughput conditions, remains an open problem.
+                                        prefix-aware schedulers in state-of-the-art inference engines
+                                                                                                                 An LLM inference request goes through two phases: prefill
+                                        maximize prefix reuse within a batch only to reduce KV
+                                                                                                              and decode. The prefill phase processes all prompt tokens in
+                                        cache memory footprint, but do not stop batch formation
+                                                                                                              parallel to produce the first output token, making it compute-
+                                        at smaller homogeneous batches that could have performed
+                                                                                                              bound. The decode phase, by contrast, generates tokens
+                                        better. Further, we show that shared prefix detection in ex-
+                                                                                                              auto-regressively and is fundamentally memory-bound. Each
+                                        isting schedulers relies on radix-tree traversals, incurring
+                                                                                                              newly generated token attends to the keys and values of all
+                                        substantial CPU overhead that is often comparable to GPU
+                                                                                                              previous tokens, resulting in a sweep of the entire KV cache
+                                        execution time. This paper presents Feather, a prefix-aware
+                                                                                                              for each decode iteration, as shown in Figure 1(a). As context
+                                        scheduler that uses reinforcement learning (RL) to learn
+                                                                                                              lengths grow, this memory traffic becomes the dominant
+                                        the optimal tradeoff between batch size and prefix homo-
+                                                                                                              bottleneck. Popular LLM inference engines like vLLM [17]
+                                        geneity. We also introduce Chunked Hash Tree (CHT), a
+                                                                                                              adopt batching to improve GPU utilization during the decode
+                                        lightweight data structure that enables fast prefix detection
+                                                                                                              phase, scheduling multiple requests together in a batch using
+                                        and efficient request selection for the RL scheduler, avoid-
+                                                                                                              policies like First Come First Serve (FCFS). More advanced
+                                        ing expensive tree traversals. We integrate Feather into
+                                                                                                              frameworks explore techniques such as interleaving [1], dis-
+                                        vLLM and SGLang, and our evaluation shows that Feather
+                                                                                                              aggregation [47], and spatial co-scheduling [16, 22], along
+                                        achieves 2–10× higher end-to-end throughput as compared
+                                                                                                              with dynamically adjusting batch sizes based on runtime
+                                        to existing schedulers, while doing no worse than the sta-
+                                                                                                              constraints [28], to address this compute-memory mismatch.
+                                        tus quo when the workload does not have enough prefix
+                                                                                                                 Orthogonally, workloads such as few-shot prompting [8,
+                                        sharing. Feather achieves these gains by reducing the total
+                                                                                                              30], system prompts [33], and RAG [19] exhibit significant
+                                        number of KV cache accesses, surpassing the performance
+                                                                                                              prefix sharing across requests. Reusing KV caches for shared
+                                        of prefix-aware attention kernels that have the same goal.
+                                                                                                              prefixes eliminates redundant KV computation and reduces
+                                                                                                              memory footprint. Systems such as SGLang [44] and vLLM
+                                        1   Introduction                                                      [17] use radix trees (Figure 1(b)) or hashing-based struc-
+                                        Large language models (LLMs) [12, 26, 36] are rapidly trans-          tures to keep track of shared KV caches. While vLLM’s FCFS
+                                        forming modern computing, powering applications such as               would have scheduled requests in arrival order (𝑅1, 𝑅2, 𝑅3, 𝑅4 ),
+                                        conversational assistants [10, 13], code generation [15], and         SGLang performs a depth-first traversal of the radix tree and
+                                        retrieval-augmented generation [18, 39]. As these models              schedules requests in the order 𝑅1, 𝑅3, 𝑅4, 𝑅2 , which reduces
+                                        transition from research to production, cloud AI engines [4,          KV cache evictions. A complementary line of work [27, 38,
+                                        14, 25] must improve serving latency and resource efficiency          40, 41] exploits the shared prefix structure within the atten-
+                                        for both online and offline inference. While prior work has           tion kernel itself by jointly computing attention for groups
+                                        proposed scheduling strategies [1, 28, 45, 47], parallelization       of queries that share prefixes. Such prefix-aware attention
+                                                                                                          1
+                                                                                              Saksham Rathi, Preeti, and Mythili Vutukuru
+
+
+                                                                      each request as a vector of cumulative prefix hashes. To ef-
+                                                                      ficiently select a request that maximizes the length of the
+                                                                      prefix shared across the active batch, CHT maintains a min-
+                                                                      heap, updated lazily, and ordered by per-request missing
+                                                                      count—the number of prefix chunks not yet covered by the
+                                                                      batch. This enables the identification of the best candidate
+                                                                      in O (log𝑊 ) time among 𝑊 waiting requests, a significant
+                                                                      improvement over DFS traversal [44]. (ii) RL-based batching
+         Figure 2. Batch Size vs. Prefix Homogeneity
+                                                                      policy. Deciding when to stop adding requests to a batch
+                                                                      presents a trade-off: larger batches improve utilization but
+kernels avoid redundant loading of shared KV blocks for
+                                                                      dilute prefix homogeneity. We cast this as a reinforcement
+each request separately, thereby reducing memory traffic.
+                                                                      learning problem in which the scheduler observes batch char-
+   Despite these advances, we identify two critical gaps in
+                                                                      acteristics (e.g., current size, shared prefix length), evaluates
+current scheduling strategies for prefix-shared workloads.
+                                                                      the impact of adding another request to the batch, and stops
+First, prior work largely focuses on maximizing batch size
+                                                                      batch formation at a point that maximizes throughput. This
+during the decode phase. However, we show via controlled
+                                                                      adaptive approach consistently outperforms static heuristics
+experiments that prefix homogeneity — the extent to which
+                                                                      across diverse workloads and hardware configurations. To-
+all requests in a batch share a common prefix — has an
+                                                                      gether, these two components enable Feather to construct
+even stronger impact on performance. Further, we find that
+                                                                      prefix-homogeneous batches efficiently, both improving sys-
+the performance gains increase with the length of the pre-
+                                                                      tem throughput and reducing scheduling overhead.
+fix shared across all the requests in a batch (§3.1). This is
+                                                                         We implement Feather on vLLM [17] and SGLang [44]
+because when a prefix is shared by all requests, there is sig-
+                                                                      and evaluate it across diverse workloads and configurations
+nificant spatial and temporal locality in the memory accesses
+                                                                      (§5). Our results show that Feather achieves 2-10× higher
+of the KV cache located in the GPU DRAM, which leads to
+                                                                      end-to-end throughput over vLLM’s FCFS and other base-
+both higher memory bandwidth utilization and reduced total
+                                                                      lines for shared prefix lengths ranging from 1K to 10K tokens,
+amount of data fetched from DRAM. As a result, moderately
+                                                                      while also improving DRAM bandwidth utilization. Feather
+small prefix-homogeneous batches can leverage these local-
+                                                                      is fully hardware-agnostic and yet performs better than re-
+ity benefits and perform better than larger heterogeneous
+                                                                      cent prefix-aware kernels that must be tuned to specific
+batches. For example, Figure 2 shows the throughput and
+                                                                      hardware configurations. Our RL policy ensures that our
+execution times of 800 requests, where 8 groups of 100 re-
+                                                                      performance never falls below that of the baselines, even if
+quests each share a large prefix of 10K tokens between them.
+                                                                      the workload does not allow for prefix-homogeneous batches,
+Processing these requests in 8 prefix-homogeneous batches
+                                                                      and CHT reduces prefix-detection overhead by up to 1000×
+of 100 requests each leads to nearly 2× higher throughput
+                                                                      compared to DFS-based approaches for long sequences.
+than when using larger heterogeneous batches, though very
+                                                                         In summary, this paper makes the following contribu-
+small homogeneous batches (32 batches of 25 requests each)
+                                                                      tions: (i) We demonstrate the tradeoff between batch size
+perform poorly as well due to sub-optimal compute utiliza-
+                                                                      and prefix homogeneity in the decode phase performance of
+tion. Existing prefix-aware schedulers have no mechanism
+                                                                      LLM inference, and identify previously overlooked CPU over-
+to recognize this tradeoff between batch size and prefix ho-
+                                                                      heads in prefix-aware scheduling. (ii) We design the Chunked
+mogeneity (§3.2); e.g., in Figure 1(b), a DFS-traversal-based
+                                                                      Hash Tree (CHT) data structure for low-overhead prefix de-
+scheduler will use 𝑅2 to maximize batch size, even if a smaller
+                                                                      tection, and develop a reinforcement learning-based policy
+batch (only 𝑅1, 𝑅3, 𝑅4 ) could have performed better due to
+                                                                      for adaptive batch construction. (iii) We build Feather, a
+a longer common prefix. The second big gap with current
+                                                                      prefix-aware scheduler integrated into vLLM and SGLang,
+prefix-aware schedulers is that they incur prohibitive CPU
+                                                                      and demonstrate improvements in throughput and latency
+overheads in maintaining and traversing radix trees, which
+                                                                      on diverse workloads. We plan to open-source Feather by
+can account for 50–90% of total latency (§3.3).
+                                                                      contributing it to both frameworks’ repositories.
+   This paper introduces Feather1 (§4), a prefix-aware sched-
+uler that improves throughput by efficiently finding an op-
+timal balance between batch size and prefix homogeneity.              2     Background and Related Work
+Feather is built on two components: (i) Chunked Hash Tree             We now discuss the background and prior work on batching,
+(CHT), a lightweight data structure for fast prefix detection,        scheduling, and prefix-aware optimizations.
+similar in spirit to vLLM’s block table [17]. Instead of per-
+forming token-level radix tree traversals, CHT represents             2.1   Background
+                                                                      LLM Inference and Attention. LLM inference proceeds
+1 Please see §E for an explanation of this name.                      auto-regressively in two phases: prefill and decode. Their
+                                                                  2
+Requests of a Feather Must Flock Together: Batch Size vs. Prefix Homogeneity in LLM Inference
+
+
+latencies are known as time to first token (TTFT) and time be-
+tween tokens (TBT), respectively. Each decode step comprises
+self-attention, Query-Key-Value-Output (QKVO) projections,
+and Multi-Layer Perceptron (MLP) layers. Self-attention cap-
+tures global token dependencies as:
+                                            𝑇                                     Figure 3. An Example of a vLLM Merkle Tree
+                                            QK
+           Attention(Q, K, V) = softmax √         V                          hashing scheme (Figure 3), where each KV block hash de-
+                                              𝑑                              pends on its tokens and preceding prefix hashes, enabling
+where 𝑑 denotes the head dimension. During the decode                        reuse when hash sequences match. BatchLLM [46] targets
+phase, the query Q of the current token attends to all prior                 large offline workloads by grouping prefix-sharing requests
+keys K and values V. These are cached in GPU memory as the                   and reordering them to maximize KV reuse. BlendServe [43]
+KV cache, eliminating redundant computation at the cost                      combines a resource-aware prefix tree with scheduling to
+of increased memory usage. The asymmetry between prefill                     jointly optimize prefix reuse and compute–memory demand.
+and decode, together with the growing memory footprint of                    Feather adopts a lightweight design: it uses chunked hashing
+the KV cache, motivates much of the prior work.                              over radix trees or full hash chains, reducing CPU overhead
+GPU Execution Model. GPUs are hierarchically organized                       and steering batch construction toward prefix-homogeneous
+for parallelism across hundreds of thousands of threads. The                 groups in online and offline settings.
+basic compute unit is the Streaming Multiprocessor (SM), and                 Prefix-Aware Attention Kernels. Prior work [27, 38, 40,
+modern GPUs typically contain a few hundred SMs. Each SM                     41] also optimizes attention kernels by grouping queries with
+includes an L1 cache, shared memory, tensor cores for matrix                 shared prefixes to load KV blocks once and reuse them across
+multiplication (GEMM), and execution units. SMs access                       queries. These approaches, however, rely on GPU-specific
+global memory through a shared L2 cache. This hierarchy,                     kernel designs. In contrast, Feather improves inputs to the
+from small, fast on-chip memory to large, high-latency global                existing attention kernels by constructing prefix-homogeneous
+memory, is critical for LLM serving, as KV cache access                      batches upfront, making it hardware-agnostic and naturally
+patterns directly influence memory bandwidth utilization.                    composable with kernel-level techniques.
+Like CPUs, GPUs use hardware prefetching and benefit from
+regular, sequential memory access patterns [29].                             3    Motivation
+2.2   Related Work                                                           Through a set of controlled experiments (here and in §B),
+                                                                             we validate three hypotheses that underpin the design of
+Batching and Scheduling. vLLM [17] adopts a first-come,
+                                                                             Feather: (i) prefix homogeneity, the extent to which all re-
+first-served (FCFS) scheduling policy as a practical baseline
+                                                                             quests in a batch share a common prefix, has a strong impact
+for LLM serving. Sarathi-Serve [1] reduces prefill-decode
+                                                                             on the decode throughput because it increases the locality of
+interference through chunked prefills and stall-free batching,
+                                                                             KV cache accesses. Importantly, these gains can be achieved
+while DistServe [47] eliminates it by disaggregating the two
+                                                                             without any modifications to existing attention kernels. (ii)
+phases across GPUs. At the kernel level, POD-Attention [16]
+                                                                             There is a trade-off between batch size and prefix homo-
+overlaps prefill and decode on a single GPU via fused at-
+                                                                             geneity, where moderately sized homogeneous batches can
+tention with SM-aware scheduling, and Bullet [22] enables
+                                                                             outperform large heterogeneous batches; and (iii) existing
+fine-grained resource sharing through dynamic SM alloca-
+                                                                             prefix detection approaches incur substantial CPU overhead.
+tion. At the request level, BucketServe [45] groups requests
+by sequence length to improve batching efficiency, and Pang                  Experimental Setup. All experiments use the Llama 3 8B
+et al. [28] dynamically adapts the batch size to runtime con-                [2] model and are run on an RTX 6000 Ada GPU [23] with
+straints. Complementary to prior work, Feather operates at                   48 GB of GDDR6 memory and a 96 MB L2 cache. We use the
+the scheduler level and learns when to stop batch construction               vLLM [17] inference engine with a default maximum batch
+based on prefix homogeneity, introducing a scheduling signal                 size of 500 unless stated otherwise. We first focus on decode
+not explicitly exploited in existing systems.                                throughput, measured in output tokens per second. To iso-
+Prefix Sharing. Many real-world LLM workloads [8, 19, 30,                    late decode behavior, we perform a warm-up run so that the
+33] exhibit substantial prefix overlap, and enabling KV cache                prefix KV caches are resident in GPU memory. This ensures
+reuse avoids redundant computation and reduces memory                        that per-token compute remains constant within an experi-
+footprint. However, realizing these benefits requires coordi-                ment and differences arise primarily from memory accesses
+nation between serving and memory management. SGLang                         and batching. We also report end-to-end throughput, which
+[44] formalizes prefix sharing via RadixAttention, which uses                includes the time taken to prefill the queries. For this model,
+a radix tree to hierarchically organize token sequences, and                 a 10k-token request generates 1.2 GB of KV cache data across
+enables KV reuse across shared prefixes. Similarly, vLLM [17]                all layers. Within each layer, vLLM uses its paged memory
+implements prefix caching [34] using a Merkle-tree-inspired                  management system and allocates the KV cache in blocks of
+                                                                         3
+                                                                                                Saksham Rathi, Preeti, and Mythili Vutukuru
+
+
+
+
+                                                                       Figure 5. Fraction of Figure 6. Number of Prefix Groups
+        (a) Throughput              (b) Bandwidth Utilization          Prefix Shared
+      Figure 4. Prefix Homogeneity - Two Prefix Groups
+                                                                       total data fetched from DRAM. Because most SMs process
+16 tokens contiguously in GPU memory, which is sufficient              queries from the dominant prefix even when 𝑓 = 0.002, we
+for locality benefits to kick in. We sample requests from the          attribute the performance gains primarily to improved L2
+L-Eval [3] dataset and prune the size of each request as re-           cache reuse rather than increased L1 cache locality.
+quired by the experiment. We use the FlashAttention [11]                  Takeaway 1: Decode throughput is maximized when all
+backend throughout all the experiments.                                requests share a prefix; even a single divergent prefix disrupts
+                                                                       locality and sharply reduces effective bandwidth.
+3.1    Significance of Prefix Homogeneity                                 Experiment 2: Next, we evaluate the impact of the shared
+We start by observing the impact of prefix homogeneity                 prefix length on performance. For this, we construct a batch
+on decode phase throughput. When all requests in a batch               of 100 requests, each 2K tokens long and sharing a com-
+share a common prefix, their attention operations traverse             mon prefix of length 2𝐾 × 𝑓 tokens, where 𝑓 ∈ [0, 1]. The
+the same KV cache regions concurrently. This yields two                remaining 2𝐾 × (1 − 𝑓 ) tokens are unique across requests
+beneficial effects: (i) spatial locality: Sequential access to         (§A.2). The KV caches fit into GPU memory for all values
+contiguous KV tensors enables the hardware prefetcher to               of 𝑓 . Figure 5 shows that throughput increases smoothly
+fetch upcoming cache lines from DRAM into L2; (ii) tempo-              with 𝑓 . It is lowest at 𝑓 = 0 and improves steadily as sharing
+ral locality: Cache lines fetched for one request are reused           increases, reaching over 60% higher throughput at 𝑓 = 1. As
+by neighboring requests before eviction. Together, these ef-           𝑓 grows, a larger portion of the KV cache is shared across
+fects increase L2 hit rates and DRAM utilization, improving            requests; since decode repeatedly traverses the KV cache,
+throughput. In contrast, heterogeneous prefixes interleave             greater spatial and temporal locality improve throughput.
+KV accesses across disjoint regions, disrupting locality and              Takeaway 2: In prefix-homogeneous batches, decode through-
+reducing effective memory bandwidth. We will now present               put increases smoothly with the length of the shared prefix.
+experiments that validate these claims.                                   Experiment 3: Next, we evaluate the effect of the number
+   Experiment 1: We consider two prefixes, 𝐴 and 𝐵, each               of prefix groups on performance using an experiment with 𝑁
+10K tokens long. We form a batch of 500 requests, each using           shared prefixes 𝑃 1, 𝑃2, . . . , 𝑃 𝑁 , each of length 10𝐾 tokens and
+the prefix 𝐴 or 𝐵, followed by a unique suffix of length 20            having same number of requests. Figure 6 shows throughput
+tokens (§A.1). Each request generates 50 decode tokens. Let            and average batch size as 𝑁 increases. As observed earlier,
+𝑓 ∈ [0, 1] denote the fraction of requests using prefix 𝐴.             throughput drops from 𝑁 = 1 to 𝑁 = 2 due to reduced tem-
+When 𝑓 is 0 or 1, the batch is homogeneous; otherwise, two             poral and spatial locality arising from prefix heterogeneity.
+prefix groups coexist. We perform a warm-up run so that                However, from 𝑁 = 2 to 𝑁 = 20, throughput remains stable,
+KV caches for both prefixes are resident in GPU memory.                indicating that additional heterogeneity has a limited impact
+   Figure 4(a) shows decode throughput as a function of 𝑓 .            once locality is disrupted. Finally, throughput drops sharply
+We see that the throughput is highest for fully homogeneous            from 𝑁 = 20 to 𝑁 = 100, as GPU memory can no longer
+batches. However, even a single request from the other prefix          hold KV caches for all active prefixes. The impact is also
+group (e.g., 𝑓 = 0.002) causes throughput to drop by nearly            visible through the reduced average batch size for 𝑁 = 50
+2×. This demonstrates that decode throughput is highly sen-            and 𝑁 = 100. Prior work [44, 46] mitigates the throughput
+sitive to even minimal prefix heterogeneity. To understand             drop from 𝑁 = 20 to 𝑁 = 50 due to KV cache evictions by
+this effect, we capture DRAM bandwidth utilization using               maximizing prefix reuse and minimizing memory footprint
+DCGMI [24]. We first plot the mean bandwidth utilization               using depth-first traversal of radix trees. However, to the
+for each 𝑓 , and then we sum the utilization over the entire ex-       best of our knowledge, no prior work has observed the drop
+periment duration (i.e., compute the area under the memory             in performance from 𝑁 = 1 to 𝑁 = 2 prefix groups.
+bandwidth curve) to approximate total memory accesses. As                 Takeaway 3: While prefix heterogeneity causes a drop in
+shown in Figure 4(b), homogeneous batches achieve over 40%             throughput, the amount of heterogeneity has a marginal im-
+higher bandwidth utilization than mixed-prefix batches due             pact on the loss of locality. However, very high heterogeneity
+to greater spatial locality, enabling more efficient hardware-         leads to minimal KV reuse and higher GPU memory evictions.
+level prefetching into the GPU cache. Furthermore, greater                Experiment 4: Until now, all the experiments have con-
+temporal locality in prefix-homogeneous batches reduces the            sidered requests that have a single level of prefix sharing. We
+                                                                   4
+Requests of a Feather Must Flock Together: Batch Size vs. Prefix Homogeneity in LLM Inference
+
+
+
+
+Figure 7. Radix Tree Sharing Patterns           Figure 8. Throughput vs. Batch Size                    Figure 9. Batch Size vs. Homogeneity
+
+now ask the question: what is the impact of more complicated                  Policy                    Exec (s)   Batch Time (s, %)   Throughput (toks/s)
+sharing patterns on performance? For this, we construct                       vLLM FCFS                  229.36      3e-6 (0.00%)            436.25
+                                                                              SGLANG DFS-W               177.78      92.15 (51.8%)           562.61
+radix trees with 1 to 4 levels of shared prefixes (§A.3). There               SGLANG LPM                 149.27      46.62 (31.2%)           669.92
+are two branches in each level, and requests are equally dis-                 PAT (vLLM Block Table)     316.45      91.72 (29.0%)           316.63
+tributed across the leaves. The sequence length per request                   vLLM RadixTree             139.33      62.95 (45.2%)           717.35
+                                                                              vLLM User IDs              105.43      0.03 (0.03%)            948.54
+is fixed at 4𝐿, and Figure 7 shows the decode throughput for
+three values of 𝐿. As expected, a single level of radix tree                       Table 1. Overhead of Dynamic Prefix Detection
+has the highest performance because of maximum locality.
+Interestingly, radix trees with 2, 3, and 4 levels exhibit simi-                Experiment 6: Given that batch size has a diminishing
+lar throughput across different values of 𝐿, despite differing               impact on performance, we ask if moderately small homo-
+branching structures. Why so? During the initial segment of                  geneous batches can outperform larger heterogeneous ones.
+length 𝐿, all configurations access the same KV region. How-                 To answer this, we use eight prefix groups with 100 requests
+ever, once branching occurs, the batch becomes heteroge-                     each (800 total, each 10K tokens) and evaluate the follow-
+neous, locality degrades, and the marginal cost of additional                ing batching strategies: (i) 1×800 (8 prefix groups/batch); (ii)
+prefix groups is small, as established earlier in Figure 6.                  2×400 (4 prefix groups/batch); (iii) 4×200 (2 prefix groups/
+   Takeaway 4: Performance is driven mainly by the length                    batch); (iv) 8×100 (homogeneous); (v) 16×50 (homogeneous);
+of the top-level prefix shared by all requests, while the number             and (vi) 32×25 (homogeneous). We vary the decode length
+of radix-tree levels and branches has a negligible impact.                   from 1 to 100 tokens and measure the end-to-end throughput,
+                                                                             including both the prefill and decode phases for all batches.
+3.2   Batch Size vs Prefix Homogeneity                                       Figure 9 shows this throughput across the different batching
+                                                                             strategies. For small decode lengths, throughput is domi-
+So far, we have established that prefix homogeneity has a
+                                                                             nated by prefill, and large heterogeneous batches perform
+significant impact on performance. But when the workload
+                                                                             the best due to higher tensor core utilization; splitting 1×800
+does not have enough requests from a prefix group and
+                                                                             into smaller batches slightly reduces throughput due to lower
+prefix-homogeneous batches are too small, the compute will
+                                                                             compute efficiency, as locality benefits are not yet dominant.
+remain under-utilized, leading to a loss in throughput. There-
+                                                                             As decode length increases, performance trends reverse: mul-
+fore, there exists a trade-off between batch size and prefix
+                                                                             tiple decode iterations repeatedly sweep the KV cache and
+homogeneity. We now explore this trade-off.
+                                                                             reap greater benefits due to locality. Therefore, at longer
+   Experiment 5: We study decode throughput vs. batch
+                                                                             decode lengths, fully homogeneous batches (8×100) signifi-
+size using two workloads: (i) heterogeneous, with requests
+                                                                             cantly improve throughput despite smaller batch sizes. No-
+spread across 5 distinct 10K-token prefixes, and (ii) homo-
+                                                                             tably, even 16×50 continues to outperform 1×800 at large
+geneous, with all requests sharing one such prefix. Figure 8
+                                                                             decode lengths, showing that locality gains can outweigh
+shows throughput and tensor core utilization as a function
+                                                                             reduced tensor core utilization. Only when batches become
+of batch size for both workloads. We see that throughput
+                                                                             too small (32×25) does throughput decline again, as reduced
+plateaus at a point before the maximum batch size, and the
+                                                                             arithmetic intensity and occupancy dominate.
+saturation throughput is higher in the homogeneous case due
+                                                                                Takeaway 6: Moderately small prefix-homogeneous batches
+to greater locality. Further, the batch size at which through-
+                                                                             can achieve higher throughput than larger heterogeneous ones.
+put saturates is higher for the homogeneous workload be-
+                                                                             Gains increase with longer decode lengths as repeated KV
+cause requests can access the same KV cache without using
+                                                                             sweeps amplify locality; however, excessively small batches
+additional memory bandwidth. Interestingly, the compute
+                                                                             underutilize compute and degrade performance.
+utilization is almost exactly the same across both workloads.
+   Takeaway 5: Decode is memory bandwidth bound and in-
+creasing batch size beyond a point does not necessarily improve              3.3    Overhead of Dynamic Prefix Detection
+throughput. However, the point at which diminishing returns                  Next, we study how state-of-the-art inference engines iden-
+begin depends on prefix homogeneity (and hardware config).                   tify prefix sharing and the costs involved. Systems such as
+                                                                         5
+                                                                                             Saksham Rathi, Preeti, and Mythili Vutukuru
+
+
+SGLang [44] and BatchLLM [46] do not explicitly form prefix-          requests? The answer depends on both hardware and work-
+homogeneous batches, but use radix trees to detect sharing,           load, making fixed heuristics brittle. We model batch con-
+and schedule requests to minimize KV recomputation.                   struction as a sequential decision process and learn a stop-
+   Experiment 7: We construct a workload of 2K requests,              ping policy via Reinforcement Learning. At each step, the
+each with a 10K-token prefix, and compare scheduling CPU              scheduler evaluates a candidate request using various state
+time to total execution time. SGLang proposes two prefix-             features and decides whether it should be added to the batch
+aware policies that use its radix tree: Longest Prefix Match,         or if the batch should be dispatched to the GPU for execution.
+which prioritizes requests with the longest matching cached
+                                                                      Key Idea 2: Shared Prefix Detection via Chunked Hash
+prefixes, and DFS-Weight, which performs a depth-first tra-
+                                                                      Tree (§4.2). Tree-based approaches incur significant over-
+versal and prioritizes branches with more active requests.
+                                                                      head (§3.3), and finding the best waiting request requires a
+vLLM uses a much simpler hash-based block table, which
+                                                                      DFS traversal that is O (𝐸), where 𝐸 is the number of edges in
+is used for grouping requests in the prefix-aware attention
+                                                                      the radix tree. In the worst case, this can go up to O (𝑊 ×𝑇 ),
+kernel implementation of PAT [41]. We compare the over-
+                                                                      where 𝑊 is the number of waiting requests, and 𝑇 is the
+heads of this block table along with our own radix-tree-based
+                                                                      sequence length. We instead represent each request as a
+scheduler implemented on top of vLLM. We also compare
+                                                                      sequence of hashes over fixed-size chunks and maintain a
+against an idealized policy where prefix group identifiers are
+                                                                      working set of hashes for the active batch. This is similar
+provided explicitly, eliminating dynamic prefix discovery.
+                                                                      in spirit to Merkle-style hash chains, but it does not require
+   Table 1 shows that SGLang’s LPM and DFS-Weight incur
+                                                                      sequential hash computation, and each chunk can be pro-
+scheduler overhead (measured as time taken by all functions
+                                                                      cessed independently without prefix dependencies. Prefix
+invoked during batch formation) comparable to GPU execu-
+                                                                      matching is thus reduced to a set-overlap problem: selecting
+tion time, even though these policies improve performance
+                                                                      the request with the maximum overlap with the working
+over vLLM’s FCFS. In contrast, when prefix group identifiers
+                                                                      set. However, a naive implementation that scans all requests
+are provided explicitly, CPU overhead drops significantly.
+                                                                      and counts overlaps requires O (𝑊 · 𝐶) work per decision,
+This gap arises from the structure of radix trees: they require
+                                                                      where 𝐶 is the number of chunks in a request, which re-
+token-by-token comparisons during insertion, dynamic node
+                                                                      mains too expensive for frequent scheduling. We avoid this
+splitting on partial matches, and repeated tree traversals for
+                                                                      by maintaining a missing count per request—the number of
+scheduling requests. With long prompts and high concur-
+                                                                      chunks absent from the working set—which changes only
+rency, these operations incur significant overhead. Similarly,
+                                                                      when the working set changes (i.e., upon request addition
+vLLM’s block table design is inefficient in this regard. How-
+                                                                      or completion). Overlaps are thus updated incrementally,
+ever, these overheads are not sufficiently highlighted in prior
+                                                                      reducing selection to finding the request with the smallest
+work [43, 46], which is mostly based on offline inference.
+                                                                      missing count. To do so efficiently, we maintain a min-heap
+   Takeaway 7: Existing approaches introduce significant
+                                                                      over missing counts, pushing updates and using lazy deletion
+CPU overhead when detecting prefix sharing, which is some-
+                                                                      to discard stale entries, yielding O (log𝑊 ) selection cost.
+times even comparable to the GPU execution time.
+                                                                      System Architecture. Figure 10 shows the overall schedul-
+                                                                      ing pipeline. We consider an inference server that continu-
+4     Design and Implementation                                       ously receives requests, which are inserted into the waiting
+Our experiments so far have demonstrated that the length of           queue of CHT. The scheduler builds batches incrementally
+the prefix shared across all active requests is an important          in a loop. It first finds the best candidate by retrieving the
+determinant of system performance. However, this metric               waiting request with the highest overlap with the current
+interacts with batch size in a complex way: larger batches            working set. Then the RL policy evaluates the current sys-
+improve GPU utilization but often reduce shared prefix align-         tem state and decides whether to Add the request or Stop.
+ment. Further, detecting this shared prefix length incurs high        If Add is chosen, the request is added to the scheduler batch,
+overhead in existing systems. We now describe the design of           and all the data structures, such as the working set and the
+Feather, an efficient scheduler that finds the right balance          min-heap, are updated accordingly; otherwise, the batch is
+between batch size and prefix homogeneity.                            dispatched to the GPU for an execution step. The decode
+                                                                      throughput measured after the GPU execution is used as a
+                                                                      reward for the RL policy. Completed requests are removed
+4.1   Overview
+                                                                      from the active batch, and the working set is updated.
+Feather is based on the following two key ideas.
+                                                                      4.2   Chunked Hash Tree (CHT)
+Key Idea 1: Learn the Stopping Decision via RL (§4.3).                We now describe the operations of CHT (a more formal
+The trade-off between batch size and prefix homogeneity               treatment is in §C). We begin with how token sequences are
+raises a key question: when should the scheduler stop adding          mapped to a compact representation in our system.
+                                                                  6
+Requests of a Feather Must Flock Together: Batch Size vs. Prefix Homogeneity in LLM Inference
+
+
+                                                                                  the min-heap is keyed by this count, the best candidate ap-
+                                                                                  pears at the top after skipping stale entries. As shown in
+                                                                                  Figure 11(c), 𝑅2 appears at the top of the min-heap and is
+                                                                                  therefore selected as the best request. Note that adding 𝑅2
+                                                                                  to the batch reduces the shared prefix tip by one level. Find-
+                   Figure 10. Feather Pipeline                                    Best runs in O (log𝑊 ), where 𝑊 is the number of waiting
+Hash Vectors. Given a request as a token sequence, we                             requests. For the selected request, we compute two metrics
+partition it into non-overlapping chunks of size 𝐾 and build                      that are inputs to the RL policy (§4.3), which needs to decide
+a sequence of hashes, one for each chunk, where each hash                         whether adding the request to the current batch is beneficial
+is cumulative over all tokens up to that chunk. For exam-                         for the overall throughput. One of the metrics is the change
+ple, in Figure 11(a), a request with tokens A-F and 𝐾 = 2 is                      in the depth of the shared prefix tip, and the other is the
+represented as three incremental hashes: hash(A-B), hash(A-                       number of additional waiting requests that are present at
+D), and hash(A-F). Two requests will have the same hash at                        this new depth, which can all be added to the batch without
+level 𝑙 iff they share the same first 𝑙𝐾 tokens. Each request is                  any further impact on the shared prefix tip in the future.
+represented as an ordered hash vector. We use an incremen-
+tal xxHash-64 state, ensuring each token is processed once,                       Adding a Request to the Active Batch. When a request
+yielding a total cost of O (𝑇 ), independent of the number of                     is promoted to the active batch, we update the working set
+chunk boundaries, where 𝑇 is the sequence length.                                 to include its prefixes and recompute the shared prefix tip.
+                                                                                  We iterate over the hash vector backwards; for each level, if
+Insertion. Insert is invoked when a new request arrives at                        the corresponding prefix hash isn’t present in the working
+the scheduler. We first compute the cumulative prefix-hash                        set, it is inserted, and all waiting requests sharing it have
+vector and store it in a map from request IDs to hash vectors                     their missing count decremented. For the shared prefix tip,
+for faster reuse. We also maintain a reverse index that maps                      admitting a new request can only shorten the common prefix,
+each hash to the set of requests containing that hash. For                        so we seek the deepest level where it agrees with the existing
+each hash in the hash vector, we insert the request into this                     tip hash. This corresponds to the least common ancestor of
+reverse index. The overall cost is dominated by the hash                          all active request leaves in the hash trie. AddToBatch runs
+computation phase, which runs in O (𝑇 ).                                          in O (𝐶 · 𝑊ℎ · log𝑊 ) time, where 𝐶 = ⌈𝑇 /𝐾⌉ is the number
+                                                                                  of chunks for a request with 𝑇 tokens, and 𝑊ℎ is the number
+Working Set, Min-Heap and Shared Prefix Tip. To evalu-
+                                                                                  of waiting requests that share the same hash (𝑊ℎ ≪ 𝑊 ).
+ate how well a request matches the active batch, we maintain
+a working set that contains (level, hash) tuples represent-                       Removing a Request from the Active Batch. Finish is
+ing prefix hashes at that level covered by currently active                       called when a request completes, and we remove it from
+requests. For each request, we also maintain a missing count,                     the active batch. It is the symmetric counterpart of AddTo-
+which is the number of levels for which this request’s hashes                     Batch. We iterate over the hash vector from the start. A hash
+are not present in the working set. We insert these missing                       unused by any active request is removed from the working
+counts into a min-heap, which enables efficient retrieval of                      set, and all waiting requests containing it have their missing
+the most suitable request for addition to the batch. Insert up-                   count incremented. A request completion can only lengthen
+dates both of these structures. Moreover, we do not perform                       the shared prefix tip since the remaining active requests may
+in-place updates and use lazy deletion to discard stale entries                   agree on a longer common prefix. Starting from the tip’s
+in the heap. To relate to our key metric, which is the number                     previous position, we scan forward, checking whether all
+of chunks shared by all active requests, we also maintain a                       remaining active requests share the same hash at each level.
+shared prefix tip, storing the depth and hash of the deepest                      (We do this efficiently by maintaining reference counts of
+node that is shared by all the active requests. Figure 11(b)                      each hash.) The extension stops at the first level of disagree-
+shows the Chunked Hash Tree after the request 𝑅1 is added                         ment or at the shortest active request. This scan is inexpen-
+to the batch. The nodes marked in green denote the working                        sive in practice, as the tip rarely advances more than a few
+set. Since there is just a single request, the shared prefix tip                  levels. Finish also runs in O (𝐶 ·𝑊ℎ · log𝑊 ) time. Figure 11(d)
+is at Level-3 of 𝑅1 . The heap contains the missing counts of                     shows the state after 𝑅1 completes: the tip extends to 𝑅2 ’s
+the waiting requests along with stale entries.                                    final level, and waiting heap costs are updated accordingly.
+Finding the Best Request. The goal of FindBest is to se-                          Optimizations. We employ several optimizations to im-
+lect the waiting request that best complements the active                         prove efficiency. First, FindBest may be invoked multiple
+batch, i.e., the one with the minimum missing count, so
+that we maximize the depth of the shared prefix tip2 . Since                      shared prefix tip. A brief explanation is that we want to pick a request that
+                                                                                  helps us revert back to a longer shared prefix tip sooner, and a request that
+2 An astute reader might ask why we are choosing a request based on its           differs from the working set by the least number of chunks helps us achieve
+difference from the working set rather than its impact on the length of the       this goal best. We refer the reader to Appendix C.9 for more details.
+                                                                              7
+                                                                                                    Saksham Rathi, Preeti, and Mythili Vutukuru
+
+
+
+
+          (a) Insertion                      (b) Adding to Batch               (c) Finding the Best Request        (d) Request Completion
+                                             Figure 11. Chunked Hash Tree Operations
+times within a scheduling round without state changes, so          the batch is small, it tolerates higher loss to avoid underuti-
+we cache its last result and reuse it until it is invalidated      lization. Otherwise, it admits a candidate only if the chunk
+by any mutation (e.g., AddToBatch and Finish). Second,             loss is within a fixed threshold, with slightly relaxed toler-
+we use lazy heap updates: when a request’s missing count           ance when many waiting requests share the resulting prefix
+changes, we push a new entry instead of updating it in place       (anticipating amortization). If none of these conditions hold,
+and skip stale entries during FindBest. Third, we maintain         it stops and dispatches the batch. This policy requires no
+the shared prefix tip incrementally rather than recomputing        training and converges immediately, but its fixed thresholds
+it. This drops the cost from O (𝐴·𝐶), where 𝐴 is the number of     cannot adapt to workload or hardware changes.
+active requests, and 𝐶 is the number of chunks, to just O (𝐶)
+                                                                   Contextual Bandit. To avoid hand-tuned thresholds, we
+in the worst case and typically terminates earlier. Finally, all
+                                                                   use a contextual bandit with Upper Confidence Bound (UCB)
+major data structures are pre-allocated at initialization to
+                                                                   selection [5]. Each batch-construction step is treated as an in-
+eliminate rehashing and reallocation overhead.
+                                                                   dependent decision: given the discretized state 𝑠ˆ = ( ˆ           𝑏, Δ̂, ˆ
+                                                                                                                                            𝑤),
+                                                                   the policy selects the action that maximizes   √︄
+4.3 Batching and Reinforcement Learning
+                                                                                                   𝜇 ( ˆ𝑠, 𝑎)         ln 𝑆
+The CHT efficiently identifies the next best request to add,                         UCB( ˆ𝑠, 𝑎) =            +𝑐                .
+                                                                                                   𝑛( ˆ𝑠, 𝑎)         𝑛( ˆ𝑠, 𝑎)
+maximizing shared prefix length, but it does not determine
+                                                                      Here, 𝜇 ( ˆ𝑠, 𝑎) is the cumulative reward, 𝑛( ˆ𝑠, 𝑎) is the num-
+when to stop. While adding requests improves GPU utiliza-
+                                                                   ber of times action 𝑎 was taken in ˆ𝑠, 𝑆 is the total number
+tion, it can also shrink the shared prefix and degrade locality.
+                                                                   of decisions, and 𝑐 is the exploration coefficient. The first
+We frame this stop/continue decision as a learning problem
+                                                                   term favors high-reward actions, while the second promotes
+and present three policies: a heuristic, a contextual bandit,
+                                                                   exploration of under-sampled ones.
+and a Q-learning agent. The scheduler incrementally builds
+a batch by selecting candidates via the CHT and deciding           Q-Learning Policy. As an alternative to the previous pol-
+whether to admit them or dispatch the batch.                       icy, we can also model batch construction as an episodic
+                                                                   reinforcement learning problem, where each episode begins
+State, Actions, and Reward. At each step of batch forma-           when forming a new batch and ends upon Stop or when the
+tion, the scheduler observes the state 𝑠 = (b, Δ, w) and takes     waiting queue is exhausted. The Q-table [35] stores values
+an action 𝑎 ∈ {Add, Stop}. Here, 𝑏 is the current batch size       𝑄 (𝑠, 𝑎) for each (discretized state, action) pair and is updated
+(a proxy for GPU utilization), Δ is the loss in the shared prefix, after each episode using:
+                                                                                                                  𝑄 (𝑠 ′, 𝑎 ′ ) − 𝑄 (𝑠, 𝑎) .
+                                                                                                                                         
+and 𝑤 is the number of waiting requests sharing the prefix             𝑄 (𝑠, 𝑎) ← 𝑄 (𝑠, 𝑎) + 𝛼 𝑟 + 𝛾 max
+                                                                                                              𝑎 ′
+up to the new depth, indicating whether the locality cost             Here, 𝑟 is the observed throughput, 𝑠 ′ is the next state, 𝛼
+of this addition will be compensated by future activations.        the learning rate, and 𝛾 the discount factor, which biases the
+Both RL policies optimize the reward R = throughputdecode .        agent toward near-term throughput, consistent with real-
+Maximizing this encourages large batches and short decode          time inference. We follow an 𝜀-greedy exploration strategy:
+times (better prefix locality). The state is discretized into      at each step, a random action is selected with probability
+  ˆ Δ̂, ˆ
+(𝑏,    𝑤), where 𝑏 and 𝑤 use exponential bins, and Δ uses          𝜀, and the greedy action arg max𝑎 𝑄 (𝑠, 𝑎) otherwise. During
+coarse thresholds. The resulting table is small, hashable, and     training, 𝜀 decays from 1.0 to 𝜀 min , transitioning from full
+converges quickly under moderate load.                             exploration to near-deterministic behavior. Qualitatively, we
+                                                                   expect this policy to perform better in the long term when
+Heuristic Policy. As a baseline, we encode domain intuition        actions influence future batch composition.
+as simple rules balancing two goals: maximizing GPU utiliza-          At each step, FindBest returns the lowest-cost candidate
+tion (large batches) and preserving prefix locality (avoiding      along with (Δ, 𝑤), forming the state 𝑠. The policy (heuristic,
+large drops in the shared chain). The heuristic always ac-         bandit, or Q-learning) then selects Add or Stop. If Add, the
+cepts candidates with zero chunk loss (free additions). When       request is activated and appended to the batch; otherwise,
+                                                                      8
+Requests of a Feather Must Flock Together: Batch Size vs. Prefix Homogeneity in LLM Inference
+
+
+the batch is dispatched. After execution, the observed de-                   Metrics. We report three key metrics. Throughput (toks/s)
+code throughput is used as the reward: the bandit updates                    measures the output tokens generated per second, reflect-
+its statistics and the Q-learning agent applies the Bellman                  ing serving capacity and GPU utilization. Time between to-
+update. This has also been shown in Figure 10.                               kens (TBT) measures the average interval between decoded
+                                                                             tokens, reflecting responsiveness, especially in interactive
+4.4   Integration with vLLM and SGLang                                       settings. We also track the average batch size per forward
+                                                                             pass to relate scheduling decisions to these metrics.
+We integrate our scheduler as a lightweight layer on top of
+both vLLM [17] and SGLang [44]. The Chunked Hash Tree                        5.2    End-to-End Comparison: Feather vs Baselines
+(implemented in C++) along with shared prefix chain track-                   We evaluate a workload where the default configuration has
+ing and reinforcement learning policies operates entirely at                 5 prefix groups3 , each 5K tokens long, with roughly equal
+the scheduler level. We will upstream our changes to these                   request distribution, a request rate of 100 req/s, and 200
+repositories upon acceptance of our publication.                             output tokens per request. Such workload configurations
+                                                                             are common in prior work [27, 41] evaluating LLM serving
+5     Evaluation                                                             systems. We vary these parameters to examine how Feather
+                                                                             compares to the baselines. The token budget is 32K tokens.
+We evaluate Feather across diverse models, GPU configura-
+                                                                             For Feather’s RL policy, we find that bandit and Q-learning
+tions, and real-world datasets and scenarios. Our evaluation
+                                                                             approaches perform similarly across most settings; unless
+answers the following questions: (i) Under what workloads
+                                                                             stated otherwise, we report results using the bandit policy.
+do smaller homogeneous batches outperform larger hetero-
+geneous ones? (ii) How effective is Feather’s Chunked Hash                   Varying Input Request Rate. Figure 12(a) shows through-
+Tree compared to traditional radix-tree-based approaches?                    put (toks/s) as a function of the request rate. Across all poli-
+(iii) How do different design components of Feather (RL,                     cies, throughput increases with the request rate before satu-
+CHT) interact to produce end-to-end performance gains?                       rating. Feather (on vLLM) consistently outperforms all base-
+                                                                             lines at every request rate. At 100 req/s, Feather achieves
+5.1   Experimental Setup                                                     roughly 4× the throughput of vLLM (FCFS). Notably, this
+Models and Hardware. We evaluate three model families                        advantage is not driven by larger batch sizes. As shown in
+across multiple sizes: Qwen 0.5B, 1.5B, 8B [6], LLaMA 3                      Figure 12(b), Feather in general maintains a smaller aver-
+8B [2], and LongChat 13B [20]. Experiments are run on an                     age batch size than vLLM (FCFS), and beyond the vertical
+NVIDIA RTX 6000 Ada GPU [23] with 48 GB GDDR6, 96 MB                         line shown in the plot, Feather’s RL policy decides to have
+L2, and the maximum batch size is fixed at 500, which fits                   completely homogeneous batches. This reinforces a key in-
+within the GPU memory for most settings. We additionally                     sight: smaller, homogeneous batches outperform larger, hetero-
+evaluate on an A100-80GB GPU for comparisons involving                       geneous ones. The gradual growth in Feather’s batch size
+PAT [41], as it is specifically optimized for this hardware.                 with increasing request rate reflects its ability to efficiently
+                                                                             aggregate more requests from the same prefix group into
+Workloads. Following prior work, request arrivals are mod-                   the active batch without sacrificing locality. SGLang poli-
+eled as a Poisson process, with length pruning applied as                    cies consistently operate at smaller batch sizes than vLLM,
+required by each experiment. L-Eval [3] is a benchmark of                    as vLLM avoids double-counting shared prefix tokens to-
+human-labeled query–response pairs spanning tasks such                       ward the token budget, allowing more requests per batch.
+as summarization and question answering, with sequence                       Dynamic Batching performs similarly to vLLM (FCFS), as
+lengths ranging from 2.7K to 210.5K tokens. LongBench [7]                    all KV caches fit within GPU memory. Figure 12(c) shows
+is a collection of long-context samples across six task cate-                time between tokens (TBT). Feather (on vLLM) achieves
+gories: multi-document QA, summarization, and code com-                      substantially lower TBT than all baselines except SGLang
+pletion, with context lengths between 4K and 10K tokens.                     (FCFS), whose smaller batch sizes yield faster per-token gen-
+                                                                             eration. While SGLang’s LPM and DFS-W policies also use
+Baselines. We compare Feather against state-of-the-art                       small batch sizes, their TBT remains significantly higher
+LLM serving systems, all with prefix caching enabled. vLLM                   than Feather due to non-trivial scheduling overhead during
+[17] uses its default FCFS scheduling policy. SGLang [44] is                 batch construction. Feather implemented on SGLang also
+evaluated under FCFS, LPM, and DFS-W to cover its design                     shows similar qualitative trends and outperforms all other
+space. We also evaluate DynamicBatching [28] and PAT [41],                   SGLang policies. Unless otherwise stated, all subsequent
+both implemented on top of vLLM: DynamicBatching adjusts                     results refer to Feather implemented on vLLM.
+batch sizes based on runtime memory utilization and latency
+constraints, while PAT is a prefix-aware attention kernel that               3We also evaluate workloads without prefix sharing and show Feather
+
+reduces redundant KV cache accesses via query packing.                       performs on par with FCFS (§D.7).
+                                                                         9
+                                                                                              Saksham Rathi, Preeti, and Mythili Vutukuru
+
+
+
+
+             (a) Throughput                          (b) Average Batch Size                      (c) Time between tokens (TBT)
+                                                 Figure 12. Poisson Workload
+
+
+
+
+       (a) Throughput              (b) Average Batch Size             Figure 15. Varying Shared Figure 16. Varying Radix
+                                                                      Prefix Tokens             Tree Sharing Levels
+       Figure 13. Varying Number of Prefix Groups
+
+
+
+
+                                                                      Figure 17. Feather vs PAT         Figure 18. CPU overhead
+       (a) Throughput              (b) Average Batch Size
+                                                                      across repeated KV cache sweeps. Second, a greater number
+      Figure 14. Varying Number of Decode Tokens                      of decode iterations allows the scheduler to accumulate more
+Varying Number of Prefix Groups. Figures 13(a) and 13(b)              same-prefix requests, forming larger, more homogeneous
+show throughput and average batch size as functions of the            batches. Together, these effects drive the steady increase in
+number of prefix groups. Increasing the number of prefix              Feather’s batch size and throughput. SGLang policies follow
+groups introduces greater request heterogeneity, reducing             the opposite trajectory in batch size. Because shared prefix
+KV cache locality. This leads to a sharp throughput drop              tokens count toward the token budget, each prefill consumes
+for vLLM (FCFS), even when increasing from 1 to 2 prefix              ∼5K tokens, while each decode step contributes only one
+groups. As the number of groups increases further, FCFS               token. As the decode length increases, fewer prefills occur
+degrades rapidly: beyond 20 groups, the KV cache footprint            per step, reducing the number of new requests for batching.
+exceeds HBM capacity, causing a sharp reduction in batch
+                                                                      Varying Number of Shared Prefix Tokens. Figure 15
+size and increased recomputation. Feather mitigates this by
+                                                                      shows throughput across the length of the shared prefix.
+grouping requests with shared prefixes, increasing KV cache
+                                                                      As expected, longer prefixes increase prefill compute and
+reuse and avoiding premature evictions. As a result, Feather
+                                                                      KV cache pressure, reducing throughput across policies.
+maintains a more stable batch size and throughput across
+                                                                      Feather’s advantage grows with prefix length, driven by
+all prefix group configurations, significantly outperforming
+                                                                      higher locality gains as sequences lengthen.
+all baselines. At 100 prefix groups, Feather achieves 10×
+higher throughput than vLLM (FCFS). SGLang’s LPM and                  Varying Models. Feather consistently achieves the high-
+DFS-W policies partially mitigate evictions, achieving higher         est throughput across models and outperforms baselines in
+throughput than FCFS (SGLang) at larger group counts.                 nearly all cases. Its relative throughput advantage increases
+                                                                      with model size, as larger models spend more time in atten-
+Varying Number of Decode Tokens. Figures 14(a) and
+                                                                      tion, amplifying the benefits of KV-cache locality exploited
+14(b) show throughput and average batch size as functions of
+                                                                      by Feather. All graphs are shown in §D.2. We also compare
+decode tokens per request. Each decode requires a full sweep
+                                                                      Feather with other policies (§D.3) for the LongChat 13B
+over the KV cache. The policies exhibit two regimes sepa-
+                                                                      model, where we achieve up to 22× higher throughput com-
+rated by a crossover around 20 decode tokens. In the prefill-
+                                                                      pared to vLLM’s FCFS for larger number of prefix groups.
+dominated regime (1–20 tokens), all policies behave similarly:
+throughput increases modestly, and batch sizes converge as            Varying Radix Tree Levels. Figure 16 shows throughput
+prefills limit the impact of locality-aware scheduling. Be-           under different radix-tree sharing levels (seen in §3.1). All
+yond 20 tokens, the policies diverge sharply. Feather scales          experiments use a fixed total sequence length of 4000 tokens
+strongly with decode length, reaching ∼3800 toks/s at 200 to-         per request. For baseline policies like vLLM’s FCFS, going
+kens—over 3× higher than SGLang policies. This gain arises            from 1 to 2 or more levels of the radix tree reduces the locality
+from two factors. First, longer decode phases amplify locality        in KV cache traversal and, hence, degrades throughput. In
+                                                                 10
+Requests of a Feather Must Flock Together: Batch Size vs. Prefix Homogeneity in LLM Inference
+
+
+
+
+            (a) Mean                            (b) Sum                      Figure 21. CHT vs. Radix Figure 22. Feather: with
+                                                                             Tree                            and without RL
+          Figure 19. DRAM Bandwidth Utilization
+                                                                             Mean DRAM Activity across Various Sequence Lengths.
+                                                                             Figure 19(a) shows mean DRAM bandwidth utilization, while
+                                                                             Figure 19(b) shows the total DRAM usage over the full infer-
+                                                                             ence duration (a proxy for total memory accessed) across poli-
+                                                                             cies and shared prefix lengths. Feather consistently achieves
+                                                                             the highest bandwidth utilization due to improved spatial
+ (a) CPU Scheduler Overhead                 (b) Throughput                   locality, leading to more effective prefetching. Furthermore,
+           Figure 20. Sensitivity to Chunk Size                              more homogeneous batches also increase temporal locality,
+contrast, Feather actively preserves prefix homogeneity                      which is reflected in lower total DRAM usage. SGLang’s DFS-
+within batches, leading to stable throughput at all levels.                  W and LPM exhibit lower mean DRAM utilization because of
+                                                                             CPU scheduler stalls. However, they also achieve lower nor-
+Comparison with PAT. Figure 17 compares throughput                           malized total DRAM usage, as their prefix-aware scheduling
+across varying request rates for PAT, vLLM (FCFS), and                       occasionally forms homogeneous batches, allowing them to
+Feather on an A100-80GB GPU. PAT is specifically opti-                       partially benefit from memory locality.
+mized for this hardware through custom prefix-aware ker-
+                                                                             Effect of Chunk Size. Figures 20(a) and 20(b) show CPU
+nels. Despite this, Feather consistently matches or outper-
+                                                                             overhead and throughput across shared prefix lengths for dif-
+forms PAT across all request rates, demonstrating strong
+                                                                             ferent chunk sizes in Feather’s CHT. Increasing the chunk
+performance even on different hardware. This is particularly
+                                                                             size reduces CPU overhead by enabling coarser-grained
+notable because Feather operates purely at the scheduling
+                                                                             matching; a chunk size of 1 is equivalent to an exact radix
+layer, without any kernel-level modifications. A naive in-
+                                                                             tree. Overhead rises with prefix length due to more hash com-
+tegration of Feather and PAT performs quite similarly to
+                                                                             parisons, while throughput declines due to higher KV cache
+Feather over most regimes. As future work, we aim to more
+                                                                             memory pressure. At larger prefix lengths, the overhead
+tightly integrate Feather with prefix-aware attention ker-
+                                                                             gap between chunk size 1 and larger sizes widens substan-
+nels, enabling deeper co-design between the scheduler and
+                                                                             tially, yet throughput remains similar across all chunk sizes,
+kernel-level optimizations to further improve performance.
+                                                                             suggesting that the CPU scheduling cost, even at the finest
+5.3   Micro-Benchmarks                                                       granularity, is not the primary bottleneck in our CHT. Over-
+                                                                             all, CHT is robust against chunk size selection, and even its
+Comparing Scheduler Compute Overhead across Dif-
+                                                                             radix tree-equivalent configuration (chunk size 1) achieves
+ferent Policies. Figure 18 shows the CPU scheduling over-
+                                                                             significantly better efficiency than a conventional radix tree.
+head for each policy across different shared prefix lengths.
+We include an Oracle policy where the caller supplies prefix                 5.4    Ablation Study
+group identifiers with each request. This allows the scheduler
+                                                                             What if we Replace the Chunked Hash Tree with a
+to batch same-prefix requests without any prefix matching
+                                                                             Radix Tree? Figure 21 compares throughput and TBT when
+overhead, resulting in effectively zero scheduling cost while
+                                                                             replacing CHT with a radix tree under the same RL policy.
+preserving locality. We also show the GPU execution time
+                                                                             Across all prefix lengths, the radix tree yields much lower
+for this Oracle scheduling policy. All three realistic poli-
+                                                                             throughput. Despite homogeneous RL batching, higher CPU
+cies—Feather, LPM, and DFS-W— incur higher overhead as
+                                                                             overhead causes frequent GPU stalls. This appears as higher
+the prefix length increases due to deeper radix-tree traversals
+                                                                             TBT, indicating GPU idle time due to scheduling delays. CHT
+and larger key comparisons. However, their growth rates
+                                                                             avoids this by reducing scheduling overhead, enabling higher
+diverge significantly. At 20K tokens, LPM and DFS-W incur
+                                                                             GPU utilization and throughput.
+roughly 1,000× higher overhead than Feather. At larger
+sequence lengths, their scheduling overhead exceeds the Or-                  What if We Remove RL?. Figure 22 compares throughput
+acle GPU execution time by up to 10×. This indicates that                    with and without RL at low input rates. Without RL, CHT
+CPU overhead alone can negate the benefits of cache-aware                    still selects the best request, but batching never halts and
+batching. In contrast, Feather remains below 1% of GPU exe-                  always maximizes batch size. At <5 req/s, removing RL has
+cution time across the entire range. We do a detailed analysis               little effect. Both fall back to FCFS, adding requests to keep
+of the overheads of LPM and DFS-W policies in §D.4.                          GPUs utilized. Beyond this, the behaviors diverge. With RL,
+                                                                        11
+                                                                                                              Saksham Rathi, Preeti, and Mythili Vutukuru
+
+
+Feather detects homogeneous requests and stops batch-                                 Li, Junyang Lin, Runji Lin, Dayiheng Liu, Gao Liu, Chengqiang Lu,
+ing at the right time, achieving higher throughput despite                            Keming Lu, Jianxin Ma, Rui Men, Xingzhang Ren, Xuancheng Ren,
+smaller average batch sizes. At higher rates than shown in the                        Chuanqi Tan, Sinan Tan, Jianhong Tu, Peng Wang, Shijie Wang, Wei
+                                                                                      Wang, Shengguang Wu, Benfeng Xu, Jin Xu, An Yang, Hao Yang,
+figure, large pools enable even non-RL to form ∼500-request                           Jian Yang, Shusheng Yang, Yang Yao, Bowen Yu, Hongyi Yuan, Zheng
+homogeneous batches, leading the two curves to converge.                              Yuan, Jianwei Zhang, Xingxuan Zhang, Yichang Zhang, Zhenru Zhang,
+These results show that Feather’s RL policy makes load-                               Chang Zhou, Jingren Zhou, Xiaohuan Zhou, and Tianhang Zhu. 2023.
+aware decisions: it falls back to FCFS under low utilization                          Qwen Technical Report. arXiv preprint arXiv:2309.16609 (2023).
+to avoid GPU starvation, and closes batch formation when                          [7] Yushi Bai, Shangqing Tu, Jiajie Zhang, Hao Peng, Xiaozhi Wang,
+                                                                                      Xin Lv, Shulin Cao, Jiazheng Xu, Lei Hou, Yuxiao Dong, Jie Tang,
+homogeneity is achievable, maximizing overall throughput.                             and Juanzi Li. 2025. LongBench v2: Towards Deeper Understanding
+   Interested readers can see §D for additional results.                              and Reasoning on Realistic Long-context Multitasks. In Proceedings
+                                                                                      of the 63rd Annual Meeting of the Association for Computational
+6    Conclusion                                                                       Linguistics (Volume 1: Long Papers). Association for Computational
+In this paper, we showed that maximizing batch size alone                             Linguistics. doi:10.18653/v1/2025.acl-long.183
+                                                                                  [8] Tom B. Brown, Benjamin Mann, Nick Ryder, Melanie Subbiah, Jared
+is not sufficient for efficient LLM serving during the decode
+                                                                                      Kaplan, Prafulla Dhariwal, Arvind Neelakantan, Pranav Shyam,
+phase. Instead, we identified prefix homogeneity, the extent                          Girish Sastry, Amanda Askell, Sandhini Agarwal, Ariel Herbert-Voss,
+of the prefix shared across all requests in a batch, as a more                        Gretchen Krueger, Tom Henighan, Rewon Child, Aditya Ramesh,
+important factor for improving memory locality and reduc-                             Daniel M. Ziegler, Jeffrey Wu, Clemens Winter, Christopher Hesse,
+ing redundant KV cache accesses. Higher batch sizes lead                              Mark Chen, Eric Sigler, Mateusz Litwin, Scott Gray, Benjamin Chess,
+                                                                                      Jack Clark, Christopher Berner, Sam McCandlish, Alec Radford, Ilya
+to better GPU utilization but also reduce the length of the
+                                                                                      Sutskever, and Dario Amodei. 2020. Language models are few-
+prefix shared across all requests. Existing approaches ignore                         shot learners. In Proceedings of the 34th International Conference
+this aspect and also rely on expensive prefix detection mech-                         on Neural Information Processing Systems. Curran Associates Inc.
+anisms that introduce significant CPU overhead. To address                        [9] Jerry Chee, Yaohui Cai, Volodymyr Kuleshov, and Christopher De Sa.
+these gaps, we proposed Feather, a lightweight prefix-aware                           2023. QuIP: 2-bit quantization of large language models with guaran-
+                                                                                      tees. In Proceedings of the 37th International Conference on Neural
+scheduler that balances this trade-off between batch size and
+                                                                                      Information Processing Systems. Curran Associates Inc.
+prefix homogeneity. It uses a Chunked Hash Tree (CHT)                            [10] Sumit Kumar Dam, Choong Seon Hong, Yu Qiao, and Chaoning
+for fast prefix detection and a reinforcement learning-based                          Zhang. 2024. A Complete Survey on LLM-based AI Chatbots.
+batching policy that decides when to stop batch formation                             arXiv:2406.16937 [cs.CL] https://arxiv.org/abs/2406.16937
+based on the loss in prefix homogeneity due to the addition                      [11] Tri Dao, Daniel Y. Fu, Stefano Ermon, Atri Rudra, and Christopher
+                                                                                      Ré. 2022. FLASHATTENTION: fast and memory-efficient exact at-
+of a new request. Our results show that Feather consistently
+                                                                                      tention with IO-awareness. In Proceedings of the 36th International
+improves end-to-end throughput across diverse workloads                               Conference on Neural Information Processing Systems. Curran Asso-
+while keeping scheduling overhead low. As future work, we                             ciates Inc.
+plan to extend this approach to distributed and multi-GPU                        [12] DeepSeek-AI, Aixin Liu, Bei Feng, Bing Xue, Bingxuan Wang, Bochao
+settings. We are also looking into more adaptive and light-                           Wu, Chengda Lu, Chenggang Zhao, Chengqi Deng, Chenyu Zhang,
+                                                                                      Chong Ruan, Damai Dai, Daya Guo, Dejian Yang, Deli Chen, Dongjie Ji,
+weight learning policies that can improve robustness across
+                                                                                      Erhang Li, Fangyun Lin, Fucong Dai, Fuli Luo, Guangbo Hao, Guanting
+different workloads and deployment scenarios.                                         Chen, Guowei Li, H. Zhang, Han Bao, Hanwei Xu, Haocheng Wang,
+                                                                                      Haowei Zhang, Honghui Ding, Huajian Xin, Huazuo Gao, Hui Li,
+References                                                                            Hui Qu, J. L. Cai, Jian Liang, Jianzhong Guo, Jiaqi Ni, Jiashi Li, Jiawei
+                                                                                      Wang, Jin Chen, Jingchang Chen, Jingyang Yuan, Junjie Qiu, Junlong
+ [1] Amey Agrawal, Nitin Kedia, Ashish Panwar, Jayashree Mohan, Nipun                 Li, Junxiao Song, Kai Dong, Kai Hu, Kaige Gao, Kang Guan, Kexin
+     Kwatra, Bhargav S. Gulavani, Alexey Tumanov, and Ramachandran                    Huang, Kuai Yu, Lean Wang, Lecong Zhang, Lei Xu, Leyi Xia, Liang
+     Ramjee. 2024. Taming throughput-latency tradeoff in LLM inference                Zhao, Litong Wang, Liyue Zhang, Meng Li, Miaojun Wang, Mingchuan
+     with sarathi-serve. In Proceedings of the 18th USENIX Conference                 Zhang, Minghua Zhang, Minghui Tang, Mingming Li, Ning Tian,
+     on Operating Systems Design and Implementation. USENIX Associa-                  Panpan Huang, Peiyi Wang, Peng Zhang, Qiancheng Wang, Qihao
+     tion.                                                                            Zhu, Qinyu Chen, Qiushi Du, R. J. Chen, R. L. Jin, Ruiqi Ge, Ruisong
+ [2] AI@Meta. 2024. Llama 3 Model Card. (2024). https://github.com/meta-              Zhang, Ruizhe Pan, Runji Wang, Runxin Xu, Ruoyu Zhang, Ruyi Chen,
+     llama/llama3/blob/main/MODEL_CARD.md                                             S. S. Li, Shanghao Lu, Shangyan Zhou, Shanhuang Chen, Shaoqing
+ [3] Chenxin An, Shansan Gong, Ming Zhong, Xingjian Zhao, Mukai Li,                   Wu, Shengfeng Ye, Shengfeng Ye, Shirong Ma, Shiyu Wang, Shuang
+     Jun Zhang, Lingpeng Kong, and Xipeng Qiu. 2024. L-Eval: Insti-                   Zhou, Shuiping Yu, Shunfeng Zhou, Shuting Pan, T. Wang, Tao Yun,
+     tuting Standardized Evaluation for Long Context Language Models.                 Tian Pei, Tianyu Sun, W. L. Xiao, Wangding Zeng, Wanjia Zhao, Wei
+     In Proceedings of the 62nd Annual Meeting of the Association for                 An, Wen Liu, Wenfeng Liang, Wenjun Gao, Wenqin Yu, Wentao Zhang,
+     Computational Linguistics (Volume 1: Long Papers). Association for               X. Q. Li, Xiangyue Jin, Xianzu Wang, Xiao Bi, Xiaodong Liu, Xiaohan
+     Computational Linguistics. doi:10.18653/v1/2024.acl-long.776                     Wang, Xiaojin Shen, Xiaokang Chen, Xiaokang Zhang, Xiaosha Chen,
+ [4] Anthropic. 2024. Claude. https://claude.ai.                                      Xiaotao Nie, Xiaowen Sun, Xiaoxiang Wang, Xin Cheng, Xin Liu, Xin
+ [5] Peter Auer, Nicolò Cesa-Bianchi, and Paul Fischer. 2002. Finite-time             Xie, Xingchao Liu, Xingkai Yu, Xinnan Song, Xinxia Shan, Xinyi Zhou,
+     Analysis of the Multiarmed Bandit Problem. Machine Learning (2002).              Xinyu Yang, Xinyuan Li, Xuecheng Su, Xuheng Lin, Y. K. Li, Y. Q.
+     doi:10.1023/A:1013689704352                                                      Wang, Y. X. Wei, Y. X. Zhu, Yang Zhang, Yanhong Xu, Yanhong Xu,
+ [6] Jinze Bai, Shuai Bai, Yunfei Chu, Zeyu Cui, Kai Dang, Xiaodong Deng,             Yanping Huang, Yao Li, Yao Zhao, Yaofeng Sun, Yaohui Li, Yaohui
+     Yang Fan, Wenbin Ge, Yu Han, Fei Huang, Binyuan Hui, Luo Ji, Mei
+                                                                            12
+Requests of a Feather Must Flock Together: Batch Size vs. Prefix Homogeneity in LLM Inference
+
+
+     Wang, Yi Yu, Yi Zheng, Yichao Zhang, Yifan Shi, Yiliang Xiong, Ying            [23] NVIDIA Corporation. 2024. NVIDIA RTX 6000 Ada Generation Datasheet.
+     He, Ying Tang, Yishi Piao, Yisong Wang, Yixuan Tan, Yiyang Ma,                      https://resources.nvidia.com/en-us-briefcase-for-datasheets/proviz-
+     Yiyuan Liu, Yongqiang Guo, Yu Wu, Yuan Ou, Yuchen Zhu, Yuduan                       print-rtx6000-1?ncid=no-ncid Accessed: January 25, 2026.
+     Wang, Yue Gong, Yuheng Zou, Yujia He, Yukun Zha, Yunfan Xiong,                 [24] NVIDIA Corporation. 2026. NVIDIA Data Center GPU Manager
+     Yunxian Ma, Yuting Yan, Yuxiang Luo, Yuxiang You, Yuxuan Liu,                       (DCGM) Documentation. https://docs.nvidia.com/datacenter/dcgm/
+     Yuyang Zhou, Z. F. Wu, Z. Z. Ren, Zehui Ren, Zhangli Sha, Zhe Fu,                   latest/user-guide/.
+     Zhean Xu, Zhen Huang, Zhen Zhang, Zhenda Xie, Zhengyan Zhang,                  [25] OpenAI. 2024. ChatGPT. https://chatgpt.com.
+     Zhewen Hao, Zhibin Gou, Zhicheng Ma, Zhigang Yan, Zhihong Shao,                [26] OpenAI, Josh Achiam, Steven Adler, Sandhini Agarwal, Lama Ah-
+     Zhipeng Xu, Zhiyu Wu, Zhongyu Zhang, Zhuoshu Li, Zihui Gu, Zijia                    mad, Ilge Akkaya, Florencia Leoni Aleman, Diogo Almeida, Janko
+     Zhu, Zijun Liu, Zilin Li, Ziwei Xie, Ziyang Song, Ziyi Gao, and Zizheng             Altenschmidt, Sam Altman, Shyamal Anadkat, Red Avila, Igor
+     Pan. 2025. DeepSeek-V3 Technical Report. arXiv:2412.19437 [cs.CL]                   Babuschkin, Suchir Balaji, Valerie Balcom, Paul Baltescu, Haiming
+     https://arxiv.org/abs/2412.19437                                                    Bao, Mohammad Bavarian, Jeff Belgum, Irwan Bello, Jake Berdine,
+[13] Xin Luna Dong, Seungwhan Moon, Yifan Ethan Xu, Kshitiz Malik, and                   Gabriel Bernadett-Shapiro, Christopher Berner, Lenny Bogdonoff,
+     Zhou Yu. 2023. Towards Next-Generation Intelligent Assistants Lever-                Oleg Boiko, Madelaine Boyd, Anna-Luisa Brakman, Greg Brockman,
+     aging LLM Techniques. In Proceedings of the 29th ACM SIGKDD                         Tim Brooks, Miles Brundage, Kevin Button, Trevor Cai, Rosie Camp-
+     Conference on Knowledge Discovery and Data Mining. Association                      bell, Andrew Cann, Brittany Carey, Chelsea Carlson, Rory Carmichael,
+     for Computing Machinery. doi:10.1145/3580305.3599572                                Brooke Chan, Che Chang, Fotis Chantzis, Derek Chen, Sully Chen,
+[14] Google. 2024. Gemini. https://gemini.google.com.                                    Ruby Chen, Jason Chen, Mark Chen, Ben Chess, Chester Cho, Casey
+[15] Binyuan Hui, Jian Yang, Zeyu Cui, Jiaxi Yang, Dayiheng Liu, Lei Zhang,              Chu, Hyung Won Chung, Dave Cummings, Jeremiah Currier, Yunx-
+     Tianyu Liu, Jiajun Zhang, Bowen Yu, Keming Lu, Kai Dang, Yang                       ing Dai, Cory Decareaux, Thomas Degry, Noah Deutsch, Damien
+     Fan, Yichang Zhang, An Yang, Rui Men, Fei Huang, Bo Zheng, Yibo                     Deville, Arka Dhar, David Dohan, Steve Dowling, Sheila Dunning,
+     Miao, Shanghaoran Quan, Yunlong Feng, Xingzhang Ren, Xuancheng                      Adrien Ecoffet, Atty Eleti, Tyna Eloundou, David Farhi, Liam Fedus,
+     Ren, Jingren Zhou, and Junyang Lin. 2024. Qwen2.5-Coder Technical                   Niko Felix, Simón Posada Fishman, Juston Forte, Isabella Fulford,
+     Report. arXiv:2409.12186 [cs.CL] https://arxiv.org/abs/2409.12186                   Leo Gao, Elie Georges, Christian Gibson, Vik Goel, Tarun Gogineni,
+[16] Aditya K. Kamath, Ramya Prabhu, Jayashree Mohan, Simon Pe-                          Gabriel Goh, Rapha Gontijo-Lopes, Jonathan Gordon, Morgan Graf-
+     ter, Ramachandran Ramjee, and Ashish Panwar. 2025.                 POD-             stein, Scott Gray, Ryan Greene, Joshua Gross, Shixiang Shane Gu,
+     Attention: Unlocking Full Prefill-Decode Overlap for Faster LLM In-                 Yufei Guo, Chris Hallacy, Jesse Han, Jeff Harris, Yuchen He, Mike
+     ference. In Proceedings of the 30th ACM International Conference                    Heaton, Johannes Heidecke, Chris Hesse, Alan Hickey, Wade Hickey,
+     on Architectural Support for Programming Languages and Operating                    Peter Hoeschele, Brandon Houghton, Kenny Hsu, Shengli Hu, Xin
+     Systems, Volume 2. Association for Computing Machinery. doi:10.                     Hu, Joost Huizinga, Shantanu Jain, Shawn Jain, Joanne Jang, Angela
+     1145/3676641.3715996                                                                Jiang, Roger Jiang, Haozhun Jin, Denny Jin, Shino Jomoto, Billie Jonn,
+[17] Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin                         Heewoo Jun, Tomer Kaftan, Łukasz Kaiser, Ali Kamali, Ingmar Kan-
+     Zheng, Cody Hao Yu, Joseph Gonzalez, Hao Zhang, and Ion Stoica.                     itscheider, Nitish Shirish Keskar, Tabarak Khan, Logan Kilpatrick,
+     2023. Efficient Memory Management for Large Language Model Serv-                    Jong Wook Kim, Christina Kim, Yongjik Kim, Jan Hendrik Kirchner,
+     ing with PagedAttention. In Proceedings of the 29th Symposium on                    Jamie Kiros, Matt Knight, Daniel Kokotajlo, Łukasz Kondraciuk, An-
+     Operating Systems Principles. Association for Computing Machinery.                  drew Kondrich, Aris Konstantinidis, Kyle Kosic, Gretchen Krueger,
+     doi:10.1145/3600006.3613165                                                         Vishal Kuo, Michael Lampe, Ikai Lan, Teddy Lee, Jan Leike, Jade Leung,
+[18] Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio Petroni, Vladimir              Daniel Levy, Chak Ming Li, Rachel Lim, Molly Lin, Stephanie Lin, Ma-
+     Karpukhin, Naman Goyal, Heinrich Küttler, Mike Lewis, Wen-tau                       teusz Litwin, Theresa Lopez, Ryan Lowe, Patricia Lue, Anna Makanju,
+     Yih, Tim Rocktäschel, Sebastian Riedel, and Douwe Kiela. 2020.                      Kim Malfacini, Sam Manning, Todor Markov, Yaniv Markovski, Bianca
+     Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks.                   Martin, Katie Mayer, Andrew Mayne, Bob McGrew, Scott Mayer McK-
+     In Advances in Neural Information Processing Systems. Curran As-                    inney, Christine McLeavey, Paul McMillan, Jake McNeil, David Med-
+     sociates, Inc. https://proceedings.neurips.cc/paper_files/paper/2020/               ina, Aalok Mehta, Jacob Menick, Luke Metz, Andrey Mishchenko,
+     file/6b493230205f780e1bc26945df7481e5-Paper.pdf                                     Pamela Mishkin, Vinnie Monaco, Evan Morikawa, Daniel Mossing,
+[19] Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio Petroni, Vladimir              Tong Mu, Mira Murati, Oleg Murk, David Mély, Ashvin Nair, Rei-
+     Karpukhin, Naman Goyal, Heinrich Küttler, Mike Lewis, Wen-tau                       ichiro Nakano, Rajeev Nayak, Arvind Neelakantan, Richard Ngo,
+     Yih, Tim Rocktäschel, Sebastian Riedel, and Douwe Kiela. 2020.                      Hyeonwoo Noh, Long Ouyang, Cullen O’Keefe, Jakub Pachocki, Alex
+     Retrieval-augmented generation for knowledge-intensive NLP tasks.                   Paino, Joe Palermo, Ashley Pantuliano, Giambattista Parascandolo,
+     In Proceedings of the 34th International Conference on Neural                       Joel Parish, Emy Parparita, Alex Passos, Mikhail Pavlov, Andrew Peng,
+     Information Processing Systems. Curran Associates Inc.                              Adam Perelman, Filipe de Avila Belbute Peres, Michael Petrov, Hen-
+[20] Dacheng Li, Rulin Shao, Anze Xie, Ying Sheng, Lianmin Zheng,                        rique Ponde de Oliveira Pinto, Michael, Pokorny, Michelle Pokrass,
+     Joseph E. Gonzalez, Ion Stoica, Xuezhe Ma, and Hao Zhang. 2023.                     Vitchyr H. Pong, Tolly Powell, Alethea Power, Boris Power, Elizabeth
+     How Long Can Open-Source LLMs Truly Promise on Context Length?                      Proehl, Raul Puri, Alec Radford, Jack Rae, Aditya Ramesh, Cameron
+     https://lmsys.org/blog/2023-06-29-longchat                                          Raymond, Francis Real, Kendra Rimbach, Carl Ross, Bob Rotsted,
+[21] Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Guangxuan Xiao,                     Henri Roussez, Nick Ryder, Mario Saltarelli, Ted Sanders, Shibani San-
+     and Song Han. 2025. AWQ: Activation-aware Weight Quantization                       turkar, Girish Sastry, Heather Schmidt, David Schnurr, John Schulman,
+     for On-Device LLM Compression and Acceleration. (2025). doi:10.                     Daniel Selsam, Kyla Sheppard, Toki Sherbakov, Jessica Shieh, Sarah
+     1145/3714983.3714987                                                                Shoker, Pranav Shyam, Szymon Sidor, Eric Sigler, Maddie Simens,
+[22] Zejia Lin, Hongxin Xu, Guanyi Chen, Zhiguang Chen, Yutong Lu,                       Jordan Sitkin, Katarina Slama, Ian Sohl, Benjamin Sokolowsky, Yang
+     and Xianwei Zhang. 2026. Bullet: Boosting GPU Utilization for LLM                   Song, Natalie Staudacher, Felipe Petroski Such, Natalie Summers, Ilya
+     Serving via Dynamic Spatial-Temporal Orchestration. In Proceedings                  Sutskever, Jie Tang, Nikolas Tezak, Madeleine B. Thompson, Phil Tillet,
+     of the 31st ACM International Conference on Architectural Support                   Amin Tootoonchian, Elizabeth Tseng, Preston Tuggle, Nick Turley,
+     for Programming Languages and Operating Systems, Volume 2. As-                      Jerry Tworek, Juan Felipe Cerón Uribe, Andrea Vallone, Arun Vi-
+     sociation for Computing Machinery. doi:10.1145/3779212.3790135                      jayvergiya, Chelsea Voss, Carroll Wainwright, Justin Jay Wang, Alvin
+
+                                                                               13
+                                                                                                             Saksham Rathi, Preeti, and Mythili Vutukuru
+
+
+     Wang, Ben Wang, Jonathan Ward, Jason Wei, CJ Weinmann, Akila                      Fast Large Language Model Serving for RAG with Cached Knowl-
+     Welihinda, Peter Welinder, Jiayi Weng, Lilian Weng, Matt Wiethoff,                edge Fusion. In Proceedings of the Twentieth European Conference
+     Dave Willner, Clemens Winter, Samuel Wolrich, Hannah Wong, Lau-                   on Computer Systems. Association for Computing Machinery. doi:10.
+     ren Workman, Sherwin Wu, Jeff Wu, Michael Wu, Kai Xiao, Tao Xu,                   1145/3689031.3696098
+     Sarah Yoo, Kevin Yu, Qiming Yuan, Wojciech Zaremba, Rowan Zellers,           [40] Lu Ye, Ze Tao, Yong Huang, and Yang Li. 2024. ChunkAttention: Effi-
+     Chong Zhang, Marvin Zhang, Shengjia Zhao, Tianhao Zheng, Jun-                     cient Self-Attention with Prefix-Aware KV Cache and Two-Phase Par-
+     tang Zhuang, William Zhuk, and Barret Zoph. 2024. GPT-4 Technical                 tition. In Proceedings of the 62nd Annual Meeting of the Association
+     Report. arXiv:2303.08774 [cs.CL] https://arxiv.org/abs/2303.08774                 for Computational Linguistics (Volume 1: Long Papers). Association
+[27] Zaifeng Pan, Yitong Ding, Yue Guan, Zheng Wang, Zhongkai Yu,                      for Computational Linguistics. doi:10.18653/v1/2024.acl-long.623
+     Xulong Tang, Yida Wang, and Yufei Ding. 2025. FastTree: Op-                  [41] Jinjun Yi, Zhixin Zhao, Yitao Hu, Ke Yan, Weiwei Sun, Hao Wang,
+     timizing Attention Kernel and Runtime for Tree-Structured LLM                     Laiping Zhao, Yuhao Zhang, Wenxin Li, and Keqiu Li. 2026. PAT:
+     Inference. In Proceedings of Machine Learning and Systems. ML-                    Accelerating LLM Decoding via Prefix-Aware Attention with Re-
+     Sys.       https://proceedings.mlsys.org/paper_files/paper/2025/file/             source Efficient Multi-Tile Kernel. In Proceedings of the 31st ACM
+     96894468eb44631a32d7ebd56f9892c7-Paper-Conference.pdf                             International Conference on Architectural Support for Programming
+[28] Bowen Pang, Kai Li, and Feifan Wang. 2025. Optimizing LLM Infer-                  Languages and Operating Systems, Volume 2. Association for Com-
+     ence Throughput via Memory-aware and SLA-constrained Dynamic                      puting Machinery. doi:10.1145/3779212.3790200
+     Batching. arXiv preprint arXiv:2503.05248 (2025).                            [42] Chen Zhang, Kuntai Du, Shu Liu, Woosuk Kwon, Xiangxi Mo, Yufeng
+[29] Ivy Bo Peng, Roberto Gioiosa, Gokcen Kestor, Pietro Cicotti, Er-                  Wang, Xiaoxuan Liu, Kaichao You, Zhuohan Li, Mingsheng Long,
+     win Laure, and Stefano Markidis. 2017. Exploring the Performance                  Jidong Zhai, Joseph Gonzalez, and Ion Stoica. 2025. Jenga: Effec-
+     Benefit of Hybrid Memory System on HPC Environments. In 2017                      tive Memory Management for Serving LLM with Heterogeneity.
+     IEEE International Parallel and Distributed Processing Symposium                  In Proceedings of the ACM SIGOPS 31st Symposium on Operating
+     Workshops (IPDPSW). IEEE. doi:10.1109/ipdpsw.2017.115                             Systems Principles. Association for Computing Machinery. doi:10.
+[30] Ethan Perez, Douwe Kiela, and Kyunghyun Cho. 2021. True                           1145/3731569.3764823
+     Few-Shot Learning with Language Models. In Advances in                       [43] Yilong Zhao, Shuo Yang, Kan Zhu, Lianmin Zheng, Baris Kasikci,
+     Neural Information Processing Systems. Curran Associates,                         Yifan Qiao, Yang Zhou, Jiarong Xing, and Ion Stoica. 2026. Blend-
+     Inc.      https://proceedings.neurips.cc/paper_files/paper/2021/file/             Serve: Optimizing Offline Inference with Resource-Aware Batch-
+     5c04925674920eb58467fb52ce4ef728-Paper.pdf                                        ing. In Proceedings of the 31st ACM International Conference on
+[31] Ramya Prabhu, Ajay Nayak, Jayashree Mohan, Ramachandran Ramjee,                   Architectural Support for Programming Languages and Operating
+     and Ashish Panwar. 2025. vAttention: Dynamic Memory Manage-                       Systems, Volume 2. Association for Computing Machinery. doi:10.
+     ment for Serving LLMs without PagedAttention. In Proceedings of                   1145/3779212.3790133
+     the 30th ACM International Conference on Architectural Support for           [44] Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue Sun, Jeff
+     Programming Languages and Operating Systems, Volume 1. Associa-                   Huang, Cody Hao Yu, Shiyi Cao, Christos Kozyrakis, Ion Sto-
+     tion for Computing Machinery. doi:10.1145/3669940.3707256                         ica, Joseph E. Gonzalez, Clark Barrett, and Ying Sheng. 2024.
+[32] Qidong Su, Wei Zhao, Xin Li, Muralidhar Andoorveedu, Chenhao                      SGLang: efficient execution of structured language model programs.
+     Jiang, Zhanda Zhu, Kevin Song, Christina Giannoula, and Gennady                   In Proceedings of the 38th International Conference on Neural
+     Pekhimenko. 2025. Seesaw: High-throughput LLM Inference via Model                 Information Processing Systems. Curran Associates Inc.
+     Re-sharding. arXiv:2503.06433 [cs.DC] https://arxiv.org/abs/2503.            [45] Wanyi Zheng, Minxian Xu, Shengye Song, and Kejiang Ye. 2025.
+     06433                                                                             BucketServe: Bucket-Based Dynamic Batching for Smart and Ef-
+[33] The Big Prompt Library Contributors. 2024. The Big Prompt Library:                ficient LLM Inference Serving. arXiv:2507.17120 [cs.DC] https:
+     A Collection of Prompts, System Prompts and LLM Instructions. https:              //arxiv.org/abs/2507.17120
+     //github.com/0xeb/TheBigPromptLibrary. GitHub repository.                    [46] Zhen Zheng, Xin Ji, Taosong Fang, Fanghao Zhou, Chuanjie Liu, and
+[34] vLLM Project Contributors. 2024. Automatic Prefix Caching. https://               Gang Peng. 2025. BatchLLM: Optimizing Large Batched LLM Inference
+     docs.vllm.ai/en/stable/design/prefix_caching/. vLLM Documentation.                with Global Prefix Sharing and Throughput-oriented Token Batching.
+     Accessed: 2026-03-10.                                                             arXiv:2412.03594 [cs.CL] https://arxiv.org/abs/2412.03594
+[35] Christopher J. C. H. Watkins and Peter Dayan. 1992. Q-Learning.              [47] Yinmin Zhong, Shengyu Liu, Junda Chen, Jianbo Hu, Yibo Zhu, Xu-
+     Machine Learning (1992). doi:10.1007/BF00992698                                   anzhe Liu, Xin Jin, and Hao Zhang. 2024. DistServe: disaggregat-
+[36] Jason Wei, Yi Tay, Rishi Bommasani, Colin Raffel, Barret Zoph, Sebas-             ing prefill and decoding for goodput-optimized large language model
+     tian Borgeaud, Dani Yogatama, Maarten Bosma, Denny Zhou, Donald                   serving. In Proceedings of the 18th USENIX Conference on Operating
+     Metzler, Ed H. Chi, Tatsunori Hashimoto, Oriol Vinyals, Percy Liang,              Systems Design and Implementation. USENIX Association.
+     Jeff Dean, and William Fedus. 2022. Emergent Abilities of Large Lan-
+     guage Models. Transactions on Machine Learning Research (2022).
+     https://openreview.net/forum?id=yzkSU5zdwD Survey Certification.
+[37] Bingyang Wu, Shengyu Liu, Yinmin Zhong, Peng Sun, Xuanzhe Liu,
+     and Xin Jin. 2024. LoongServe: Efficiently Serving Long-Context Large        A     Experimental Setup of §3.1
+     Language Models with Elastic Sequence Parallelism. In Proceedings of
+     the ACM SIGOPS 30th Symposium on Operating Systems Principles.               A.1    Two Large Prefixes - Heterogeneity
+     Association for Computing Machinery. doi:10.1145/3694715.3695948
+                                                                                  Figure 23 shows the visualization of the experiment corre-
+[38] Jinwei Yao, Kaiqi Chen, Kexun Zhang, Jiaxuan You, Binhang
+     Yuan, Zeke Wang, and Tao Lin. 2024. DeFT: Decoding with                      sponding to takeaway 1 of §3. We have a total of 500 requests,
+     Flash Tree-attention for Efficient Tree-structured LLM Inference.            each using one of the prefixes 𝐴 or 𝐵. These prefixes are 10K
+     In International Conference on Learning Representations. https:              tokens long, and each query has a unique 20 token-long suf-
+     //api.semanticscholar.org/CorpusID:268819748                                 fix. 𝑓 ∈ [0, 1] denotes the fraction of requests using prefix 𝐴.
+[39] Jiayi Yao, Hanchen Li, Yuhan Liu, Siddhant Ray, Yihua Cheng, Qizheng         When 𝑓 is either 0 or 1, the batch is homogeneous; otherwise,
+     Zhang, Kuntai Du, Shan Lu, and Junchen Jiang. 2025. CacheBlend:
+                                                                                  two prefix groups coexist.
+                                                                             14
+Requests of a Feather Must Flock Together: Batch Size vs. Prefix Homogeneity in LLM Inference
+
+
+A.2    Fractional Sharing
+Figure 24 shows the visualization of the experiment corre-
+sponding to takeaway 2 of §3. We have a total of 100 requests,
+each with a length of 2K tokens. Each request shares a com-
+mon prefix of length 2𝐾 × 𝑓 tokens, where 𝑓 ∈ [0, 1], with
+the remaining 2𝐾 × (1 − 𝑓 ) unique.
+                                                                                                Figure 24. Fractional Sharing
+A.3    Radix Tree Sharing Patterns
+Figure 25 shows the visualization corresponding to takeaway
+4 in §3. We consider four different radix tree sharing pat-
+terns. The sequence length in each case is fixed at 4𝐿. (i) In
+Figure 25(a), the entire 4𝐿 prefix is shared across all requests.
+                                                                             (a)
+(ii) In Figure 25(b), the tree has two levels. The first level, of           1-level (b) 2 levels        (c) 3 levels          (d) 4 levels
+length 𝐿, is shared by all requests, while the second level con-
+                                                                                          Figure 25. Radix Tree Sharing Levels
+sists of two branches, each of length 3𝐿. (iii) In Figure 25(c),
+the tree has three levels with lengths 𝐿, 𝐿, and 2𝐿, and with
+1, 2, and 4 branches at each level, respectively. (iv) In Fig-
+ure 25(d), the tree has four levels, each of length 𝐿, with 1, 2,
+4, and 8 branches at successive levels.
+
+B     Additional Results from §3.1
+Below, we present a set of experiments to strengthen our                              (a) Throughput                    (b) KV Cache Memory
+observations from §3.1 regarding prefix homogeneity.
+                                                                                      Figure 26. Throughput and KV Cache Size
+B.1    Effect of Total KV Cache Size
+Figure 26 illustrates vLLM’s FCFS throughput alongside the
+total KV cache memory footprint for prefix tokens in the
+Qwen 0.5B model, evaluated across varying prefix lengths
+and numbers of prefix groups. As expected, throughput de-
+creases as the prefix sequence length increases. A more pro-
+nounced drop is observed when the number of prefix groups                            (a) Visualization                    (b) Throughput
+increases from 1 to 2, which can be attributed to a loss of                      Figure 27. Key Observations on Prefix Homogeneity
+locality. Beyond this point, however, throughput remains
+                                                                             threshold is exceeded. This indicates that effective spatial
+relatively stable. This suggests that increasing the number of
+                                                                             and temporal locality depend more on whether the subset of
+prefix groups further does not significantly degrade temporal
+                                                                             KV blocks actively accessed by batched requests at a given
+or spatial locality, indicating that most of the locality loss oc-
+                                                                             time (i.e. the dynamic working set) fits in the L2 cache. It
+curs in the transition from a single group to multiple groups.
+                                                                             is intuitive that this dynamic working set is smaller in size
+Moreover, this drop from 1 to 2 prefix groups is observable
+                                                                             for prefix-homogeneous batches which explains the higher
+only for larger shared prefix lengths where temporal and
+                                                                             throughput gains achieved for such batches. Moreover, even
+spatial locality benefits kick in.
+                                                                             for such a small model, the model weights are already large
+   Another question to ask if the high throughput values
+                                                                             enough to prevent the entire KV cache to reside in L2. There-
+are correlated with the entire KV cache working set fitting
+                                                                             fore, performance gains due to prefix homogeneity primarily
+into one of the cache levels. L1 cache size is typically in KBs,
+                                                                             stem from a smaller dynamic working set of the KV cache.
+which is too small even for tens of tokens. Therefore, we
+focus on the L2 cache, which is 96 MB in size for the GPU on                 B.2    Key Observations on Prefix Homogeneity
+which these experiments were run. In the top-left region of
+                                                                             We consider an additional experiment where each request
+the heatmap, the entire KV cache fits within this size. How-
+                                                                             has a sequence length of 10𝐾 tokens. As illustrated in Fig-
+ever, no clear throughput degradation is observed once this
+                                                                             ure 27(a), a fraction 𝑓1 ∈ [0, 1] of this sequence is shared as
+                                                                             a common prefix across all 500 requests in the batch. The
+                                                                             remaining 10𝐾 (1 − 𝑓1 ) tokens constitute the suffix of each
+                                                                             request. Within the batch, a fraction 𝑓2 ∈ [0, 1] of requests
+                                                                             share an identical suffix, denoted as 𝐴. The remaining frac-
+                                                                             tion (1− 𝑓2 ) has suffixes drawn from one of 50 distinct groups,
+                Figure 23. Two Large Prefixes                           15
+                                                                                                      Saksham Rathi, Preeti, and Mythili Vutukuru
+
+
+ Variable           Explanation
+ 𝑇                  Sequence length in tokens
+ 𝐶                  Number of chunks in a sequence
+ 𝐾                  Chunk size
+ 𝐻                  Hash vector
+ 𝑟                  Request
+ 𝑊                  Number of waiting requests
+                                                                                Figure 28. Hash Computation in Chunked Hash Tree
+ 𝑊ℎ                 Average number of waiting requests sharing a hash
+ (𝑙 ∗, ℎ ∗ )        Shared prefix tip
+ ℎ𝑙𝑟                Hash at level 𝑙 of request 𝑟
+                                                                              in parallel across chunks. The key property we want is that
+ working_set        Working set                                               all requests sharing the first 𝑐 · 𝐾 tokens produce an identi-
+ waiting            Reverse index from hashes to waiting requests             cal ℎ𝑐 . This is achieved by partitioning the token sequence
+ waiting_heap       Min-heap                                                  into chunks 𝑆𝑐 = (𝑡 (𝑐 −1)𝐾+1, . . . , 𝑡𝑐𝐾 ), hashing each chunk
+ request_hashes     Map from request to its hash vector
+ miss               Map from request to its missing count                     independently in parallel, and then chaining the results via
+ active             Set of requests present in the current batch              ℎ𝑐 = Hash(ℎ𝑐 −1 ∥ Hash(𝑆𝑐 )), with ℎ 0 set to a fixed initial-
+ waiting_requests   Set of waiting requests                                   ization constant (Algorithm 2). With parallel workers, the
+ ref                Map from hash to number of active requests sharing
+                    it
+                                                                              dominant hashing phase runs in O (𝐾) per worker rather
+                                                                              than O (𝑇 ) sequentially, reducing overall wall-clock time to
+            Table 2. Variables and Notations Used
+                                                                              O (𝐾 + 𝐶); the subsequent chaining pass costs only O (𝐶)
+𝐵 1, . . . , 𝐵 50 . Figure 27(b) presents the throughput as we vary           and is negligible in practice. This parallelization is most ben-
+𝑓1 and 𝑓2 . Consistent with the observations in §3.1, increasing              eficial when 𝐾 is large, as each chunk contains more tokens
+𝑓1 improves throughput due to enhanced temporal and spa-                      and therefore represents a heavier independent unit of work,
+tial locality in KV cache accesses. Additionally, we observe a                allowing parallel workers to amortize scheduling overhead
+sharp increase in throughput when 𝑓2 changes from 0.8 to                      across a larger payload and yielding greater absolute speedup
+1. This occurs because at 𝑓2 = 1, the entire batch becomes                    over the sequential baseline. Both algorithms produce a
+homogeneous, resulting in fully aligned KV cache traversal.                   hash vector satisfying the prefix-consistency property—all
+Throughput is significantly lower at smaller values of 𝑓1 ,                   requests sharing the first 𝑐 · 𝐾 tokens yield the same ℎ𝑐 , yet
+primarily because limited GPU memory leads to frequent                        the two vectors differ in their actual hash values, as Algo-
+cache evictions. This is further supported by the increase in                 rithm 2 is a distinct formulation rather than a parallelized
+throughput with rising 𝑓2 at low 𝑓1 , as more requests share                  execution of Algorithm 1.
+the suffix 𝐴, reducing eviction frequency. However, once
+the working set fits within GPU memory (around 𝑓1 = 0.8),                     C.3   Insertion
+throughput remains nearly constant for all 𝑓2 < 1, indicating                 Algorithm 3 provides the pseudo-code for the Insert proce-
+that residual heterogeneity has minimal impact. Overall, this                 dure. Given a request with a token sequence, we compute
+experiment consolidates the key insights discussed in §3.1.                   its cumulative prefix-hash vector using ComputeHashes
+                                                                              and store it in a dictionary that maps each request to its
+C     Operations of Chunked Hash Tree                                         hashes for easier reuse later (lines 1-2). For each level, we
+This section provides pseudo-codes and details of various                     retrieve the corresponding hash and check whether the tuple
+algorithms used in the Chunked Hash Tree (§4.2).                              is present in the working set; if not, the missing count is in-
+                                                                              cremented (lines 6-7). Simultaneously, the request is inserted
+C.1   Variables and Notations                                                 into the reverse index (line 9), which maps each hash to the
+Table 2 provides a list of all the variables and notations used               set of waiting requests containing it and supports efficient
+in the following pseudo-codes.
+                                                                              Algorithm 1 ComputeHashes(S, K)
+C.2   Prefix Hash Computation
+The goal is to efficiently compute prefix-aligned hashes at                   Require: Token sequence (𝑡 1, . . . , 𝑡𝑇 ); chunk size 𝐾
+fixed chunk boundaries. Algorithm 1 computes the hash                         Ensure: Cumulative prefix-hash vector 𝐻 = (ℎ 1, . . . , ℎ𝐶 )
+                                                                               1: 𝐻 ← []; 𝐶 ← ⌈𝑇 /𝐾⌉
+vector for a token sequence using an incremental hashing
+                                                                               2: Initialise incremental xxHash-64 state 𝑠
+scheme (Figure 28). Instead of recomputing hashes for each
+                                                                               3: for 𝑖 ← 1 to 𝑇 do
+prefix independently, the algorithm maintains a streaming
+hash state that is updated once per token. The algorithm                       4:     Feed 𝑡𝑖 into 𝑠
+processes each token exactly once and performs constant-                       5:     if 𝑖 mod 𝐾 = 0 or 𝑖 = 𝑇 then
+                                                                               6:          𝐻 .Append(Digest(𝑠))
+time updates to the hash state. As a result, it runs in O (𝑇 )
+                                                                               7:     end if
+time and produces 𝐶 = ⌈𝑇 /𝐾⌉ hash values, yielding O (𝐶)
+                                                                               8: end for
+output space. While Algorithm 1 processes tokens sequen-
+                                                                               9: return 𝐻
+tially, the prefix-hash vector can equivalently be computed
+                                                                         16
+Requests of a Feather Must Flock Together: Batch Size vs. Prefix Homogeneity in LLM Inference
+
+
+Algorithm 2 ComputeHashesParallel(S, K)                                      Algorithm 4 FindBest()
+Require: Token sequence (𝑡 1, . . . , 𝑡𝑇 ); chunk size 𝐾                     Require: waiting_heap; miss; active; tip (ℓ ∗, ℎ ∗ );
+Ensure: Cumulative prefix-hash vector 𝐻 = (ℎ 1, . . . , ℎ𝐶 )                     working_set; request_hashes
+ 1: 𝐶 ← ⌈𝑇 /𝐾⌉                                                               Ensure: (𝑟 ∗, ℓbefore
+                                                                                              ∗       ∗ , peers) or ⊥
+                                                                                                   , ℓafter
+ 2: ℎ 0 ← InitConst                                                           1: if waiting_requests = ∅ then return ⊥
+ 3: parallel for 𝑐 ← 1 to 𝐶 do ⊲ Independent per-chunk                        2: end if
+    hashes                                                                    3: if cache_valid then return cached_result
+ 4:      𝑆𝑐 ← (𝑡 (𝑐 −1)𝐾+1, . . . , 𝑡 min(𝑐𝐾,𝑇 ) )                            4: end if
+ 5:      ℓ𝑐 ← Hash(𝑆𝑐 )                         ⊲ Each chunk hashed           5: while waiting_heap ≠ ∅ do
+    independently                                                             6:     (𝑚, 𝑟 ) ← waiting_heap.Pop()
+ 6: end parallel for                                                          7:     if 𝑟 ∈ active or 𝑟 ∉ miss or miss[𝑟 ] ≠ 𝑚 then
+ 7: for 𝑐 ← 1 to 𝐶 do                  ⊲ Sequential prefix chaining              continue
+ 8:     ℎ𝑐 ← Hash(ℎ𝑐 −1 ∥ ℓ𝑐 )                                                8:     end if
+ 9: end for                                                                   9:     𝑟 ∗ ← 𝑟 ; waiting_heap.Push(𝑚, 𝑟 ∗ ) ⊲ restore for
+10: return 𝐻 = (ℎ 1, . . . , ℎ𝐶 )                                                future calls
+                                                                             10:       ∗
+                                                                                     ℓbefore ← ℓ∗
+                                                                             11:       ∗
+                                                                                     ℓafter  ← ℓ where ℓ is the largest ℓ ≤ min(ℓ ∗, |𝐻𝑟 ∗ |)
+Algorithm 3 Insert(r, S)                                                                    ∗
+                                                                                  s.t. (ℓ, ℎ𝑟ℓ ) ∈ working_set
+Require: 𝑟 ; token sequence 𝑆; working_set; waiting;                                                                                    ∗
+
+    waiting_heap                                                              12:      peers ← |{𝑤 ∈ waiting_requests : ℎ ℓ𝑤∗       = ℎ𝑟ℓ ∗ }|
+                                                                                                                            after       after
+Ensure: 𝑟 registered and ready for scheduling                                 13:    Cache and return (𝑟 ∗, ℓbefore
+                                                                                                             ∗         ∗ , peers)
+                                                                                                                    , ℓafter
+ 1: 𝐻𝑟 ← ComputeHashes(𝑆, 𝐾)                                                  14: end while
+ 2: request_hashes[𝑟 ] ← 𝐻𝑟                                                   15: return ⊥
+ 3: 𝑚𝑟 ← 0
+ 4: for ℓ ← 1 to |𝐻𝑟 | do
+ 5:    ℎ ← ℎ𝑟ℓ
+                                                                             hash vector, selecting the deepest level such that the corre-
+ 6:     if (ℓ, ℎ) ∉ working_set then
+                                                                             sponding level-hash tuple exists in the working set, which
+ 7:         𝑚𝑟 ← 𝑚𝑟 + 1
+                                                                             corresponds to the least common ancestor with the active
+ 8:     end if
+                                                                             set under the current state. The peer count is computed by
+ 9:     waiting[ℎ] ← waiting[ℎ] ∪ {𝑟 }
+                                                                             counting waiting requests whose hash at that level matches
+10: end for
+                                                                             that of the candidate request. The result is cached and reused
+11: miss[𝑟 ] ← 𝑚𝑟
+                                                                             until either the working set or the waiting queue changes,
+12: waiting_heap.Push(𝑚𝑟 , 𝑟 )
+                                                                             avoiding redundant recomputation across repeated calls. If
+                                                                             no valid request is found, the procedure returns ⊥.
+lookup of prefix-sharing candidates. After processing all lev-
+els, we store the miss count in a map and insert the tuple                   C.5    Adding a Request to the Active Batch
+of miss count and the request into the min-heap, which is                    Given a request with its prefix-hash vector, the AddToBatch
+keyed by missing count, enabling efficient retrieval of the                  procedure promotes it to the active set (line 1) and updates
+most compatible request (lines 11-12). The design avoids                     the working set, reference counts, and other metadata in a
+any updates to the working set or reference counts during                    single backward pass over the prefix-hash vector. For each
+insertion, ensuring low overhead.                                            level, if the reference count of the corresponding hash is zero
+                                                                             (no other active request shares it), the level-hash tuple is
+C.4    Finding the Best Request                                              inserted into the working set, and all corresponding wait-
+The FindBest procedure selects the most compatible wait-                     ing requests have their miss counts decremented and are
+ing request by querying the min-heap while skipping stale                    reinserted into the waiting heap (lines 7-12). The reference
+entries arising from lazy updates until a valid minimum is                   counts are incremented at all levels (line 14). In parallel, the
+found (lines 6-8). Once a candidate is identified, it is rein-               shared prefix tip is recomputed by tracking the deepest level
+serted into the heap for future activations in case the RL                   at which the level-hash tuple remains in the working set;
+policy decides to add this request to the batch (line 9), and                the first such match during the backward traversal deter-
+three quantities are computed without modifying the system                   mines the new tip (lines 15-17), while the loop continues to
+state: the current tip depth, the prospective depth, and the                 ensure that all state updates are applied. If this is the first
+number of peers sharing the resulting prefix. The prospective                active request, the tip is initialized directly to the end of its
+depth is obtained via a backward scan over the cumulative                    prefix-hash vector.
+                                                                        17
+                                                                                                  Saksham Rathi, Preeti, and Mythili Vutukuru
+
+
+Algorithm 5 AddToBatch(r)                                                Algorithm 6 Finish(r)
+Require: 𝐻𝑟 ; ref; working_set; waiting; miss; waiting_heap;             Require: 𝐻𝑟 ; ref; working_set; waiting; miss; waiting_heap;
+    tip (ℓ ∗, ℎ ∗ ); active                                                  tip (ℓ ∗, ℎ ∗ ); active
+Ensure: Updated ref, working_set, miss, (ℓ ∗, ℎ ∗ )                      Ensure: Updated ref, working_set, miss, (ℓ ∗, ℎ ∗ )
+ 1: active       ← active ∪ {𝑟 }; waiting_requests ←                      1: active ← active \ {𝑟 }
+    waiting_requests \ {𝑟 }                                               2: for ℓ ← 1 to |𝐻𝑟 | do
+ 2: if |active| = 1 then                                                  3:     ref [ℎ𝑟ℓ ] −= 1
+ 3:      (ℓ ∗, ℎ ∗ ) ← (|𝐻𝑟 |, ℎ𝑟|𝐻𝑟 | ); return                          4:     if ref [ℎ𝑟ℓ ] = 0 then
+ 4: end if                                                                5:            working_set ← working_set \ {(ℓ, ℎ𝑟ℓ )}
+ 5: ℓtip ← min(ℓ ∗, |𝐻𝑟 |); (ℓ ∗, ℎ ∗ ) ← (0, ⊥)                          6:            for 𝑤 ∈ waiting[ℎ𝑟ℓ ], 𝑤 ∉ active do
+ 6: for ℓ ← |𝐻𝑟 | downto 1 do                                             7:                  miss[𝑤] += 1;
+ 7:      if ref [ℎ𝑟ℓ ] = 0 then                                           8:                  waiting_heap.Push(miss[𝑤], 𝑤)
+ 8:            working_set ← working_set ∪ {(ℓ, ℎ𝑟ℓ )}                    9:            end for
+ 9:            for 𝑤 ∈ waiting[ℎ𝑟ℓ ], 𝑤 ∉ active do                      10:     end if
+10:                  miss[𝑤] −= 1;                                       11: end for
+11:                  waiting_heap.Push(miss[𝑤], 𝑤)                       12: if active = ∅ then
+12:            end for                                                   13:      (ℓ ∗, ℎ ∗ ) ← (0, ⊥); return
+13:      end if                                                          14: end if
+14:      ref [ℎ𝑟ℓ ] += 1                                                 15: if |active| = 1 then
+15:      if ℓ ∗ = 0 and ℓ ≤ ℓtip and (ℓ, ℎ𝑟ℓ ) ∈ working_set             16:     let 𝑞 be the sole element of active
+                                                                                  (ℓ ∗, ℎ ∗ ) ← (|𝐻𝑞 |, ℎ |𝐻𝑞 | ); return
+                                                                                                           𝑞
+    then                                                                 17:
+16:            (ℓ ∗, ℎ ∗ ) ← (ℓ, ℎ𝑟ℓ )    ⊲ Least common ancestor        18: end if
+    found; continue loop for remaining working set updates               19: while ℓ ∗ + 1 ≤ min𝑞 ∈active |𝐻𝑞 | do       ⊲ try to extend tip
+17:      end if                                                              forward
+18: end for                                                              20:     ℓ ← ℓ∗ + 1
+                                                                                              𝑞
+                                                                         21:     if ref [ℎ ℓ 0 ] = |active| for arbitrary 𝑞 0 ∈ active then
+                                                                             ⊲ all active requests agree at level ℓ
+                                                                                        (ℓ ∗, ℎ ∗ ) ← (ℓ, ℎ ℓ 0 )
+                                                                                                            𝑞
+C.6   Removing a Request from the Active Batch                           22:
+Given a completed request, the Finish procedure removes                  23:     else
+it from the active set (line 1) and updates the working set,             24:            break
+reference counts, and other metadata. A forward pass over                25:     end if
+the prefix-hash vector decrements the reference count at                 26: end while
+each level (line 3); if it drops to zero, the level-hash tuple is        27: Remove(r)           ⊲ cleans reverse index and request hashes
+removed from the working set, and all the corresponding
+waiting requests have their miss counts incremented and are
+reinserted into the min-heap (lines 4-10). After updating the
+working set, the shared prefix tip is recomputed by attempt-             size to form the RL state (lines 3-6). A policy (heuristic, ban-
+ing to extend it forward: starting from the previous tip level,          dit, or Q-learning) maps this state to an action, either Add
+we check successive levels up to the minimum length among                or Stop (line 7); if Add is selected, the request is activated
+active requests and extend the tip whenever the reference                via AddToBatch and appended to the batch; otherwise, the
+count at that level equals the number of active requests, in-            loop terminates (lines 8-10). The procedure continues until
+dicating agreement across all of them; the scan terminates at            the waiting queue is exhausted or the policy decides to stop,
+the first disagreement (lines 19-26). If the active set becomes          after which the constructed batch is executed for one decode
+empty, the tip is reset to (0, ⊥) (lines 12-14), and if only one         iteration to obtain the observed throughput (line 12). This
+request remains, the tip is set to its full length (lines 15-18).        throughput serves as the reward signal used to update the
+Finally, Remove is invoked to clean auxiliary structures such            policy (line 13), with bandit methods updating their statistics
+as the reverse index and the stored hash vector (line 27).               and Q-learning applying a Bellman update with parameters
+                                                                         𝛼 and 𝛾, while heuristic policies incur no update.
+C.7   Batch Formation
+BuildBatch describes the entire pipeline, where we incre-                C.8   Complexity Analysis
+mentally construct a batch by repeatedly querying FindBest               Table 3 summarizes the time complexity of each operation.
+to obtain the most compatible candidate, along with sum-                 Tip maintenance in AddToBatch and Finish is subsumed
+mary statistics, which are combined with the current batch               within their O (𝐶 ·𝑊ℎ · log𝑊 ) passes and adds no asymptotic
+                                                                    18
+Requests of a Feather Must Flock Together: Batch Size vs. Prefix Homogeneity in LLM Inference
+
+
+Algorithm 7 BuildBatch()                                                     bottlenecked tip. The working set tracks all prefix chunks
+Require: Waiting queue 𝑄; policy 𝜋 (heuristic, bandit, or                    present in any active request. In the example, since 𝑅2 is ac-
+    Q-learning); discount 𝛾; learning rate 𝛼                                 tive, its Level 2 chunk is already in the working set. Thus, 𝑅3
+Ensure: Batch 𝐵 ready for one decode iteration                               requires fewer missing chunks than 𝑅4 , i.e., 𝑚𝑅3 < 𝑚𝑅4 . Se-
+ 1: 𝐵 ← ∅                                                                    lecting 𝑅3 preserves future overlap: although the immediate
+ 2: while 𝑄 ≠ ∅ do                                                           tip remains bottlenecked, once 𝑅1 finishes and is removed via
+ 3:     (𝑟 ∗, 𝑐 before, 𝑐 after, 𝑤) ← FindBest()                             Finish, the remaining batch {𝑅2, 𝑅3 } shares a deeper prefix,
+ 4:     if 𝑟 ∗ = ⊥ then break                                                and the tip extends to Level 2.
+ 5:     end if                                                                    So, we have two ways to find the best waiting request to
+ 6:    𝑠 ← (|𝐵|, Δ = 𝑐 before − 𝑐 after, 𝑤)                                  be added to the batch. One is based on the difference from
+ 7:    𝑎 ← 𝜋 (𝑠) ⊲ heuristic rule / UCB look-up / 𝜀-greedy                   the working set, and the other is based on the shared prefix
+    Q-table                                                                  tip. Next, we try to formalize the metrics on which both of
+ 8:     if 𝑎 = Stop then break                                               these ways are based. Let 𝑊 be the hashes in the current
+ 9:     end if                                                               working set, which can be defined as: ∪𝑟 ∈𝐴 𝐻 𝑟 , where 𝐴 is
+10:     AddToBatch(𝑟 ∗ ); 𝐵 ← 𝐵 ∪ {𝑟 ∗ }                                     the active set of requests and 𝐻 𝑟 is the set of hashes for
+11: end while                                                                request 𝑟 . CHT selects the request that has the minimum
+12: throughputdecode ← ExecuteBatch(𝐵)                                       miss-count, which can be defined as 𝑚𝑊 (𝑟 ) = |𝐻 𝑟 \ 𝑊 |.
+13: Update 𝜋 with observed reward throughputdecode       ⊲                   The shared prefix tip is the deepest level shared by all the
+    no-op for heuristic                                                      requests of the active batch, which can be defined as max{ℓ :
+14: return 𝐵                                                                 ∀𝑟 ∈ 𝐴, (ℓ, ℎ𝑟ℓ ) ∈ 𝑊 }. The alternative heuristic selects the
+                                                                             request that leads to the maximum depth of the shared prefix
+                                                                             tip, which is equivalent to minimizing the number of hashes
+   Operation      Complexity                                                 missing from the working set at or above the current tip for
+   Insert         O (𝑇 + 𝐶 log𝑊 )                                            that request. Let 𝑚𝑆 (𝑟 ) = |𝑆 \ 𝐻 𝑟 |, where 𝑆 is the set of all
+   AddToBatch O (𝐶 · 𝑊ℎ · log𝑊 )                                             hashes at or above the current tip level in the working set, i.e.,
+   Finish         O (𝐶 · 𝑊ℎ · log𝑊 )                                         𝑆 = {ℎ : (ℓ, ℎ) ∈ 𝑊 , ℓ ≤ ℓ ∗ }, where ℓ ∗ is the current tip level.
+   FindBest       O (log𝑊 ) amortized; O (1) cached                          That is, 𝑚𝑆 (𝑟 ) denotes the number of hash chunks present in
+   Remove         O (𝐶)                                                      𝑆, but not present in the request 𝑟 . Therefore, we explore the
+ Table 3. Time complexity of CHT scheduler operations                        alternative heuristic that minimizes 𝑚𝑆 (𝑟 ) instead of 𝑚𝑊 (𝑟 ).
+                                                                                  Let us assume that all the requests have a length of 𝐶
+cost. In practice, the dominant cost is miss-count propaga-                  chunks, and the best requests emitted from the two met-
+tion, which updates all affected waiting requests per working-               rics are 𝑟𝑊 and 𝑟 𝑆 , respectively. Let us also assume that
+set change. Result caching avoids redundant FindBest tra-                    the shared prefix tip is at level ℓ ∗ . We aim to show that
+versals between mutations, keeping scheduling overhead                       𝑚𝑆 (𝑟𝑊 ) = 𝑚𝑆 (𝑟 𝑆 ), that is, the working set metric causes
+low. We present the time taken by individual functions for a                 equal loss in the shared prefix tip, implying that 𝑟𝑊 does
+particular experimental setup in §D.1.                                       not lead to less depth in the shared prefix tip compared to
+                                                                             𝑟 𝑆 . Let us assume, to the contrary, that 𝑚𝑆 (𝑟 𝑆 ) < 𝑚𝑆 (𝑟𝑊 ).
+C.9    Find Best Request - Alternative Heuristic                             Now, we compare 𝑚𝑊 (𝑟𝑊 ) and 𝑚𝑊 (𝑟 𝑆 ) and aim to show
+An intuitive alternative to using the missing count (which                   that 𝑚𝑊 (𝑟𝑊 ) > 𝑚𝑊 (𝑟 𝑆 ), which contradicts the fact that 𝑟 𝑤
+is based on the difference with the working set) is to select                minimizes the metric 𝑚𝑊 .
+a waiting request that maximizes the depth of the current                         Since 𝑆 represents the shared prefix of all active requests
+shared prefix tip. However, this approach has a subtle flaw:                 up to depth ℓ ∗ , the working set 𝑊 contains exactly one
+the tip is inherently bottlenecked by the most divergent ac-                 unique hash per level for all levels ℓ ≤ ℓ ∗ , which consti-
+tive request, limiting future extension. Consider a scenario                 tutes the set 𝑆. This property dictates that if any request 𝑥
+where Level 1 is shared by all requests, but Level 2 splits                  misses a hash in 𝑆 at some level 𝑘 < ℓ ∗ , its prefix diverges
+into three branches: one for 𝑅1 , one shared by 𝑅2 and 𝑅3 , and              from the entire active batch at level 𝑘. Consequently, due to
+one for 𝑅4 (Figure 29). If the active batch contains 𝑅1 and 𝑅2 ,             the cumulative nature of the chunked hashes, 𝑥 cannot share
+the shared prefix tip is restricted to Level 1. Selecting based              any hashes with 𝑊 at any level ≥ 𝑘. Specifically, if a request
+only on this tip makes 𝑅3 and 𝑅4 appear equally viable. If                   does not fully match the shared tip (i.e., 𝑚𝑆 (𝑥) > 0), it cannot
+the scheduler admits 𝑅4 , the tip remains at Level 1; when 𝑅1                overlap with any deeper divergent branches in 𝑊 . For such
+finishes, the remaining requests (𝑅2 and 𝑅4 ) lie on divergent               a request, its overlap with the working set is exactly its over-
+branches, leaving the tip still stuck. Our Chunked Hash Tree                 lap with the shared tip: |𝐻 𝑥 ∩ 𝑊 | = |𝐻 𝑥 ∩ 𝑆 | = ℓ ∗ − 𝑚𝑆 (𝑥).
+avoids this by evaluating candidates against the full working
+set using the missing count 𝑚𝑟 , rather than anchoring to the
+                                                                        19
+                                                                                                       Saksham Rathi, Preeti, and Mythili Vutukuru
+
+
+
+
+     Figure 29. FindBest - Alternative Heuristic Example
+Using our contrary assumption 𝑚𝑆 (𝑟 𝑆 ) < 𝑚𝑆 (𝑟𝑊 ), we eval-
+uate the cost of both requests under the working set metric,
+𝑚𝑊 (𝑥) = 𝐶 − |𝐻 𝑥 ∩ 𝑊 |. We consider two cases for 𝑟 𝑆 :
+Case 1: 𝑟 𝑆 fully matches the shared prefix tip (𝑚𝑆 (𝑟 𝑆 ) =
+0). Since 𝑟 𝑆 matches 𝑆 entirely, |𝐻 𝑟𝑆 ∩ 𝑆 | = ℓ ∗ . It may also
+overlap with deeper branches in 𝑊 , meaning |𝐻 𝑟𝑆 ∩𝑊 | ≥ ℓ ∗ .                        (a) Case 1                             (b) Case 2
+Therefore, its cost is 𝑚𝑊 (𝑟 𝑆 ) ≤ 𝐶 − ℓ ∗ . Because 𝑚𝑆 (𝑟𝑊 ) >
+                                                                          Figure 30. FindBest cases: 𝑟 1 and 𝑟 2 are both present in
+𝑚𝑆 (𝑟 𝑆 ) = 0, 𝑟𝑊 diverges before the tip. As established, this
+            𝑟 ∩ 𝑊 | = ℓ ∗ − 𝑚 (𝑟 ) < ℓ ∗ . Thus, 𝑚 (𝑟 ) =                 the active batch, and hence the working set is the union
+means |𝐻𝑊                      𝑆 𝑊                      𝑊 𝑊
+                                                                          of all of their chunks. The shared prefix tip is at the third
+𝐶 − |𝐻𝑊 ∩𝑊 | > 𝐶 − ℓ ∗ . Combining these inequalities yields:
+         𝑟
+                                                                          level, and the set 𝑆 of all shared prefix chunks are marked in
+𝑚𝑊 (𝑟 𝑆 ) < 𝑚𝑊 (𝑟𝑊 ) (Figure 30(a)).
+                                                                          red. In the first case, 𝑟 𝑆 fully matches the shared prefix tip,
+Case 2: 𝑟 𝑆 diverges before the shared prefix tip (𝑚𝑆 (𝑟 𝑆 ) > 0).
+                                                                          whereas 𝑟𝑊 hangs from the middle. For this case, 𝑚𝑊 (𝑟𝑊 ) =
+Since 𝑚𝑆 (𝑟𝑊 ) > 𝑚𝑆 (𝑟 𝑆 ) > 0, both requests diverge before
+                                                                          2, 𝑚𝑊 (𝑟 𝑆 ) = 1, 𝑚𝑆 (𝑟𝑊 ) = 1, 𝑚𝑆 (𝑟 𝑆 ) = 0. In the second case,
+ℓ ∗ . Their overlap with the working set is strictly limited to
+                                                                          both the requests 𝑟 𝑆 and 𝑟𝑊 do not fully match the shared
+their overlap with 𝑆. Thus, |𝐻 𝑟𝑆 ∩ 𝑊 | = ℓ ∗ − 𝑚𝑆 (𝑟 𝑆 ) and
+     𝑟 ∩ 𝑊 | = ℓ ∗ − 𝑚 (𝑟 ). Because 𝑚 (𝑟 ) < 𝑚 (𝑟 ), it                  prefix tip, however 𝑟𝑊 hangs off from an earlier chunk. For
+|𝐻𝑊                     𝑆 𝑊                 𝑆 𝑆          𝑆 𝑊
+                                                                          this case, 𝑚𝑊 (𝑟𝑊 ) = 3, 𝑚𝑊 (𝑟 𝑆 ) = 2, 𝑚𝑆 (𝑟𝑊 ) = 2, 𝑚𝑆 (𝑟 𝑆 ) = 1.
+logically follows that |𝐻 𝑟𝑆 ∩ 𝑊 | > |𝐻𝑊𝑟 ∩ 𝑊 |. Consequently:
+                                                                          Therefore, for both the cases, 𝑚𝑊 and 𝑚𝑆 exhibit similar
+𝑚𝑊 (𝑟 𝑆 ) < 𝑚𝑊 (𝑟𝑊 ) (Figure 30(b)).
+                                                                          behaviour.
+     In both cases, assuming 𝑚𝑆 (𝑟 𝑆 ) < 𝑚𝑆 (𝑟𝑊 ) unavoidably
+leads to 𝑚𝑊 (𝑟 𝑆 ) < 𝑚𝑊 (𝑟𝑊 ). However, this directly con-                 Function      Number of Calls      Average Time (ns)    Total Time (ns)
+
+tradicts our initial premise that 𝑟𝑊 is the optimal request                Insert              5,000               153,714           768,570,573
+                                                                           AddToBatch          5,000                11,143           55,715,469
+chosen by the Chunked Hash Tree metric (which guaranties                   Finish              5,000                38,952           194,760,111
+𝑚𝑊 (𝑟𝑊 ) ≤ 𝑚𝑊 (𝑞) for all waiting requests 𝑞). Therefore, our              FindBest           26,405                6,641            175,372,986
+assumption must be false, proving that 𝑚𝑆 (𝑟𝑊 ) ≤ 𝑚𝑆 (𝑟 𝑆 ).                  Table 4. Time taken by individual functions of CHT
+Because 𝑟 𝑆 is defined as the absolute minimum for 𝑚𝑆 , it                AddToBatch, despite their symmetric roles. This gap arises
+must strictly hold that 𝑚𝑆 (𝑟𝑊 ) = 𝑚𝑆 (𝑟 𝑆 ). This completes the          from Finish’s additional forward tip-extension scan. After
+proof that optimizing for the working set metric is mathe-                updating the working set, it traverses forward, level by level,
+matically guaranteed to be at least as optimal as the shared              to check if the shared prefix can be extended. In contrast,
+prefix tip metric for preserving the immediate tip depth while            AddToBatch performs an early-terminating backward LCA
+simultaneously exposing deeper amortization opportunities                 scan, avoiding this overhead. FindBest is the cheapest per-
+in 𝑊 \ 𝑆.                                                                 call operation due to result caching and lazy heap traversal.
+
+D     Additional Results of Feather                                       D.2   Performance of Feather across Models
+Below, we present additional evaluation results of Feather                Figures 31(a), 31(b), 31(c) present throughput, average batch
+that could not be included in the main body due to space                  size, and time between tokens (TBT) across models of vary-
+constraints.                                                              ing sizes. The overall trend is consistent with expectations:
+                                                                          smaller models achieve higher throughput owing to lower
+D.1   Time Taken by Individual Functions of CHT                           per-token compute costs. Feather outperforms all baselines
+Table 4 profiles CHT operations over an inference work-                   across all models. The sole exception is Qwen-1.5B, where
+load of 5𝐾 requests, each 5𝐾 tokens long. Insert, AddTo-                  SGLang FCFS achieves marginally higher throughput; how-
+Batch, and Finish are each invoked 5𝐾 times, once per                     ever, Feather compensates on the latency axis, exhibiting
+request. FindBest, however, is called 26,405 times because                substantially lower TBT for the same model. A key structural
+it is queried repeatedly during batch construction. The RL                observation is that Feather’s relative throughput advantage
+policy may reject candidates and trigger fresh lookups, and               over the baselines grows with model size. As model size in-
+the scheduler may inspect the queue multiple times before                 creases, a larger fraction of the total execution time is spent
+committing to a Stop. Insert dominates total time because                 on attention computation, which amplifies the benefits of
+hash computation scans every token once, making it pro-                   temporal and spatial KV-cache locality that Feather exploits.
+portional to prompt length. Finish is more expensive than                 This effect is visible in Figure 31(a): the gap between Feather
+                                                                     20
+Requests of a Feather Must Flock Together: Batch Size vs. Prefix Homogeneity in LLM Inference
+
+
+
+
+               (a) Throughput                            (b) Average running batch size                (c) Time between tokens (TBT)
+                                                         Figure 31. Different Models
+
+
+
+
+             (a) Throughput                                  (b) Average Batch Size                      (c) Time between tokens (TBT)
+                                    Figure 32. Varying number of prefix groups for LongChat 13B
+and the next-best baseline widens from Qwen-0.5B to the                      D.4    Complexity Analysis of LPM and DFS-W
+8B-scale models. The performance of SGLang’s LPM and                         We provide a detailed complexity analysis of the two SGLang
+DFS-W schedulers degrades noticeably for smaller models.                     cache-aware scheduling policies discussed in §5: Longest
+Both policies rely on CPU-side tree traversal, whose over-                   Prefix Match (LPM) and Depth-First Search with Weight-
+head scales with sequence length rather than model size;                     ing (DFS-W). Let 𝑊 denote the number of requests in the
+as the model shrinks, GPU execution time decreases while                     waiting queue and 𝑇 the maximum prefix length. For each
+scheduler overhead remains roughly constant, causing the                     request, LPM performs prefix matching on the global radix
+CPU to become an increasing bottleneck. Feather avoids                       tree, costing O (𝑇 ) per request, and then sorts the queue
+this through its Chunked Hash Tree, which reduces per-step                   by matched prefix length, adding O (𝑊 log𝑊 ). The total
+scheduler complexity and keeps CPU overhead negligible rel-                  per-round cost is therefore O (𝑊 · 𝑇 + 𝑊 log𝑊 ). The re-
+ative to GPU execution time across all model scales. Finally,                sult is overhead that scales multiplicatively with both queue
+Figure 31(c) highlights that vLLM’s FCFS and DB baselines                    size and context length. LPM implicitly acknowledges this
+incur substantially higher TBT at larger model sizes, whereas                by falling back to FCFS when 𝑊 > 128 (which was dis-
+Feather keeps TBT low and stable.                                            abled in our experiments). DFS-W avoids per-request traver-
+                                                                             sal; instead, it performs a full traversal of the radix tree in
+                                                                             each scheduling round. Let 𝐵 be the total number of radix
+                                                                             tree nodes. DFS-W first propagates subtree request counts
+D.3    Results across LongChat Model                                         upward in O (𝐵), then re-traverses in a depth-first manner,
+Figure 32 presents throughput, average batch size, and time                  sorting children by weight at every level. The total cost is
+between tokens (TBT) as the number of prefix groups varies                   O (𝑊 +𝐵 log 𝐵). The key problem is that 𝐵 reflects the server’s
+for the LongChat 13B model. Overall, vLLM’s FCFS and Dy-                     accumulated history, not the current workload. The radix
+namic Batching behave similarly across most configurations.                  tree grows monotonically and is only pruned under memory
+For FCFS, there is a sharp drop in throughput when moving                    pressure, so DFS-W’s overhead increases over time, regard-
+from 1 to 2 prefix groups, accompanied by an increase in                     less of the current load. A server with a large accumulated
+TBT. This is largely due to the loss of locality benefits. The               cache (𝐵 ≫ 𝑊 ) will incur high scheduling costs even during
+further decline from 2 to 5 prefix groups is driven by KV                    quiet periods. In summary, a burst of long-context requests
+cache evictions, which is also reflected in the steep reduction              penalizes LPM through the 𝑊 · 𝑇 term, while a large accu-
+in average batch size. Beyond this point, TBT stabilizes at                  mulated cache penalizes DFS-W through the 𝐵 log 𝐵 term.
+a lower value, primarily because the batches have become                     Either way, scheduling overhead can reach the same order of
+much smaller. In contrast, Feather maintains stable and con-                 magnitude as GPU execution time. This demonstrates that
+sistent throughput across all settings. At 100 prefix groups, it             identifying shared prefixes at runtime is fundamentally ex-
+achieves up to 22× higher throughput than FCFS. By forming                   pensive and naive cache-aware scheduling can become the
+prefix-homogeneous batches, Feather not only improves                        dominant bottleneck.
+scheduling efficiency but also significantly reduces KV cache
+evictions through more effective immediate cache reuse.
+                                                                        21
+                                                                                                  Saksham Rathi, Preeti, and Mythili Vutukuru
+
+
+
+
+            (a) Throughput                             (b) Average Batch Size                         (c) Time between tokens (TBT)
+                                          Figure 33. Workload with No Prefix Sharing
+
+
+
+
+         Figure 34. Convergence of Bandit Policy                        Figure 35. Performance of Bandit across Varying Workload
+D.5 Convergence of Bandit Policy
+We also evaluate how quickly Feather’s bandit-based pol-
+icy converges to a stable and efficient batching configura-
+tion. We construct a workload with five prefix groups, each
+containing 5K tokens, and issue requests at a rate of 5 per                 (a) Tensor Core Utilization        (b) Average Batch Size
+second. Figure 34 illustrates how the running batch size                                 Figure 36. Input Workload
+evolves over time for Feather under its bandit-based policy.            rates, vLLM-based policies begin to outperform SGLang poli-
+At the beginning, the system enters an exploration phase,               cies, primarily due to their ability to form larger batches.
+during which Feather experiments with different configu-                Notably, even in the absence of prefix sharing, Feather,
+rations and reaches relatively large batch sizes (around 500).          powered by its adaptive RL-based policy—matches the per-
+However, these batches are heterogeneous. After this phase              formance of vLLM’s FCFS scheduler. In contrast, SGLang
+concludes (around 100 seconds), the system shifts to homoge-            policies achieve lower TBT, which can be attributed to their
+neous batching, which yields higher throughput. As a result,            smaller batch sizes.
+Feather converges to a significantly smaller batch size and             D.8     Tensor Core Utilization across Policies
+maintains it for the remainder of the experiment.
+                                                                        Figure 36 compares tensor core utilization and average batch
+D.6   RL Policy across Varying Workload                                 size across different request rates and scheduling policies.
+We generate a workload consisting of five prefix groups,                Feather shows slightly lower utilization at low request rates
+each containing 5K tokens. The input request rate varies                due to forming smaller batches, but it still delivers higher
+over time—from 5 to 10 to 20 requests per second—and we                 throughput at these points (as seen earlier in Figure 12(a)).
+measure the average batch size as a function of time for                As the workload increases, Feather gradually builds larger
+Feather using its Bandit policy (Figure 35). From 0 to 200              batches from prefix-homogeneous requests, and its utiliza-
+seconds, the request rate is 5, and the batch size remains rel-         tion rises to match vLLM’s FCFS. In contrast, SGLang’s FCFS
+atively low. Between 200 and 300 seconds, the rate increases            maintains relatively low utilization because it operates with
+to 10, leading to a noticeable rise in batch size. Finally, from        consistently small batch sizes. Interestingly, even though
+300 to 350 seconds, the request rate reaches 20, and the batch          SGLang’s DFS-W and LPM achieve larger batch sizes, their
+size peaks. (Fluctuations in the plot are due both to RL explo-         utilization remains low. This is mainly due to CPU-side stalls
+ration and the workload being Poisson.) These results show              between GPU executions, during which the GPU stays idle,
+that Feather dynamically adapts the batch size in response              effectively reducing overall utilization.
+to both prefix homogeneity (i.e., the number of requests
+sharing the same prefix group) and the current workload                 E     Why the name Feather?
+intensity.                                                              Feather is named after the structural pattern of prefix-
+D.7   Workloads with No Prefix Sharing                                  homogeneous batches in our system: a shared prefix forms a
+We next evaluate Feather and compare it against other                   central shaft, from which individual requests branch out
+scheduling policies on a workload without prefix sharing;               as they diverge, much like the barbs of a Feather. The
+that is, no two requests share a common prefix. Figure 33               metaphor captures both the visual structure of our batches
+reports throughput, average batch size, and time between                and the functional benefit of keeping prefix sharing requests
+tokens (TBT) across a range of input rates. At higher input             together for better performance.
+                                                                   22
+

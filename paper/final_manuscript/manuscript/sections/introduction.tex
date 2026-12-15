@@ -1,0 +1,55 @@
+\section{Introduction}
+
+Large language models (LLMs) are now used as online services, not just as offline batch jobs. In a real serving setup, requests arrive with different prompt lengths, context sizes, quality needs, and latency limits. The system has to handle prefill, decode, cache reuse, batching, and fallback paths. Because of this, energy use is not just a hardware issue. It is also a systems decision problem.
+
+The cost of answering a request does not come only from model size or raw FLOPs. It also depends on which path the system chooses, whether that path gives an acceptable answer, how much data moves through memory, and whether the scheduler keeps useful data close while still meeting latency targets.
+
+This matters in practice. A model is trained once, but it may be served millions of times. We do not assume one global percentage for inference energy, because that number changes with workload, hardware, and measurement boundary. The safer claim is simple: per-request serving decisions add up, and small inefficiencies can become a real energy cost at scale.
+
+\subsection{Energy Challenges in LLM Serving}
+
+Two properties make this problem hard. First, answer quality is unknown before the request runs. A smaller or cheaper path may save energy on easy requests, but it can also fail and trigger retries or escalation. A larger path may be safer, but it can waste energy on requests that did not need it. Second, LLM inference moves a lot of data. During decode, the system repeatedly reads model weights and KV-cache state. If scheduling is poor, it may reload weights, spill KV state, or move data across expensive memory tiers.
+
+This creates a trade-off. Routing that ignores energy can overuse expensive models. Routing that ignores quality can produce bad answers. Scheduling that ignores memory distance can break locality. Scheduling that ignores TTFT/TBT can look efficient on paper but miss latency targets. A useful design needs both a quality-aware routing rule and a latency-aware locality rule.
+
+\subsection{The Two-Problem View}
+
+This paper looks at two related problems.
+
+\textbf{Problem A: Inference routing.} For a request $x$, the system can choose from feasible actions $A(x)$, such as a small model, a large model, a cascade, a retrieval-assisted path, or a fallback path. Choosing by model size alone is not enough, because a small model may fail and cause extra work. Choosing by latency alone is not enough, because a fast path may still waste energy or miss the quality target. Choosing by raw confidence is also risky, because confidence is not the same as calibrated correctness probability. The routing question is therefore: which action has the lowest expected energy while still meeting the quality requirement?
+
+\textbf{Problem B: Memory movement.} The scheduler decides where and when work runs. During serving, the system moves model weights, KV tensors, activations, and temporary buffers. Cache hit rate is useful, but it does not tell the full story. A local hit and a remote reload may both look like cache events, but they have very different data-movement costs. The scheduling question is therefore: how do we reduce expensive data movement while keeping TTFT and TBT within limits?
+
+\subsection{Limitations of Existing Approaches}
+
+Prior work gives useful pieces, but not the full picture we need here. Routing systems such as FrugalGPT and RouteLLM improve cost/quality trade-offs, but they do not frame the decision as calibrated, quality-constrained end-to-end energy minimization. Cascade and orchestration systems often rely on proxy cost or latency signals rather than measured energy per correct answer. Serving systems such as vLLM and SGLang improve throughput and KV-cache efficiency, but they do not solve quality-constrained routing. Cache and locality systems reduce movement, but they are usually not connected to routing constraints. Energy-aware serving work addresses scaling, frequency, or placement, but not this combined formulation.
+
+The gap is narrow. Based on the project evidence available to us, we did not find an evaluated formulation that puts all of these together: (i) a calibrated quality-probability constraint, (ii) end-to-end energy minimization, (iii) memory-distance-aware scheduling, (iv) TTFT/TBT constraints, and (v) a unified routing--scheduling design with clear evidence boundaries.
+
+\subsection{Research Motivation and Questions}
+
+Our goal is to make the decision logic clear and testable. We do not claim a finished production system. Instead, we define the design and test what can be tested on the available hardware.
+
+\textbf{RQ:} Can an LLM serving system reduce expected inference energy while keeping output quality at a required level by combining quality-constrained routing with memory-locality-aware scheduling?
+
+Supporting questions:
+\begin{enumerate}[leftmargin=*,nosep]
+    \item How can routing be written as expected-energy minimization under a quality constraint?
+    \item How can scheduling be written as minimization of high-cost bytes moved under TTFT/TBT limits?
+    \item Do the formulations stay within constraints in controlled simulation/proxy sweeps?
+    \item What do real local proxy inference runs show about the routing policy and its failure modes?
+    \item What evidence is still missing before we can claim physical energy savings?
+\end{enumerate}
+
+\subsection{Contributions}
+
+This paper makes three contributions.
+\begin{enumerate}[leftmargin=*,nosep]
+    \item \textbf{J-ROUTE formulation:} a routing rule that minimizes expected end-to-end energy subject to $P(C(x,a)=1\mid x)\ge\tau$.
+    \item \textbf{MDB-Sched formulation:} a scheduling rule that minimizes expected high-cost bytes moved subject to TTFT and TBT limits.
+    \item \textbf{Transparent evidence package:} simulations/proxy sweeps, a 10k-question corpus cross-check, and real local inference samples, with proxy-energy labels and negative results reported openly.
+\end{enumerate}
+
+\subsection{Paper Organization}
+
+Section~II gives the background and physical context. Section~III reviews related work and states the gap. Section~IV defines the problem. Section~V describes the proposed architecture. Section~VI gives the mathematical model and algorithms. Section~VII explains the implementation and evaluation method. Section~VIII reports results. Section~IX discusses what the results mean. Section~X covers limitations, threats to validity, and future work. Section~XI concludes the paper.

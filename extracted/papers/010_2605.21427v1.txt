@@ -1,0 +1,852 @@
+                                                              PALS: Power-Aware LLM Serving for
+                                                                 Mixture-of-Experts Models
+                                                                 Can Hankendi                                                     Rana Shahout
+                                                                Boston University                                               Harvard University
+                                                Electrical and Computer Engineering Department                      School of Engineering and Applied Sciences
+                                                                Boston, MA, USA                                                Cambridge, MA, USA
+                                                                hankendi@bu.edu                                                ranash.cs@gmail.com
+
+                                                                    Minlan Yu                                                    Ayse K. Coskun
+                                                               Harvard University                                                Boston University
+
+
+
+
+arXiv:2605.21427v1 [cs.AI] 20 May 2026
+                                                   School of Engineering and Applied Sciences                    Electrical and Computer Engineering Department
+                                                              Cambridge, MA, USA                                                 Boston, MA, USA
+                                                            minlanyu@g.harvard.edu                                               acoskun@bu.edu
+
+                                         Abstract                                                              these mechanisms largely assume fixed power provisioning
+                                         Large language model (LLM) inference has become a domi-               and treat GPU power as an external constraint rather than a
+                                         nant workload in modern data centers, driving significant             controllable resource. In practice, operators rely on coarse
+                                         GPU utilization and energy consumption. While prior sys-              power provisioning and static power caps to remain within
+                                         tems optimize throughput and latency by batching, schedul-            rack- or cluster-level limits, but lack runtime mechanisms
+                                         ing, and parallelism, they largely treat GPU power as a static        that can precisely and rapidly trade performance for power
+                                         constraint rather than a controllable resource.                       in response to changing workload conditions. This leads to
+                                            In this paper, we present a power-aware runtime for LLM            inefficient operation, as systems either over-provision power,
+                                         serving, PALS, that treats GPU power caps as a first-class con-       wasting energy, or under-provision, resulting in degraded
+                                         trol knob and jointly optimizes them with software param-             throughput and quality-of-service (QoS) violations [5, 8, 17].
+                                         eters such as batch size. The system combines lightweight                Data centers are increasingly becoming subject to facility-
+                                         offline power–performance models with a feedback-driven               level power caps, real-time electricity pricing, and demand-
+                                         controller to select configurations that satisfy throughput           response signals from the grid [2, 28, 38]. At the same time,
+                                         targets while maximizing energy efficiency.                           carbon-aware computing introduces additional incentives
+                                            We implement PALS within an existing LLM serving frame-            to modulate energy consumption over time and across loca-
+                                         work, vLLM, demonstrating that it requires no model retrain-          tions [2, 28]. As LLM inference becomes increasingly energy-
+                                         ing or API changes. Across multi-GPU systems and both                 intensive, improving efficiency has become as important
+                                         dense and mixture-of-experts (MoE) models, PALS improves              as maximizing throughput. These trends require inference
+                                         energy efficiency by up to 26.3%, reduces QoS violations by           systems to treat power not as a fixed constraint, but as a
+                                         4×–7× under power constraints, and tracks dynamic power               controllable resource that can be dynamically adjusted to
+                                         budgets. These results highlight the potential of integrating         balance performance, efficiency, and external signals.
+                                         power control directly into LLM inference runtimes, enabling             In this paper, we argue that GPU power caps should be
+                                         energy-proportional and grid-interactive AI systems.                  treated as a first-class control primitive in LLM inference
+                                                                                                               runtimes. We present a power-aware runtime that jointly
+                                                                                                               optimizes hardware-level power limits and software-level
+                                         1   Introduction                                                      parameters such as batch size and parallelism. By coordinat-
+                                         Large language model (LLM) inference has rapidly emerged              ing these knobs, the system exposes a controllable trade-off
+                                         as a dominant workload in modern data centers, driving an             between throughput, latency, and energy efficiency.
+                                         unprecedented demand for GPU resources and electricity.                  However, enabling such control is challenging. The re-
+                                         Unlike traditional batch-oriented workloads, LLM serving is           lationship between power, performance, and efficiency in
+                                         latency-sensitive, bursty, and increasingly deployed at scale         LLM inference is highly non-linear and depends on workload
+                                         across heterogeneous multi-GPU systems [14, 22, 36]. As               characteristics, batching behavior, and system bottlenecks
+                                         a result, operators must simultaneously meet strict perfor-           such as compute and communication. As a result, configu-
+                                         mance targets while managing increasing energy costs and              rations that are efficient under one workload may become
+                                         power constraints [5, 8, 17].                                         suboptimal as conditions change, making static or offline
+                                            Recent systems introduced batching, request scheduling,
+                                         and model-parallel execution to improve LLM inference
+                                         throughput and latency [14, 16, 22, 29, 30, 33, 36]. However,
+                                                                                                           1
+                                                                                                       Can Hankendi, Rana Shahout, Minlan Yu, and Ayse K. Coskun
+
+
+tuning insufficient. Effective control, therefore, requires light-                               (a) Efficiency vs. Power Cap (TP=4, BS=64)                     (b) Efficiency vs. Batch Size (300 W, TP=4)
+                                                                                          1.20
+                                                                                                       Mixtral-8x7B                                      2.00         Mixtral-8x7B
+weight predictive models and fast feedback mechanisms that                                1.15         Qwen-MoE                                                       Qwen-MoE
+
+
+                                                                         Norm. Tokens/J                                                 Norm. Tokens/J
+                                                                                          1.10         OLMoE                                             1.75         OLMoE
+operate at runtime.                                                                       1.05                                                           1.50
+   Our design is guided by three observations: increasing                                 1.00                  ~200 W                                   1.25
+                                                                                          0.95                  knee
+power yields diminishing returns beyond model-dependent                                                                                                  1.00
+                                                                                          0.90
+thresholds, batch size dominates efficiency, and the optimal                                     150          200         250         300                        1            4       8        16   32   64
+                                                                                                            GPU Power Cap (W)                                                     Batch Size
+degree of parallelism depends on the compute–communication
+balance. These observations are particularly pronounced in               Figure 1. (a) tokens/J vs. power cap showing divergent
+mixture-of-experts (MoE) models [11, 31]. In MoE architec-               behavior: compute-bound Mixtral continues to improve
+tures, tokens are dynamically routed to a subset of experts,             while communication-bound Qwen-MoE and OLMoE peak
+introducing significant communication alongside computa-                 at 200 W and decline. (b) tokens/J vs. batch size: efficiency
+tion. This leads to highly variable and often communication-             gains are substantial for all model families.
+bound execution, where performance depends on routing
+patterns, load imbalance, and interconnect bandwidth. Con-
+sequently, increasing power caps may amplify communica-                  that cannot be captured by either layer alone. This paper
+tion overhead rather than useful computation, further com-               introduces the first LLM serving runtime that jointly opti-
+plicating the relationship between power and performance.                mizes hardware power limits and software scheduling knobs
+   To address this challenge, we design a power-aware run-               under explicit QoS constraints, enabling dynamic navigation
+time that combines offline power–performance modeling                    of the power–performance–efficiency space at runtime. We
+with a feedback-driven control loop. The system continu-                 show that treating power as a first-class control dimension
+ously selects configurations that meet performance targets               expands the achievable efficiency–performance Pareto fron-
+while maximizing efficiency, and adapts to workload changes              tier beyond what is possible with batching or DVFS alone.
+and dynamic power budgets with low overhead. Importantly,                Across multi-GPU systems and both dense and MoE mod-
+our approach is plug-and-play: it integrates into existing               els, our runtime improves energy efficiency by up to 26.3%,
+LLM serving frameworks (e.g., vLLM) without requiring                    reduces QoS violations by 4×-7× under power constraints.
+changes to model architectures or inference APIs. Our spe-
+cific contributions are as follows:                                      2                   Motivation
+                                                                         LLM inference has emerged as a sustained, high-power work-
+    • We identify and quantify previously unexploited cross-             load in modern data centers, requiring systems to meet strict
+      layer interactions between GPU power caps, batching,               throughput and latency targets under growing power con-
+      and parallelism in LLM inference, showing that inde-               straints. In practice, deployments are increasingly subject to
+      pendent optimization is fundamentally suboptimal.                  facility-level power limits, electricity price variability, and
+    • We design a closed-loop control system that jointly                external signals such as demand response and carbon-aware
+      tunes hardware (power caps) and software (batch-                   operation [2, 5, 28, 38].
+      ing) knobs under QoS constraints, enabling energy-                    Despite these constraints, existing LLM serving frame-
+      proportional LLM serving under dynamic power bud-                  works do not explicitly incorporate power into runtime
+      gets.                                                              decision-making. GPU power is typically provisioned stat-
+    • We implement our design in vLLM without modifying                  ically, leading to either over-provisioning and energy inef-
+      model architectures or inference APIs, demonstrating               ficiency or under-provisioning and QoS degradation. Criti-
+      a practical and deployable approach.                               cally, these systems lack mechanisms to dynamically adjust
+    • We show that treating power as a first-class schedul-              power consumption in response to workload conditions and
+      ing primitive expands the achievable Pareto frontier               performance objectives.
+      beyond what is possible with either dynamic volt-                     To understand this gap, we conduct an empirical study
+      age and frequency scaling (DVFS) or batching alone,                of LLM inference across diverse models and configurations.
+      achieving up to 26.3% efficiency improvement and                   Our analysis reveals that the relationship between power,
+      4×-7× reduction in QoS violations.                                 performance, and efficiency is highly non-linear and strongly
+   Prior work on GPU power management and DVFS treats                    dependent on workload characteristics. These findings moti-
+power as a low-level hardware knob, while LLM serving                    vate the need for a runtime that treats power as a first-class
+systems focus on batching, scheduling, and parallelism un-               control dimension and jointly optimizes it with software-
+der fixed power budgets. These two layers are optimized                  level parameters.
+independently. In contrast, we show that for modern LLM
+inference, especially MoE models, power caps fundamen-                   2.1                     Key Empirical Insights from Offline Profiling
+tally interact with batching and parallelism through com-                Our experiments reveal three consistent trends across models
+pute/communication tradeoffs, creating operating regimes                 and configurations.
+                                                                     2
+PALS: Power-Aware LLM Serving for Mixture-of-Experts Models
+
+
+   Insight 1: Power caps exhibit diminishing returns at                 As a result, the optimal operating point shifts toward lower
+model-dependent thresholds. Figure 1(a) shows tokens/J               power caps for communication-bound configurations. Fur-
+vs. power cap of three models: Mixtral, Qwen-MoE and OL-             thermore, the same power configuration can yield funda-
+MoE. While increasing power initially improves throughput,           mentally different efficiency outcomes depending on the
+beyond a workload-dependent threshold (typically 150–200             communication/computation ratio, making static configura-
+W), efficiency gains diminish. This behavior varies across           tions inherently suboptimal.
+models depending on whether they are compute-bound or
+communication-bound. Compute-bound models (e.g., Mix-                2.2                 Pareto Frontier Expansion via HW-SW Knob
+tral) continue to benefit from higher power caps, as addi-                               Combination
+tional power increases SM clock frequency and compute                We quantify the benefit of jointly controlling hardware and
+throughput. In contrast, communication-bound models (e.g.,           software parameters by comparing the achievable efficiency
+Qwen-MoE and OLMoE) reach peak efficiency at lower power             frontier against configurations that vary only one class of
+levels. Beyond this point, additional power primarily accel-         knobs. Figure 3 shows the impact of combining hardware and
+erates communication overhead (e.g., NCCL all-to-all traf-           software control knobs on the achievable efficiency frontier.
+fic over NVLink) rather than useful computation, resulting           To illustrate this, we construct three Pareto frontiers for each
+in lower tokens/J. Contrary to common practice, operating            model, each corresponding to a different set of available
+GPUs at maximum power is often suboptimal for LLM infer-             control knobs.
+ence, particularly for communication-bound workloads.                    1. SW only: We vary batch size over {1, 4, 8, 16, 32, 64}
+                                                                            and Tensor Parallelism (TP) over {1, 2, 4} without ap-
+   Insight 2: Batch size dominates power efficiency. Fig-                   plying power caps. This represents the operating range
+ure 1(b) shows tokens/J normalized to batch size 1. Increas-                available without hardware-level power control.
+ing batch size from 1 to 64 improves efficiency by 1.7×–2.1×             2. HW only: We vary the GPU power cap over its al-
+across all models. This improvement arises from amortizing                  lowable range while fixing batch size and parallelism.
+fixed per-step overheads, including kernel launches, atten-                 This captures the effect of hardware-level power scal-
+tion computation, and communication setup, across more                      ing in isolation, corresponding to what DVFS alone
+tokens, thereby increasing SM utilization and effective arith-              can achieve.
+metic intensity.                                                         3. HW+SW (cap × batch × TP): We jointly vary power
+   The magnitude of this effect depends on model characteris-               cap, batch size, and parallelism configurations, captur-
+tics. Compute-bound models (e.g., Mixtral) saturate efficiency              ing the full space of available control knobs.
+gains at smaller batch sizes, while communication-bound                 HW-only and SW-only frontiers are largely non-
+models (e.g., Qwen-MoE and OLMoE) continue to benefit at             overlapping. Power capping alone (HW only) shifts op-
+larger batch sizes due to additional amortization of routing         erating points toward lower throughput with improved ef-
+and communication overheads. For example, the marginal               ficiency, it trades performance for power. Batch size alone
+gain from increasing batch size from 32 to 64 is only 2% for         (SW only) shifts toward higher throughput and higher ef-
+Mixtral, but remains 7% for Qwen-MoE.                                ficiency simultaneously, but is capped by the fixed 300 W
+                                                                     budget. The two frontiers occupy different regions of the
+   Insight 3: Compute-communication ratio determines                 throughput-efficiency plane and are therefore complemen-
+optimal parallelism. Figure 2 breaks down inference time             tary, not interchangeable.
+into compute and communication components across differ-                Combining HW+SW strictly dominates either alone.
+ent models and configurations. The results show that the             The joint (cap × batch × TP) frontier envelops both individual
+effectiveness of power scaling depends strongly on the rela-
+tive contribution of these components.                                                         Mixtral-8x7B                     Qwen-MoE                     OLMoE
+                                                                                   100
+   For compute-bound workloads (e.g., Mixtral under mod-
+                                                                                   80
+erate parallelism), increasing GPU power caps directly im-
+
+                                                                     % Wall Time
+                                                                                   60
+proves throughput by raising SM clock frequency and ac-
+                                                                                   40
+celerating arithmetic operations. As a result, higher power
+                                                                                   20
+levels can translate into both higher throughput and im-
+                                                                                    0
+proved efficiency, up to a saturation point.                                             TP2    TP2    TP4    TP4         TP2   TP2    TP4   TP4     TP2    TP2    TP4   TP4
+                                                                                         BS8    BS64   BS8    BS64        BS8   BS64   BS8   BS64    BS8    BS64   BS8   BS64
+   In contrast, communication-bound workloads (e.g., Qwen-                                                      Compute          Comm. (NCCL)       Other
+
+MoE and OLMoE under high expert parallelism) derive lim-
+ited benefit from increased power. In these regimes, a signif-       Figure 2. Compute vs. communication time breakdown by
+icant portion of inference time is spent on communication            model and configuration. Mixtral remains compute-bound;
+operations such as expert routing and all-to-all exchanges           Qwen-MoE and OLMoE become communication-bound at
+over NVLink or PCIe.                                                 higher TP and batch size.
+                                                                 3
+                                                                                                                                                     Can Hankendi, Rana Shahout, Minlan Yu, and Ayse K. Coskun
+
+
+
+
+Figure 3. Pareto frontier expansion for three MoE models (single node, 4×A100). Four frontiers are shown: SW only (batch
+sweep, fixed cap), HW only (cap sweep, fixed batch), HW+SW (joint cap×batch), and full joint (HW+SW+TP). The full frontier
+dominates any single-knob approach; gains are model-dependent and follow the compute/communication ratio.
+
+frontiers: it achieves the high-throughput end of the SW-only                                                                               2.3   Multi-Node Scaling Behavior
+frontier and the high-efficiency end of the HW-only frontier,                                                                               MoE models do not always scale efficiently simply by adding
+with new configurations filling the gap in between.                                                                                         more nodes. Figure 4 shows normalized tokens/J and through-
+   The expansion is model-dependent and follows the                                                                                         put as node count increases from 1 to 3. Qwen-MoE suffers a
+compute-communication ratio. For Mixtral-8x7B (compute-                                                                                     30% efficiency drop at 3 nodes because its inter-node all-to-all
+bound), the efficiency gain from adding TP as a third degree                                                                                traffic saturates InfiniBand bandwidth. Mixtral scales more
+of freedom is substantial. Higher TP at larger batch sizes un-                                                                              smoothly (15% drop at 3 nodes) due to higher per-expert
+locks operating points that neither cap nor batch adjustment                                                                                compute density. This means the optimal configuration strat-
+can reach alone (+15% efficiency gain at the frontier tip vs.                                                                               egy changes with node count and static offline policies are
+HW+SW alone). For Qwen-MoE (communication-bound),                                                                                           not sufficient.
+the marginal gain from TP is smaller, TP=2 already suffices at                                                                                 These observations collectively reveal a fundamental limi-
+most batch sizes because increasing TP adds extra all-reduce                                                                                tation of existing inference systems, where no single control
+overhead. OLMoE behaves similarly to Qwen-MoE in this                                                                                       knob, whether batching, parallelism, or power, can achieve
+regard.                                                                                                                                     optimal performance and efficiency across workloads. In-
+   The full joint frontier improves peak efficiency by 1.18×                                                                                stead, effective operation requires coordinated control across
+(Mixtral), 1.13× (Qwen-MoE), and 1.14× (OLMoE) over SW-                                                                                     hardware and software layers, with the ability to dynamically
+only optimization—gains that are practically significant at                                                                                 adapt to workload conditions and external constraints. This
+data-center scale but invisible to any system that treats HW                                                                                motivates the design of a power-aware runtime system that
+and SW knobs in isolation.                                                                                                                  jointly manages GPU power caps and inference parameters
+                                                                                                                                            to achieve energy-efficient, QoS-aware execution.
+
+
+                                                                                                                                            2.4   Impact of Expert Parallelism Across Nodes
+                                                                                                                                            We evaluate the impact of expert parallelism (EP) on energy
+                       (a) Efficiency Does Not Scale Linearly                            (b) Throughput Scales but at Efficiency Cost       efficiency as the system scales from one to multiple nodes.
+                 1.0                                                               2.5          Mixtral-8x7B                                Figure 5 shows normalized tokens per joule (tokens/J) for
+
+
+                                                                Norm. Throughput
+                                                                                                Qwen-MoE
+
+
+
+Norm. Tokens/J
+                 0.9                                                               2.0          OLMoE                                       representative MoE models under increasing node counts.
+                 0.8                                                               1.5
+                                                                                                                                               Across all models, efficiency decreases as EP extends across
+                           Mixtral-8x7B
+                           Qwen-MoE
+                           OLMoE
+                                                                                                                                            nodes. This degradation is primarily driven by increased com-
+                 0.7                                                               1.0
+                       1                  2                 3                              1                   2                 3
+                                                                                                                                            munication overhead, including expert routing and all-to-all
+                                 Number of Nodes                                                      Number of Nodes                       exchanges, which grow with the number of participating
+                                                                                                                                            GPUs and nodes. While EP improves model capacity and
+Figure 4. Multi-node scaling: (a) efficiency drops as node                                                                                  throughput scalability, these gains are offset by communica-
+count grows, especially for communication-bound Qwen-                                                                                       tion costs at larger scales.
+MoE; (b) throughput grows but at diminishing efficiency                                                                                        The rate of efficiency degradation is strongly model depen-
+returns.                                                                                                                                    dent. Compute heavy models such as Mixtral degrade more
+                                                                                                                                        4
+PALS: Power-Aware LLM Serving for Mixture-of-Experts Models
+
+
+gradually, as a larger fraction of execution time remains dom-                                                   Telemetry layer. The telemetry layer monitors system
+inated by arithmetic operations. In contrast, communication-                                                  state in real time, including GPU power consumption, through-
+sensitive models such as Qwen and OLMoE experience steeper                                                    put (tokens/s) and GPU utilization. These signals are ob-
+efficiency declines, reflecting their higher sensitivity to rout-                                             tained through standard interfaces such as NVML and run-
+ing and synchronization overheads.                                                                            time instrumentation. The collected telemetry provides the
+   Overall, these findings confirm that scaling MoE inference                                                 basis for both performance estimation and feedback control.
+through expert parallelism introduces a trade-off between
+capacity and efficiency. This further motivates the need for                                                     Control layer. The control layer is responsible for select-
+runtime mechanisms that adapt parallelism and system con-                                                     ing configurations that satisfy performance targets while
+figuration based on workload characteristics and system                                                       optimizing energy efficiency. It combines two complemen-
+constraints.                                                                                                  tary mechanisms. First, a model-driven selection process
+                                                                                                              uses lightweight power-performance model to predict the
+3                  PALS Runtime Design                                                                        throughput and efficiency of candidate configurations. Sec-
+We present a power-aware runtime for LLM inference, PALS,                                                     ond, a feedback controller adjusts decisions based on ob-
+that dynamically coordinates hardware-level power control                                                     served deviations from target performance, enabling robust
+with software-level inference parameters. It is designed to                                                   operation under modeling inaccuracies and workload vari-
+meet performance targets while maximizing energy effi-                                                        ability.
+ciency under dynamic workload conditions and power con-                                                          At each control interval (i.e., 500ms) , the controller eval-
+straints.                                                                                                     uates feasible configurations that are defined by power caps
+   Figure 6 illustrates the design of PALS, which consists                                                    and software-level parameters such as batch size and se-
+of three key components: (1) a telemetry layer that collects                                                  lects the configuration that maximizes efficiency subject to
+real-time performance and power metrics, (2) a control layer                                                  performance constraints. This process enables continuous
+that selects configurations based on predictive models and                                                    adaptation to workload dynamics and external signals such
+feedback signals, and (3) an actuation layer that enforces                                                    as power budgets, performance targets or demand-response
+decisions by adjusting GPU power caps and inference pa-                                                       events.
+rameters such as batch size.
+   At a high level, the runtime operates as a closed-loop con-                                                   Actuation layer. The actuation layer applies control deci-
+troller. During each control interval, telemetry data is used                                                 sions by interfacing with both hardware and software mech-
+to estimate current system performance. A model-guided                                                        anisms. Hardware-level actuation adjusts GPU power caps
+decision module selects candidate configurations that satisfy                                                 using vendor-supported interfaces (e.g., NVML). Software-
+performance targets, while a feedback controller corrects for                                                 level actuation modifies inference parameters such as batch
+modeling errors and runtime variability. The selected con-                                                    size and request scheduling behavior within the serving
+figuration is then applied through hardware and software                                                      framework. These adjustments are lightweight and can be
+actuation mechanisms. This design enables the runtime to                                                      applied at runtime without interrupting ongoing inference.
+continuously adapt to workload dynamics and external sig-
+nals, such as power budgets or demand-response events,
+                                                                                                                 Closed-loop operation. Together, these components form
+while maintaining stable and efficient operation.
+                                                                                                              a closed-loop control system. Telemetry is continuously col-
+                                                                                                              lected and used to estimate system performance, the con-
+                                                                                                              trol layer selects updated configurations, and the actuation
+                                                                   1 node          2 nodes      3 nodes       layer enforces these decisions. This loop operates at 500ms
+                 1.00                                                                                         timescale, enabling the system to respond rapidly to work-
+                            0.95
+                                                                                                              load fluctuations and changing power constraints.
+
+Norm. Tokens/J
+                 0.95
+                                          0.92
+                                                        0.90
+                 0.90          0.88
+                                                                     0.89                                        This design decouples system-level decision making from
+                                                                                             0.86
+                 0.85                        0.84                                                             the underlying inference engine, allowing our approach to
+                                                           0.81
+                 0.80                                                       0.79                              be plug-and-play, integrated with existing LLM serving sys-
+                                                                                                0.76
+                 0.75                                                                                         tems without requiring changes to model architectures or
+                 0.70
+                        Mixtral-8x7B   Phi-3.5-MoE   Qwen1.5-MoE DeepSeek-MoE OLMoE-1B-7B
+                                                                                                              inference APIs.
+
+Figure 5. Energy efficiency under expert parallelism across                                                   3.1   Power–Performance Modeling
+different node counts. Each group shows normalized tokens/J                                                      Methodology. To enable power-aware runtime optimiza-
+for a given model at 1, 2, and 3 nodes. Models with higher                                                    tion, we construct an offline power-performance model from
+communication intensity exhibit larger efficiency degrada-                                                    systematic profiling experiments across a wide range of infer-
+tion as parallelism increases.                                                                                ence configurations. The goal of this process is to construct
+                                                                                                          5
+                                                                               Can Hankendi, Rana Shahout, Minlan Yu, and Ayse K. Coskun
+
+
+
+
+Figure 6. PALS runtime design. Telemetry from inference execution is aggregated and fed to a controller that predicts feasible
+operating points and issues hardware- and software-level actuation decisions.
+
+a dataset that captures the mapping from inference config-                        Table 1. HW and SW control knobs.
+urations to performance and power, which is later used to
+train predictive models for runtime control.                                  Knob         Cat.    Adj.       Values tested
+   We perform controlled parameter sweeps over the follow-
+                                                                              Power Cap    HW      Runtime    150,200,250,300,350,400 W
+ing dimensions:                                                               Batch Size   SW      Runtime    1,4,8,16,32,64
+• Power caps. GPU power limits are varied across the                          TP           SW      Static     1, 2, 4
+                                                                              EP           SW      Static     1, 4, 8
+  allowable platform range (i.e., 100-400W) using vendor-
+                                                                              DP           SW      Static     1, 2, 3 nodes
+  provided interfaces (i.e., NVML, nvidia-smi) [23, 24]. This
+  allows us to characterize performance scaling under vari-
+  ous power budgets.                                                   3.2   Prediction Model
+• Batch sizes. Continuous batching [14, 36] is evaluated
+  over a wide range (e.g., batch sizes 1-64) to capture utiliza-       The prediction model maps a configuration
+  tion scaling effects. This range reflects realistic serving                        𝑐 = (cap, batch, parallelism, . . .)
+  scenarios where batch sizes fluctuate with request arrival
+  patterns.                                                            to predicted performance and power metrics, including to-
+• Parallelism configurations. We evaluate tensor paral-                kens/s, average power consumption (𝑃), and derived effi-
+  lelism (TP), expert parallelism (EP), and data parallelism           ciency metrics such as tokens-per-watt. The prediction model
+  (DP) where applicable. These configurations affect both              is trained offline, while the runtime policy uses it for fast
+  compute efficiency and communication overhead, making                decision-making with feedback correction. The model is used
+  them important factors in power-performance tradeoffs.               to score discrete candidate configurations rather than to di-
+                                                                       rectly control the runtime. At inference time, the controller
+   Table 1 summarizes the five tunable parameters. We eval-            queries the model to estimate throughput and power for
+uate three static (require model reload) (i.e., TP, EP, DP)            feasible operating points and ranks them according to the
+and two dynamic (i.e., batch size, power cap) knobs. During            optimization objective.
+each experiment, we collect GPU power consumption (via                    We use a lightweight regression model to predict through-
+NVML/IPMI), throughput in tokens-per-second (𝑡𝑜𝑘𝑒𝑛𝑠/𝑠),                put and power as a function of configuration parameters. We
+latency metrics, and system-level telemetry. This range of             evalaute various machine learning algorithms, such as XG-
+configurations spans both low-utilization and saturation               Boost, gradient boosting and random forest. We empirically
+regimes, capturing the non-linear behavior of throughput               determine that random forest provide the most accurate for
+and efficiency across different operating points. This dataset         both MoE and dense models. Random forest model is able
+serves as the foundation for the predictive models described           to capture non-linear relationships between configuration
+in the next section.                                                   parameters and system performance while maintaining low
+                                                                       inference overhead. These relationships arise from interac-
+   System-Level Power Estimation. We estimate system-                  tions between batching, power scaling, and communication
+level power from GPU telemetry by fitting a linear model               overhead, which vary across model architectures and paral-
+between aggregate GPU power and IPMI measurements:                     lelism configurations. The model provides fast, approximate
+          Í
+𝑃sys = 𝛼 𝑖 𝑃 GPU,𝑖 + 𝛽. Across configurations, we obtain               predictions of performance and power for candidate config-
+𝛼 ≈ 1.05 and 𝛽 ≈ 340–350 W, with high accuracy (𝑅 2 ≈ 0.98,            urations, enabling efficient exploration of the configuration
+MAE 12–27 W). This enables reliable system-level energy                space at runtime. We evaluate the accuracy of the offline
+estimation without continuous IPMI polling.                            prediction model using held-out configurations. Across all
+                                                                   6
+PALS: Power-Aware LLM Serving for Mixture-of-Experts Models
+
+
+workloads, the random forest model achieves a mean abso-              Algorithm 1 PALS Runtime Control
+lute percentage error (MAPE) of 6.8% for throughput pre-                  1: Input: 𝐶, 𝑇target , 𝜖
+diction and 4.5% for power prediction. Furthermore, feature               2: while every control interval do
+importance analysis shows that batch size is the dominant                 3:    Measure throughput 𝑇meas
+predictor of efficiency, followed by power cap and tensor par-            4: 𝑒 ← 𝑇target − 𝑇meas
+allelism degree. This aligns with our empirical observations              5: 𝐶𝑡 ← feasible configurations
+in Section 2, where batching provides the largest gains.                  6: for all 𝑐 ∈ 𝐶𝑡 do
+   This modeling approach provides sufficiently accurate es-              7:      (𝑇 (𝑐), 𝑃 (𝑐)) ← Model(𝑐)
+timates for candidate ranking while avoiding costly online                8: end for
+exploration. While the offline predictor provides fast esti-              9: 𝐶 ok ← {𝑐 | 𝑇 (𝑐) ≥ 𝑇target }
+mates of throughput and power, residual error and workload            10:    if 𝐶 ok ≠ ∅ then
+variability are handled by the online controller described in         11:
+                                                                                                        (𝑐 )
+                                                                                 𝑐 ∗ ← arg max𝑐 ∈𝐶ok 𝑇𝑃 (𝑐 )
+the next section.                                                     12:    else
+                                                                      13:        𝑐 ∗ ← arg max𝑐 ∈𝐶𝑡 𝑇 (𝑐)
+3.3   Runtime Control Policy                                          14:    end if
+At runtime, the controller uses the offline prediction model to       15:    if |𝑒 | > 𝜖 for sustained intervals then
+evaluate feasible configurations and select operating points          16:         Apply 𝑐 ∗
+that satisfy performance constraints while maximizing en-             17:    end if
+ergy efficiency.                                                      18: end while
+
+   Control Problem. We formulate power-aware LLM infer-
+ence as a constrained optimization problem over a discrete            it falls back to the configuration with the highest predicted
+configuration space. At each control interval, the runtime se-        throughput.
+lects a configuration, 𝑐, that determines both hardware-level
+power limits and software-level execution parameters.                    Model-guided selection. At each control interval, the
+   The objective is to maximize energy efficiency, measured           controller evaluates feasible candidate configurations using
+in tokens per joule, while satisfying performance constraints.        the offline predictor and discards those that do not satisfy the
+Formally, we seek to solve:                                           throughput target. Among the remaining candidates, it se-
+                                                                      lects the configuration with the highest predicted efficiency.
+               max Eff (𝑐)     s.t. 𝑇 (𝑐) ≥ 𝑇target .
+              𝑐 ∈𝐶 (𝑡 )                                                  Feedback adjustment. As the offline predictor is approxi-
+                                                                      mate, the runtime continuously compares predicted behavior
+where 𝐶 (𝑡) denotes the set of feasible configurations at con-        against measured throughput and applies correction based
+trol interval 𝑡. In practice, system dynamics and workload            on throughput error using a PID controller. This improves
+variability make it difficult to directly solve this problem          robustness to modeling error and workload variability by
+online. The mapping from configuration to performance is              compensating for steady-state mismatch and transient de-
+non-linear and workload-dependent, and optimal configu-               viations. To avoid oscillations, configuration updates are
+rations may shift over time as request patterns and system            applied only when deviations persist beyond a threshold
+conditions change.                                                    (5%) or when external constraints, such as power budgets or
+   These challenges motivate a model-guided control ap-               throughput targets, change. This prevents frequent reconfig-
+proach that combines offline prediction with online feed-             uration in response to transient fluctuations.
+back correction. The offline model provides fast estimates of
+throughput and power for candidate configurations, while              4        Evaluation Methodology
+the feedback controller compensates for prediction error and
+                                                                      4.1      Experimental Setup
+workload variability during runtime.
+                                                                      We evaluate PALS on multi-GPU server nodes equipped with
+   Decision Policy. To approximately solve the control prob-          NVIDIA A100 GPUs. Each node consists of 4×A100 GPUs
+lem online, the runtime combines model-guided candidate               interconnected via NVLink. This setup allows us to evaluate
+selection with feedback-driven correction. Algorithm 1 sum-           both compute-bound and communication-bound inference
+marizes the runtime decision loop. At each control interval,          regimes.
+the controller enumerates feasible configurations and queries            We evaluate both dense and MoE models to capture a
+the offline model to estimate throughput and power. It then           range of compute–communication characteristics. Experi-
+constructs the subset 𝐶 ok of configurations that satisfy the         ments are conducted under both steady-state and dynamic
+throughput target. If 𝐶 ok ≠ ∅, the controller selects the con-       conditions, including scenarios with time-varying power
+figuration with the highest predicted efficiency; otherwise,          budgets.
+                                                                  7
+                                                                               Can Hankendi, Rana Shahout, Minlan Yu, and Ayse K. Coskun
+
+
+          Model            Tot Act Exp 𝑘 Type                         keeps the power cap fixed while selecting batch size using
+                            (B) (B)                                   the offline prediction model, capturing software-level opti-
+          GPT-2            0.12 0.12    – – Dense                     mization in isolation. Adaptive Cap dynamically adjusts GPU
+          Llama-2-7B       6.74 6.74    – – Dense                     power caps based on QoS requirements while keeping batch
+          Mistral-7B       7.25 7.25    – – Dense                     size fixed, representing hardware-level control without co-
+                                                                      ordination with batching. In contrast, PALS jointly adapts
+          OLMoE-1B-7B      6.92 1.30   64   8 MoE
+                                                                      both power caps and batch size using model-guided selec-
+          Qwen1.5-MoE‡     14.3 2.70   64   4 MoE
+          DeepSeek-MoE†    16.4 2.80   66   6 MoE                     tion combined with feedback control. Finally, we include
+          Phi-3.5-MoE      41.9 6.60   16   2 MoE                     an Oracle that performs an exhaustive offline search over
+          Mixtral-8x7B     46.7 12.9    8   2 MoE                     all configurations, providing an upper bound on achievable
+                                                                      efficiency. All methods are implemented within the same
+Table 2. Model summary. Tot and Act denote total and active
+                                                                      vLLM serving framework, only the control policy differs.
+parameters (in billions). For MoE models, Exp is the number
+of experts per layer and 𝑘 is the number of selected experts
+                                                                      4.4   Metrics
+(top-𝑘). Dense models activate all parameters (Tot = Act),
+while MoE models activate only a subset, leading to lower             We evaluate system performance using a set of complemen-
+effective compute despite larger total size.                          tary metrics that capture both service quality and efficiency.
+                                                                      Throughput, measured in tokens per second, reflects the over-
+                                                                      all inference performance of the system. To quantify service
+                                                                      reliability, we measure the QoS violation rate, defined as the
+   Workloads consist of request streams with configurable             fraction of time the system fails to meet target throughput
+arrival rates and sequence lengths, simulating realistic infer-       thresholds. Under constrained operation, we also evaluate
+ence serving conditions. We use Poisson arrival processes             power tracking error, which measures the deviation between
+to model bursty request patterns commonly observed in                 actual and target power consumption. Finally, we assess
+production LLM services.                                              energy efficiency in terms of tokens per joule, enabling com-
+   Our implementation is built on top of the vLLM inference           parison across configurations with different power budgets
+framework [14]. We extend the runtime scheduler to expose             and capturing the effectiveness of joint power–performance
+batch size as a dynamically controllable parameter, while             optimization.
+GPU power caps are enforced through NVML interfaces.
+The control loop operates externally to the core execution
+engine and periodically updates runtime parameters without
+                                                                      5     Results
+modifying model execution logic. We evaluate the system               We evaluate PALS along three dimensions: (1) single-node
+using standard benchmark datasets, including HellaSwag                efficiency, (2) QoS under power-constrained multi-node op-
+and GSM8K [9, 37], to generate realistic inference workloads          eration, and (3) responsiveness to dynamic power signals
+with diverse sequence lengths and reasoning complexity.               in demand-response scenarios. These experiments validate
+                                                                      that jointly controlling hardware (power caps) and software
+4.2   Workloads                                                       (batching) expands the achievable operating space and en-
+We evaluate PALS across a diverse set of LLMs, including              ables robust performance under power constraints.
+both dense and MoE architectures. Table 2 summarizes the
+evaluated models, including total parameter count, active             5.1   Single-Node Efficiency
+parameters per token, and parallelism characteristics. The            We first evaluate whether joint control of power caps and
+workload set includes representative models including GPT-            batching improves energy efficiency on a single node. Fig-
+2 [27], Llama-2-7B [34], Mistral-7B [12], Mixtral–8x7B [13],          ure 7 compares five configurations on five MoE models in
+Qwen1.5-MoE [26], OLMoE-1B-7B [20], DeepSeek-MoE [10],                Table 2: (1) Baseline (400W, BS=64), (2) Cap Only (model-
+and Phi-3.5-MoE [1]. These models span a wide range of                selected power cap, fixed batch), (3) Batch Only (maximum
+compute and communication behaviors, enabling evalua-                 power cap, model-selected batch size), (4) PALS (jointly opti-
+tion under both compute-bound and communication-bound                 mized power cap and batch size), and (5) Oracle (exhaustive
+regimes.                                                              offline optimum).
+                                                                         PALS achieves 1.26× normalized efficiency, capturing 95%
+4.3   Baselines                                                       of the oracle headroom. Batch-only adaptation (1.14×) ac-
+We compare PALS against four representative control strate-           counts for most of the improvement, indicating that batching
+gies that isolate different dimensions of runtime adaptation.         is the dominant factor in efficiency. Power cap adaptation
+The Baseline uses a fixed 400W power cap and maximum                  provides an additional gain when combined with batching.
+batch size, reflecting a throughput-optimized production                 This behavior reflects the Pareto frontier expansion ob-
+configuration without dynamic adaptation. Adaptive Batch              served in Section 2.2, where jointly controlling hardware and
+                                                                  8
+PALS: Power-Aware LLM Serving for Mixture-of-Experts Models
+
+
+software knobs enables operating points that are not achiev-
+able with either knob alone. Consistent with our empirical
+observations, batching improves utilization by amortizing
+overheads, while power caps exhibit diminishing returns
+beyond model-dependent thresholds.
+   Overall, these results show that while batching drives most
+efficiency gains, power control provides a complementary
+benefit, and joint optimization is necessary to approach near-
+optimal operating points.
+
+5.1.1 Near-Optimality Under Runtime-Feasible Knobs.
+PALS adapts only runtime-feasible knobs, namely GPU power            Figure 8. Efficiency headroom from TP under varying power
+caps and batch size, while tensor parallelism (TP) is fixed          caps. Each curve shows the gap between a fixed-TP deploy-
+at deployment time. To quantify the resulting gap, we com-           ment and the best offline TP choice. Headroom varies with
+pare a fixed-TP configuration against the best offline TP            changing power caps, indicating that the benefit of TP selec-
+choice at each power cap. Figure 8 shows the efficiency              tion is power-dependent.
+headroom for models with TP sensitivity. For many models,
+fixed TP achieves near-optimal efficiency across all power           over 60-minute runs. We compare four strategies correspond-
+caps, indicating that runtime adaptation alone captures most         ing to different levels of control: no adaptation (Baseline),
+gains. However, for a subset of models, the gap widens un-           software-only adaptation (Adaptive Batch), hardware-only
+der lower power caps. This trend reflects a shift toward             adaptation (Adaptive Cap), and joint hardware–software op-
+communication-sensitive regimes under constrained power,             timization (PALS). Figure 9(a) shows QoS violation rates. The
+where the optimal compute-communication balance depends              baseline exhibits high violation rates (18.7%-35.2%), reflect-
+on TP. Overall, PALS achieves near-optimal efficiency us-            ing its inability to adapt under constrained power. Adaptive
+ing only runtime-feasible knobs, with remaining headroom             batch and adaptive cap reduce violations modestly, but re-
+attributable to deployment-time parallelism choices.                 main insufficient.
+                                                                        In contrast, PALS reduces QoS violations to 3.2%-5.3%,
+5.2   QoS Under Multi-node Power Constraints                         achieving a 4×–7× improvement across all models. At the
+We next evaluate whether PALS maintains QoS under con-               same time, it improves aggregate energy efficiency by 12.1%
+strained power budgets in a multi-node setting. We consider          (Figure 9(b)). Adaptive batch alone cannot compensate when
+a three-node deployment, where each node runs a differ-              models become power-constrained, while adaptive power
+ent model (e.g., DeepSeek-MoE, Mixtral-8x7B, and OLMoE)              capping assumes a simplified relationship between power
+under a maximum cluster-wide power budget of 4,800W.                 and performance that does not hold in practice. These limi-
+Each model is assigned a QoS constraint, defined as a target         tations explain the gap between partial adaptation strategies
+throughput relative to its unconstrained performance (e.g.,          and the full joint controller.
+90%, 60%, and 75% for DeepSeek-MoE, Mixtral, and OLMoE,                 Overall, these results demonstrate that the key benefit
+respectively). Workloads follow a Poisson arrival process            of PALS is not simply adapting to power constraints, but
+                                                                     maintaining QoS while doing so. Joint optimization of power
+                                                                     and batching is required to simultaneously satisfy QoS tar-
+                                                                     gets and achieve efficient operation under constrained power
+                                                                     budgets.
+
+                                                                     5.3   Grid-Interactive Demand Response
+                                                                     We evaluate whether PALS can operate as a grid-interactive
+                                                                     workload by dynamically adapting to external power signals.
+                                                                     We simulate a demand-response (DR) scenario over 1-hour
+                                                                     on a 3-node system running DeepSeek-MoE. We compare
+                                                                     a static-batch baseline (i.e., fixed BS=64, dynamic cap only)
+                                                                     against PALS, which jointly adapts power cap and batch size.
+                                                                        Figure 10(a) shows that both approaches are able to follow
+                                                                     the target power signal. However, Figure 10(b) shows a key
+Figure 7. Normalized tokens/J, average of five MoE models            difference: PALS maintains significantly higher throughput
+and three dense models. PALS achieves 26.3% improvement              at lower power targets by dynamically adjusting batch size
+over baseline and reaches 95% of oracle efficiency.                  to match available compute capacity. In contrast, the static
+                                                                 9
+                                                                                                                                      Can Hankendi, Rana Shahout, Minlan Yu, and Ayse K. Coskun
+
+
+
+
+Figure 9. Multi-node power-constrained evaluation (3 nodes,
+60 min). (a) QoS violation rates: PALS reduces violations by
+                                                                                                                             Figure 11. PALS is able to track throughput target by dynam-
+4×–7×. (b) Normalized aggregate efficiency by strategy.
+                                                                                                                             ically tuning batch size and power cap decisions at runtie.
+
+baseline, while able to track the power signal, suffers from
+underutilization at low power levels, as large batch sizes                                                                   react to sub-second workload fluctuations within a single
+become inefficient under constrained power. PALS improves                                                                    serving node. Our solution fills this gap, as the main sched-
+throughput by up to 22% at low power targets compared to                                                                     uler sets per-node power budgets and throughput targets as
+the static-batch baseline.                                                                                                   external signals, which PA-vLLM tracks with its closed-loop
+                                                                                                                             controller. This division of responsibility, the cluster decides
+6                        Discussion                                                                                          where and how much, the node runtime decides how enables
+PALS’ predictive models are built from offline profiling over                                                                coordinated control across timescales without requiring ei-
+a fixed set of configurations and a representative set of                                                                    ther layer to solve the full joint optimization problem, pro-
+prompts. When the online workload deviates significantly,                                                                    viding a practical path toward grid-interactive LLM serving
+for example, due to unusually long prompts, adversarial                                                                      at scale.
+inputs, or shifts in output length distribution, the offline
+model may mispredict throughput or efficiency, leading to                                                                    7   Related Work
+suboptimal configuration selection. The PID feedback con-                                                                    LLM inference serving systems. A substantial line of work
+troller partially compensates for such errors by correcting                                                                  focus on improving LLM inference performance by opti-
+steady-state deviations, but it cannot anticipate sudden load                                                                mizing scheduling, memory management, and parallelism
+changes. Incorporating lightweight online model updates or                                                                   under fixed power budgets. Orca [36] introduce iteration-
+uncertainty-aware prediction could reduce this gap.                                                                          level scheduling and selective batching, enabling continuous
+   PALS operates at the node level and is designed to comple-                                                                batching that keeps GPUs saturated across diverse request
+ment, not replace, cluster-level energy management systems                                                                   streams. vLLM [14] propose a technique to eleminate KV-
+such as DynamoLLM [18]. Cluster-level systems are well-                                                                      cache fragmentation via PagedAttention, allowing larger
+suited to coarse-grained decisions, such as instance counts,                                                                 effective batch sizes and 2-4× throughput gains over static-
+routing policies, and aggregate power budgets, but cannot                                                                    batch systems. Sarathi-Serve [3] further decoupled prefill
+                                                                                                                             and decode latency through chunked prefills and stall-free
+                             (a) DR Signal Tracking – DeepSeek-MoE (3 nodes, 12×A100)                                        scheduling. DistServe [39] disaggregates prefill and decode
+
+
+Total GPU Power (W)
+                      4000                                                                   DR Signal (Target)
+
+                      3500
+                                                                                             Static Batch                    onto separate GPU pools, independently optimizing time-to-
+                                                                                             PALS
+                      3000                                                                                                   first-token and per-token generation latency. AlpaServe [16]
+                      2500
+                      2000
+                                                                                                                             uses statistical multiplexing with model parallelism to im-
+                             (b) Throughput During DR Event
+                                                                                                                             prove GPU utilization across concurrent bursty workloads.
+
+
+Throughput (tok/s)
+                      6000
+                                                                                                    Static Batch
+                                                                                                    PALS
+                                                                                                                             FlexGen [32] maximizes throughput under tight memory
+                      5000
+                                                                                                                             constraints by orchestrating offloading across GPU, CPU,
+                      4000
+                      3000                                                                                                   and disk via a linear-programming policy. Helix [19] serves
+                      2000
+                             0            10            20            30                40     50                  60
+                                                                                                                             LLMs on heterogeneous GPU clusters by formulating place-
+                                                                  Time (min)
+                                                                                                                             ment and request routing as a max-flow problem. All of these
+                                                                                                                             systems treat GPU power as a fixed constraint; PA-vLLM
+Figure 10. Grid demand-response tracking (1-hour,                                                                            introduces power caps as a first-class scheduling dimen-
+DeepSeek-MoE, 3-nodes). PALS maintains higher through-                                                                       sion that expands the achievable efficiency frontier beyond
+put at low power targets by co-adapting batch size. PALS                                                                     software-only optimization.
+improves throughput by up to 22% at low power targets                                                                           Model parallelism for large-scale LLM execution.
+compared to the static-batch baseline.                                                                                       Megatron-LM [22, 33] defines the standard composition of
+                                                                                                                        10
+PALS: Power-Aware LLM Serving for Mixture-of-Experts Models
+
+
+                                         Table 3. Comparison with closely related systems.
+
+System               Scope                      Objective                          Knobs               MoE Key result
+PALS (this work) Node/multi-node infer- Max tokens/J under   Power cap + batch (runtime)                 ✓    +26.3% eff.; 4×–7× QoS
+                 ence                   power + QoS                                                           improvement
+DynamoLLM [18] Cluster routing + in- Min energy/cost/carbon Routing, GPU freq, instance cnt              ×    52% energy; 38% carbon
+                 stance mgmt            w/ SLOs                                                               savings
+TAPAS [6]        VM placement in GPU Reduce TCO via cool-      VM placement, routing                     ×    Thermal/power throt-
+                 clusters               ing/power                                                             tling reduction
+Zeus [8]         Single-GPU DNN train- Energy-time trade-off Power limit + batch (offline)               ×    15-76% training energy
+                 ing                                                                                          savings
+
+
+tensor, pipeline, and data parallelism for training and serv-          oversubscription framework that safely deploys 30% more
+ing multi-billion-parameter models on multi-GPU clusters.              inference servers within fixed datacenter power budgets. PA-
+These works show that parallelism configurations critically            vLLM is complementary to POLCA, where POLCA targets
+affect the compute-communication balance, a relationship               cluster-level provisioning, PA-vLLM operates within a single
+PA-vLLM directly exploits: our profiling reveals that the opti-        inference node and dynamically co-adapts per-GPU power
+mal power cap depends on how compute- or communication-                caps and batch size at 500ms granularity to maintain QoS
+bound a given parallelism configuration renders a model,               while maximizing tokens per joule.
+particularly in MoE architectures.                                        Cluster-level LLM energy management. DynamoLLM
+   Mixture-of-Experts inference. Sparsely-gated MoE [31]               reduces energy and carbon cost at the cluster level by dy-
+introduce conditional computation via learned routing, scal-           namically reconfiguring instance counts, routing policies,
+ing model capacity without proportional increases in active            and GPU frequencies to meet latency SLOs, however oper-
+parameters. Switch Transformers [11] scales this approach to           ates at the granularity of minutes and does not address sub-
+trillion-parameter regimes, highlighting load-balancing and            second variability within a running inference instance [17] .
+communication as primary system challenges. GShard [15]                TAPAS [7] reduces total cost of ownership through thermal-
+targets distributed MoE training with expert parallelism               and power-aware VM placement in GPU clusters, treating
+across accelerators, and DeepSpeed-Inference [4] optimizes             power as an infrastructure-level capacity constraint. PA-
+MoE inference at scale via kernel fusion and communication             vLLM operates at the node level and complements both sys-
+scheduling. Expert offloading [35] reduces memory pressure             tems: a cluster scheduler sets per-node budgets and through-
+by paging inactive experts to CPU.                                     put targets, which PA-vLLM tracks with its local controller,
+   GPU power management and DVFS for ML work-                          enabling coordinated control across timescales without ei-
+loads. Dynamic voltage and frequency scaling (DVFS) has                ther layer solving the full joint optimization.
+long been studied as a hardware knob for energy-performance
+tradeoffs in processors [5]. Zeus [8] applies joint power-limit
+and batch-size optimization to DNN training on a single GPU,
+                                                                          Distinguishing characteristics of Power-Aware vLLM.
+achieving 15-76% energy savings through offline exploration.
+                                                                       Compared to prior work, Power-Aware vLLM makes three
+Nabavinejad et al. [21] propose BatchDVFS, a runtime sys-
+                                                                       key departures. First, it elevates GPU power caps to a first-
+tem that coordinates batch size and DVFS to meet power
+                                                                       class runtime control primitive and integrates them directly
+caps in single-GPU DNN inference, demonstrating that the
+                                                                       into the inference scheduling loop, rather than treating power
+achievable power range via DVFS alone depends on batch-
+                                                                       as a static provisioning constraint. Second, it explicitly mod-
+determined utilization. PA-vLLM extends this cross-layer
+                                                                       els the interaction between power, batching, and the com-
+insight to multi-GPU LLM serving, where continuous batch-
+                                                                       munication/computation ratio of LLM inference, enabling
+ing, autoregressive generation, and MoE communication
+                                                                       stable control even in communication-bound regimes com-
+overhead create fundamentally different power-performance
+                                                                       mon in multi-GPU and MoE deployments. Third, it targets
+dynamics that batch-size and frequency tuning in isolation
+                                                                       production LLM serving scenarios, requiring sub-second re-
+cannot capture. Unlike BatchDVFS, PA-vLLM incorporates
+                                                                       sponse times, negligible overhead, and zero changes to model
+parallelism as a third control dimension, operates under a
+                                                                       architectures or inference APIs.
+closed-loop feedback controller that responds to dynamic
+                                                                          Together, these differences position Power-Aware vLLM
+external power budgets, and integrates into a production
+                                                                       as the first system to provide fine-grained, communication-
+serving framework targeting QoS-constrained inference. Pa-
+                                                                       aware power control for multi-GPU LLM inference at run-
+tel et al. [25] characterize LLM power consumption patterns
+                                                                       time, complementing existing job-level, cluster-level, and
+in production cloud clusters and proposed POLCA, a power
+                                                                       data center–level energy management solutions.
+                                                                  11
+                                                                                            Can Hankendi, Rana Shahout, Minlan Yu, and Ayse K. Coskun
+
+
+8    Conclusion                                                                    [7] Rishabh Bhoria, Anubhav Sehgal, Divyanshu Saxena, Debadatta
+                                                                                       Mishra, and Purushottam Kulkarni. 2025. TAPAS: Thermal and Power-
+In this paper, we present a plug-and-play power-aware run-                             Aware Scheduling for GPU Clusters. In Proceedings of the 30th ACM
+time that treats GPU power caps as a first-class control                               International Conference on Architectural Support for Programming
+knob, jointly optimizing them with batch size and paral-                               Languages and Operating Systems (ASPLOS ’25).
+lelism inside an unmodified LLM engine deployment. Our                             [8] Jae-Won Chung, Yile Gu, Insu Jang, Luoxi Meng, Nikhil Bansal, and
+characterization reveals that power efficiency exhibits model-                         Mosharaf Chowdhury. 2023. Zeus: Understanding and Optimizing
+                                                                                       GPU Energy Consumption of DNN Training. In 20th USENIX Sym-
+dependent diminishing returns, that batch size dominates
+                                                                                       posium on Networked Systems Design and Implementation (NSDI ’23).
+tokens per joule, and that the compute-communication ratio                             USENIX Association, 119–139.
+determines whether additional power aids computation or                            [9] Karl Cobbe, Vineet Kosaraju, Mohammad Bavarian, Mark Chen,
+amplifies overhead, particularly in MoE models. Jointly con-                           Heewoo Jun, Lukasz Kaiser, Matthias Plappert, Jerry Tworek, Jacob
+trolling hardware and software knobs expands the achievable                            Hilton, Reiichiro Nakano, Christopher Hesse, and John Schulman.
+                                                                                       2021. Training Verifiers to Solve Math Word Problems. arXiv preprint
+efficiency frontier beyond what either alone can reach.
+                                                                                       arXiv:2110.14168 (2021).
+   We implement our approach within vLLM. Across single-                          [10] Damai Dai, Chengqi Deng, Chenggang Zhao, R. X. Xu, Huazuo Gao,
+and multi-node evaluations on dense and MoE models, our                                Deli Chen, Jiashi Li, Wangding Zeng, Xingkai Yu, Y. Wu, Zhenda
+runtime improves energy efficiency by up to 26.3%, reduces                             Xie, Y. K. Li, Panpan Huang, Fuli Luo, Chong Ruan, Zhifang Sui, and
+QoS violations by 4×–7× under multi-node power budgets,                                Wenfeng Liang. 2024. DeepSeekMoE: Towards Ultimate Expert Spe-
+                                                                                       cialization in Mixture-of-Experts Language Models. arXiv preprint
+and tracks dynamic demand-response signals without re-                                 arXiv:2401.06066 (2024).
+quiring changes to model architectures or inference APIs.                         [11] William Fedus, Barret Zoph, and Noam Shazeer. 2022. Switch Trans-
+These results establish GPU power as a practical runtime                               formers: Scaling to Trillion Parameter Models with Simple and Effi-
+control dimension for LLM inference, opening a path toward                             cient Sparsity. Journal of Machine Learning Research 23, 120 (2022),
+energy-proportional, grid-interactive AI serving at scale.                             1–39.
+                                                                                  [12] Albert Q. Jiang, Alexandre Sablayrolles, Arthur Mensch, Chris Bam-
+                                                                                       ford, Devendra Singh Chaplot, Diego de las Casas, Florian Bressand,
+                                                                                       Gianna Lengyel, Guillaume Lample, Lucile Saulnier, Lélio Renard
+9    Acknowledgments                                                                   Lavaud, Marie-Anne Lachaux, Pierre Stock, Teven Le Scao, Thibaut
+Authors used generative AI tools to assist with light editing                          Lavril, Thomas Wang, Timothée Lacroix, and William El Sayed. 2023.
+and refinement of the text.                                                            Mistral 7B. arXiv preprint arXiv:2310.06825 (2023).
+                                                                                  [13] Albert Q. Jiang, Alexandre Sablayrolles, Antoine Roux, Arthur Mensch,
+                                                                                       Blanche Savary, Chris Bamford, Devendra Singh Chaplot, Diego de
+References                                                                             Las Casas, Emma Bou Hanna, Florian Bressand, Gianna Lengyel, Guil-
+                                                                                       laume Bour, Guillaume Lample, Lélio Renard Lavaud, Lucile Saulnier,
+ [1] Marah Abdin, Jyoti Aneja, Hany Awadalla, Ahmed Awadallah, Am-                     Marie-Anne Lachaux, Pierre Stock, Sandeep Subramanian, Sophia
+     mar Ahmad Awan, Nguyen Bach, Amit Bahree, Arash Bakhtiari, Jian-                  Yang, Szymon Antoniak, Teven Le Scao, Théophile Gervet, Thibaut
+     min Bao, Harkirat Behl, et al. 2024. Phi-3 Technical Report: A Highly             Lavril, Thomas Wang, Timothy Lacroix, and William El Sayed. 2024.
+     Capable Language Model Locally on Your Phone. arXiv preprint                      Mixtral of Experts. https://arxiv.org/abs/2401.04088
+     arXiv:2404.14219 (2024).                                                     [14] Woojin Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin
+ [2] Bilge Acun, Benjamin Lee, Fiodar Kazhamiaka, Kiwan Maeng, Udit                    Zheng, Cody Hao Yu, Joseph E. Gonzalez, Hao Zhang, and Ion Stoica.
+     Gupta, Manoj Chakkaravarthy, David Brooks, and Carole-Jean Wu.                    2023. Efficient Memory Management for Large Language Model Serv-
+     2023. Carbon Explorer: A Holistic Framework for Designing Car-
+                                                                                       ing with PagedAttention. In Proceedings of the ACM SIGOPS 29th Sym-
+     bon Aware Datacenters. In Proceedings of the 28th ACM International               posium on Operating Systems Principles. doi:10.1145/3600006.3613165
+     Conference on Architectural Support for Programming Languages and            [15] Dmitry Lepikhin, HyoukJoong Lee, Yuanzhong Xu, Dehao Chen,
+     Operating Systems (ASPLOS ’23). 118–132. doi:10.1145/3575693.3575754              Orhan Firat, Yanping Huang, Maxim Krikun, Noam Shazeer, and
+ [3] Amey Agrawal, Nitin Kedia, Ashish Panwar, Jayashree Mohan, Nipun                  Zhifeng Chen. 2020. GShard: Scaling Giant Models with Conditional
+     Kwatra, Bhargav Gulavani, Alexey Tumanov, and Ramachandran Ram-                   Computation and Automatic Sharding. arXiv preprint arXiv:2006.16668
+     jee. 2024. Taming Throughput-Latency Tradeoff in LLM Inference                    (2020).
+     with Sarathi-Serve. In 18th USENIX Symposium on Operating Systems            [16] Zhuohan Li, Lianmin Zheng, Yinmin Zhong, Vincent Liu, Ying Sheng,
+     Design and Implementation (OSDI ’24). USENIX Association, 117–134.                Xin Jin, Yanping Huang, Zhifeng Chen, Hao Zhang, Joseph E. Gonzalez,
+ [4] Reza Yazdani Aminabadi, Samyam Rajbhandari, Minjia Zhang, Am-                     and Ion Stoica. 2022. AlpaServe: Statistical Multiplexing with Model
+     mar Ahmad Awan, Cheng Li, Du Li, Elton Zheng, Jeff Rasley, Shaden                 Parallelism for Deep Learning Serving. In 16th USENIX Symposium on
+     Smith, Olatunji Ruwase, and Yuxiong He. 2022. DeepSpeed-Inference:                Operating Systems Design and Implementation (OSDI 22). 663–679.
+     Enabling Efficient Inference of Transformer Models at Unprecedented          [17] Rohan Mahajan, Minsung Jang, Arjun Singhvi, Krishnan Kutty, Aditya
+     Scale. In SC22: International Conference for High Performance Comput-             Akella, and Shivaram Venkataraman. 2025. DynamoLLM: Designing
+     ing, Networking, Storage and Analysis.                                            LLM Inference Clusters for Performance and Energy Efficiency. In
+ [5] Luiz André Barroso, Urs Hölzle, and Parthasarathy Ranganathan. 2019.              2025 IEEE International Symposium on High-Performance Computer
+     The Datacenter as a Computer: Designing Warehouse-Scale Machines                  Architecture (HPCA ’25).
+     (3rd ed.). Morgan & Claypool Publishers.                                     [18] Rohan Mahajan, Minsung Jang, Arjun Singhvi, Krishnan Kutty, Aditya
+ [6] Rishabh Bhoria, Anubhav Sehgal, Divyanshu Saxena, Debadatta                       Akella, and Shivaram Venkataraman. 2025. DynamoLLM: Designing
+     Mishra, and Purushottam Kulkarni. 2025. TAPAS: Thermal and Power-                 LLM Inference Clusters for Performance and Energy Efficiency. In
+     Aware Scheduling for GPU Clusters. In Proceedings of the 30th ACM                 2025 IEEE International Symposium on High-Performance Computer
+     International Conference on Architectural Support for Programming                 Architecture (HPCA).
+     Languages and Operating Systems.
+                                                                             12
+PALS: Power-Aware LLM Serving for Mixture-of-Experts Models
+
+
+[19] Yixuan Mei, Yonghao Zhuang, Xupeng Miao, Juncheng Yang, Zhihao                      Large Language Models with a Single GPU. In Proceedings of the 40th
+     Jia, and Rashmi Vinayak. 2025. Helix: Serving Large Language Models                 International Conference on Machine Learning (ICML ’23), Vol. 202.
+     over Heterogeneous GPUs and Network via Max-Flow. In Proceedings                    PMLR, 31094–31116.
+     of the 30th ACM International Conference on Architectural Support for          [33] Mohammad Shoeybi, Mostofa Patwary, Raul Puri, Patrick LeGresley,
+     Programming Languages and Operating Systems (ASPLOS ’25). 1–17.                     Jared Casper, and Bryan Catanzaro. 2019. Megatron-LM: Training
+     doi:10.1145/3669940.3707215                                                         Multi-Billion Parameter Language Models Using Model Parallelism.
+[20] Niklas Muennighoff, Luca Soldaini, Dirk Groeneveld, Kyle Lo, Jacob                  In arXiv preprint arXiv:1909.08053.
+     Morrison, Sewon Min, Weijia Shi, Pete Walsh, Oyvind Tafjord, Nathan            [34] Hugo Touvron, Louis Martin, Kevin Stone, Peter Albert, Amjad Alma-
+     Lambert, Yuling Gu, Shane Arora, Akshita Bhagia, Dustin Schwenk,                    hairi, Yasmine Babaei, Nikolay Bashlykov, Soumya Batra, Prajjwal
+     David Wadden, Alexander Wettig, Binyuan Hui, Tim Dettmers, Douwe                    Bhargava, Shruti Bhosale, Dan Bikel, Lukas Blecher, Cristian Canton
+     Kiela, Ali Farhadi, Noah A. Smith, Pang Wei Koh, Amanpreet Singh,                   Ferrer, Moya Chen, Guillem Cucurull, David Esiobu, Jude Fernandes,
+     and Hannaneh Hajishirzi. 2024. OLMoE: Open Mixture-of-Experts                       Jeremy Fu, Wenyin Fu, Brian Fuller, Cynthia Gao, Vedanuj Goswami,
+     Language Models. arXiv preprint arXiv:2409.02060 (2024).                            Naman Goyal, Anthony Hartshorn, Saghar Hosseini, Rui Hou, Hakan
+[21] Seyed Morteza Nabavinejad, Sherief Reda, and Masoumeh Ebrahimi.                     Inan, Marcin Kardas, Viktor Kerkez, Madian Khabsa, Isabel Kloumann,
+     2022. Coordinated Batching and DVFS for DNN Inference on GPU                        Artem Korenev, Punit Singh Koura, Marie-Anne Lachaux, Thibaut
+     Accelerators. IEEE Transactions on Parallel and Distributed Systems 33,             Lavril, Jenya Lee, Diana Liskovich, Yinghai Lu, Yuning Mao, Xavier
+     10 (2022), 2496–2508. doi:10.1109/TPDS.2021.3137867                                 Martinet, Todor Mihaylov, Pushkar Mishra, Igor Molybog, Yixin Nie,
+[22] Deepak Narayanan, Mohammad Shoeybi, Jared Casper, Patrick LeGres-                   Andrew Poulton, Jeremy Reizenstein, Rashi Rungta, Kalyan Saladi,
+     ley, Mostofa Patwary, Vijay Anand Korthikanti, Dmitri Vainbrand,                    Alan Schelten, Ruan Silva, Eric Michael Smith, Ranjan Subramanian,
+     Prethvi Kashinkunti, Julie Bernauer, Bryan Catanzaro, Amar Phan-                    Xiaoqing Ellen Tan, Binh Tang, Ross Taylor, Adina Williams, Jian Xi-
+     ishayee, and Matei Zaharia. 2021. Efficient Large-Scale Language                    ang Kuan, Puxin Xu, Zheng Yan, Iliyan Zarov, Yuchen Zhang, An-
+     Model Training on GPU Clusters Using Megatron-LM. In Proceedings                    gela Fan, Melanie Kambadur, Sharan Narang, Aurelien Rodriguez,
+     of the International Conference for High Performance Computing, Net-                Robert Stojnic, Sergey Edunov, and Thomas Scialom. 2023. Llama
+     working, Storage and Analysis (SC ’21). doi:10.1145/3458817.3476209                 2: Open Foundation and Fine-Tuned Chat Models. arXiv preprint
+[23] NVIDIA Corporation 2024. NVIDIA Management Library (NVML)                           arXiv:2307.09288 (2023).
+     API Reference Guide. NVIDIA Corporation. https://docs.nvidia.com/              [35] Runxin Wu, Yushi Bai, Siyang He, Shengding Hu, Yukun Zhou,
+     deploy/nvml-api/index.html Version R550.                                            Zhiyuan Liu, Furu Wei, and Maosong Sun. 2024. Fast Inference of
+[24] NVIDIA Corporation 2024. nvidia-smi: NVIDIA System Management                       Mixture-of-Experts Language Models with Offloading. arXiv preprint
+     Interface. NVIDIA Corporation. https://developer.nvidia.com/nvidia-                 arXiv:2312.17238 (2024).
+     system-management-interface                                                    [36] Gyeong-In Yu, Joo Seong Jeong, Geon-Woo Kim, Soojeong Kim, and
+[25] Pratyush Patel, Esha Choukse, Chaojie Zhang, Íñigo Goiri, Brijesh                   Byung-Gon Chun. 2022. Orca: A distributed serving system for
+     Warrier, Nithish Mahalingam, and Ricardo Bianchini. 2024. Charac-                   {Transformer-Based} generative models. In 16th USENIX symposium
+     terizing Power Management Opportunities for LLMs in the Cloud. In                   on operating systems design and implementation (OSDI 22). 521–538.
+     Proceedings of the 29th ACM International Conference on Architectural          [37] Rowan Zellers, Ari Holtzman, Yonatan Bisk, Ali Farhadi, and Yejin
+     Support for Programming Languages and Operating Systems (ASPLOS                     Choi. 2019. HellaSwag: Can a Machine Really Finish Your Sentence?.
+     ’24). 207–222. doi:10.1145/3620666.3651329                                          In Proceedings of the 57th Annual Meeting of the Association for Com-
+[26] Qwen Team. 2024. Qwen1.5-MoE: Matching 7B Model Performance                         putational Linguistics (ACL ’19). 4791–4800. doi:10.18653/v1/P19-1472
+     with 1/3 of the Parameters. Qwen Blog (2024). https://qwenlm.github.           [38] Zhuoran Zhang, Daniel Wang, and Ayse K. Coskun. 2021. HPC Data
+     io/blog/qwen-moe/                                                                   Center Participation in Demand Response: An Adaptive Policy with
+[27] Alec Radford, Jeffrey Wu, Rewon Child, David Luan, Dario Amodei,                    QoS Assurance. IEEE Transactions on Sustainable Computing 8, 3 (2021),
+     and Ilya Sutskever. 2019. Language Models are Unsupervised Multitask                754–768. doi:10.1109/TSUSC.2021.3079166
+     Learners. OpenAI Blog 1, 8 (2019), 9. https://openai.com/research/             [39] Yinmin Zhong, Shengyu Liu, Junda Chen, Jianbo Hu, Yibo Zhu, Xu-
+     language-unsupervised                                                               anzhe Liu, Xin Jin, and Hao Zhang. 2024. DistServe: Disaggregating
+[28] Ana Radovanovic, Ross Koningstein, Ian Schneider, Bokan Chen,                       Prefill and Decoding for Goodput-Optimized Large Language Model
+     Alexandre Duarte, Binz Roy, Diyue Xiao, Maya Haridasan, Patrick                     Serving. In 18th USENIX Symposium on Operating Systems Design and
+     Hung, Nick Care, Saurav Talukdar, Eric Mullen, Kendal Smith,                        Implementation (OSDI ’24). USENIX Association, 193–210.
+     MariEllen Cottman, and Walfredo Cirne. 2023. Carbon-Aware Com-
+     puting for Datacenters. IEEE Transactions on Power Systems 38, 2
+     (2023), 1270–1280. doi:10.1109/TPWRS.2022.3173250
+[29] Rana Shahout, Cong Liang, Shiji Xin, Qianru Lao, Yong Cui, Minlan
+     Yu, and Michael Mitzenmacher. 2024. Fast inference for augmented
+     large language models. arXiv preprint arXiv:2410.18248 (2024).
+[30] Rana Shahout, Eran Malach, Chunwei Liu, Weifan Jiang, Minlan Yu,
+     and Michael Mitzenmacher. 2024. Don’t Stop Me Now: Embedding
+     Based Scheduling for LLMs. arXiv preprint arXiv:2410.01035 (2024).
+[31] Noam Shazeer, Azalia Mirhoseini, Krzysztof Maziarz, Andy Davis,
+     Quoc V. Le, Geoffrey E. Hinton, and Jeff Dean. 2017. Outrageously
+     Large Neural Networks: The Sparsely-Gated Mixture-of-Experts Layer.
+     In 5th International Conference on Learning Representations (ICLR ’17).
+     https://openreview.net/forum?id=B1ckMDqlg
+[32] Ying Sheng, Lianmin Zheng, Binhang Yuan, Zhuohan Li, Max
+     Ryabinin, Daniel Y. Fu, Zhiqiang Xie, Beidi Chen, Clark W. Barrett,
+     Joseph E. Gonzalez, Percy Liang, Christopher Ré, Ion Stoica, and Ce
+     Zhang. 2023. FlexGen: High-Throughput Generative Inference of
+
+                                                                               13
+

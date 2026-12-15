@@ -1,0 +1,1494 @@
+                                          Enabling Spatially Fine-Grained DVFS in Neural
+                                         Processing Units for Energy-Efficient LLM Serving
+                                                                        Yuqi Xue*                                                  Jerry Wu*
+                                                         University of Illinois Urbana-Champaign                   University of Illinois Urbana-Champaign
+                                                                    Urbana, IL, USA                                           Urbana, IL, USA
+                                                                  yuqixue2@illinois.edu                                        tw42@illinois.edu
+
+                                                                         Corey Yu                                                  Jian Huang
+                                                         University of Illinois Urbana-Champaign                   University of Illinois Urbana-Champaign
+                                                                     Urbana, IL, USA                                          Urbana, IL, USA
+
+
+
+
+arXiv:2607.16473v2 [cs.AR] 19 Nov 2026
+                                                                   kaiyiyu2@illinois.edu                                       jianh@illinois.edu
+
+
+
+                                            Abstract—As neural processing units (NPUs) evolve rapidly         mixture-of-experts (MoE) models (DeepSeek [16]). We quan-
+                                         to accommodate the ever-increasing compute demand of large           tify the energy consumption and resource utilization of all
+                                         language models (LLMs), their power consumption is becoming          major components on an NPU (systolic arrays, vector units,
+                                         a limiting factor. Our study shows that using dynamic volt-
+                                         age and frequency scaling (DVFS) to exploit the service-level        SRAM, HBM, and ICI, as described in Figure 1 and §II-A).
+                                         objective (SLO) slacks is a promising way to improve NPU                Our study reveals that dynamic energy accounts for 22%–
+                                         energy efficiency for LLM services. As tensor operators in LLMs      62% of total energy, and static energy accounts for 23%–
+                                         exhibit diverse bottlenecks across NPU components, it is desirable   47% for serving various LLM models (Figure 2). The energy
+                                         to configure the frequency separately for each component to          consumption pattern is determined by the diverse resource uti-
+                                         maximize their energy efficiency.
+                                            In this paper, we develop eNPU that enables hardware              lizations of different components on an NPU chip (Figure 3),
+                                         and software support for spatially fine-grained, component-level     such as the systolic arrays, vector units, SRAM, HBM, and ICI
+                                         DVFS on NPUs. eNPU refactors the NPU core pipeline to                (see §II-A). Furthermore, in each LLM inference request, the
+                                         partition components into separate V/f domains. It introduces        utilization pattern changes over time (Figure 4), as different
+                                         lightweight cross-domain communication mechanisms to mitigate        tensor operators (e.g., matrix multiplication, softmax) exhibit
+                                         synchronization overheads across components, and extends the
+                                         NPU ISA for sub-µs DVFS control. eNPU uses a compiler-driven         diverse performance demands on different components. For
+                                         two-level greedy search to co-optimize instruction scheduling        example, the FFN layers during the prefill phase of a request
+                                         and per-component V/f selection under SLO constraints. We            are often systolic array-bound and underutilize vector units and
+                                         implement eNPU’s pipeline design on an open-source NPU core          SRAM bandwidth, while attention layers during the decode
+                                         to verify its functionality and evaluate the energy savings with     phase are often HBM-bound and underutilize systolic arrays.
+                                         a production-level NPU simulator with various LLMs using
+                                         production traces. eNPU reduces energy consumption of LLM               To save static power, a recent study [64] enabled power
+                                         services by 16.3%–20.5% with 2.20% projected area overhead           gating for NPUs. To save dynamic power, a well-known
+                                         on a TPUv4 chip, while preserving strict SLO guarantees.             technique is dynamic voltage and frequency scaling (DVFS),
+                                            Index Terms—dynamic voltage and frequency scaling (DVFS),         which has been widely employed in CPUs [19] and GPUs [10]
+                                         neural processing units (NPUs), large language model serving,        by adjusting the voltage and frequency (V/f ) of each CPU core
+                                         energy efficiency.
+                                                                                                              or GPU SM (streaming multiprocessor). However, DVFS for
+                                                                  I. I NTRODUCTION                            NPUs remains coarse-grained, treating the whole NPU core
+                                                                                                              or chip as a single V/f domain [59]. This inevitably misses
+                                            Neural processing units (NPUs) are widely deployed in
+                                                                                                              significant energy-saving opportunities, as it cannot adjust the
+                                         cloud platforms to accelerate large language model (LLM)
+                                                                                                              V/f of each component in an NPU chip independently to
+                                         inference today [8], [31], [59]. They have become a major
+                                                                                                              precisely match its performance demand. Ideally, we wish to
+                                         contributor to power consumption in datacenters [26], [43],
+                                                                                                              enable spatially fine-grained DVFS, allowing each component
+                                         [53]. Hence, it is critical for cloud providers to maximize the
+                                                                                                              to operate at its energy-optimal V/f state to maximize energy
+                                         energy efficiency of NPUs while guaranteeing service-level
+                                                                                                              savings with minimal negative impact on performance.
+                                         objectives (SLOs) for LLM services.
+                                                                                                                 However, realizing spatially fine-grained (i.e., component-
+                                            We first conduct a study to characterize the energy con-
+                                                                                                              level) DVFS on NPUs introduces three major challenges.
+                                         sumption of LLM inference on NPUs (see §II-C). We run
+                                                                                                                 First, modern NPUs do not provide architectural support
+                                         production LLM inference traces [54] on NPUs with diverse
+                                                                                                              for component-level V/f domains. The NPU core pipeline is
+                                         LLM architectures, including both dense (Llama [38]) and
+                                                                                                              tightly coupled by design, with all components coordinated
+                                           *Co-primary authors.                                               through a centralized frontend (including the vector register
+file and a scoreboard for dependency tracking). Supporting                                                                                            NPU Chip
+                                                                                                                                                        Frontend                     VU Backend
+independent V/f domains requires carefully refactoring the                                 Instruction                 Scalar/Vector
+                                                                                            Memory                        Regfile
+                                                                                                                                                                    VU Command
+NPU core pipeline to mitigate frequency mismatches and                                      (SRAM)                      Scoreboard                                                   ALU
+                                                                                                                                                                                     ALU
+                                                                                                                                                                                     ALU
+cross-domain synchronization overhead.                                                                                                                                               ALU   ...
+                                                                                                                                                                                      ......
+
+
+                                                                                                                                                                       Queue
+                                                                                                                                                                                  Vector Units
+   Second, component-level DVFS complicates compiler
+
+                                                                                                                            Issue/Dispatch
+                                                                                                                                                        ALU
+
+
+                                                                                                              Decode
+scheduling. Compilers for NPUs statically schedule instruc-                                                                                      Scalar ALUs
+                                                                                                  Fetch                                                                              SA Backend
+tions, relying on deterministic instruction latencies to perform                                                                                  Load/Store                     SA Output FIFOs
+optimizations. With component-level DVFS, instruction laten-                                                                                         Unit
+
+cies become frequency-dependent, and different V/f choices                                                                                                         SA Command
+                                                                                  HBM      HBM              HBM
+can change both instruction schedule and the bottleneck of an                                                                                            Vector
+                                                                                                                                                                      Queue
+                                                                                 Modules   PHY            Controller                          DMA
+                                                                                                                                                        Memory
+operator. As a result, the compiler must co-optimize DVFS                    Other NPU      ICI             ICI                              Engine     (SRAM)                   Systolic Arrays
+                                                                               Chips       PHY            Controller
+decisions and instruction scheduling.
+   Third, component-level DVFS greatly expands the optimiza-                 Fig. 1. Architecture of an NPU chip (the connection between instruction
+tion space. Prior DVFS techniques assume a single coarse-                    memory and DMA engine is omitted for clarity).
+grained compute domain and only decide how much to slow
+down each operator under a performance target. In contrast,
+component-level DVFS must jointly determine the V/f state
+of multiple components for every operator, creating a search                 captures how DVFS changes instruction latencies and cross-
+space that is exponentially larger.                                          domain synchronization overheads.
+Our solution. We propose eNPU to enable hardware and                            To integrate eNPU into the LLM serving stack, we first
+software support for component-level DVFS on NPUs.                           perform offline analysis to identify the optimized DVFS plans
+   First, we refactor the NPU core pipeline to support                       for pre-compiled graphs for various batch sizes, sequence
+component-level V/f domains with low hardware overhead.                      lengths, and SLO slack settings. At runtime, the request
+eNPU partitions the frontend, SA, VU, SRAM, HBM, and ICI                     scheduler tracks each request’s SLO slack and selects the
+into separate V/f domains and introduces lightweight cross-                  appropriate DVFS plan. eNPU employs simple safeguards
+domain communication mechanisms to preserve throughput at                    to prevent head-of-line blocking due to V/f throttling and
+varying frequencies. We carefully size asynchronous FIFOs                    temporarily locks NPU chips to the peak V/f state to prevent
+to absorb synchronization delays and introduce a lightweight                 SLO violations during load spikes.
+shadow vector register file to enable local forwarding within                    We implement eNPU’s hardware design with the open-
+the VU domain, preventing severe pipeline stalls caused by                   source Coral NPU core [2]. eNPU incurs 6.16% area over-
+back-to-back dependent vector instructions.                                  head on Coral NPU, and the projected area overhead is
+   eNPU leverages the ML compiler to manage DVFS at the                      2.20%/2.31% on TPUv4/TPUv5p (see §III-E). To evaluate
+tensor operator granularity. We extend the NPU ISA with a                    eNPU with LLM workloads, we use a production-level NPU
+new vf.set command (Figure 9) that allows software to                        simulator that is validated against real TPU chips. We run
+set the V/f state of different components at sub-µs scale.                   LLM services with various dense (Llama [38]) and MoE
+This compiler-driven approach exploits the highly predictable                (DeepSeek [16]) models using a production trace [54]. At
+execution of ML workloads, allowing the compiler to accu-                    a 0% SLO slack, eNPU saves 15.1%/20.1% energy for pre-
+rately determine bottlenecking components and estimate the                   fill/decode. At a 10% SLO slack, the savings increase to
+performance of a scheduled VLIW code snippet.                                20.9%/20.1%. Compared to the state-of-the-art NPU DVFS
+   The ML compiler must search a massive optimization                        solution, eNPU improves the energy savings by up to
+space — hundreds to thousands of operators in a request,                     12.6%/7.2% for prefill/decode. Combining eNPU with power
+multiple components per operator, and many V/f states per                    gating [64] further achieves up to 32.4% energy savings. We
+component — for a solution that does not violate SLO. eNPU                   summarize our contributions as follows:
+decomposes this problem into two levels. It first performs
+an operator-level search to identify near-Pareto-optimal DVFS                • We quantify the DVFS opportunities of LLM serving on
+plans that capture the near-optimal energy-delay tradeoff of                   NPUs, showing that SLO slacks and component-level un-
+each operator. Then, it performs a request-level search to select              derutilization create substantial room for energy savings.
+among the Pareto plans to minimize end-to-end energy under                   • We propose eNPU, a hardware-software co-design that
+the available SLO slack (i.e., the slowdown allowed for a                      enables spatially fine-grained, component-level DVFS on
+request without violating its SLO)1 . Since the energy-delay                   NPUs through lightweight hardware and ISA extensions.
+tradeoff of DVFS is convex (P ∝ V 2 f ), eNPU can efficiently                • We develop a compiler-driven DVFS policy that co-
+search the Pareto plans with a simple gradient-descent search,                 optimizes instruction scheduling and per-component V/f
+guided by the ML compiler’s instruction-level cost model that                  settings using an efficient two-level search algorithm.
+  1 Our study with real LLM service traces (see §II-C) finds that there is
+                                                                             • We implement and evaluate eNPU with hardware synthesis
+
+abundant SLO slack, offering opportunities for us to exploit fine-grained      and a production-level NPU simulator, demonstrating signif-
+DVFS on NPUs for energy saving without violating SLO of LLM services.          icant energy savings while preserving strict SLO guarantees.
+             II. BACKGROUND AND M OTIVATION                                                Static SA
+                                                                                           Dynamic SA
+                                                                                                             Static VU
+                                                                                                             Dynamic VU
+                                                                                                                                 Static SRAM
+                                                                                                                                 Dynamic SRAM
+                                                                                                                                                          Static ICI
+                                                                                                                                                          Dynamic ICI
+                                                                                                                                                                         Static HBM
+                                                                                                                                                                         Dynamic HBM
+                                                                                                                                                                                                Other
+
+
+A. NPU Architecture                                                                                                    Prefill                                               Decode
+
+                                                                                       Llama3-70B
+NPU core pipeline. Neural processing units (NPUs) are
+                                                                                     Llama3.1-405B
+specialized machine learning (ML) accelerators. A typical ex-      DeepSeekV2-236B
+
+ample is Google TPU [2], [31], [40]. Figure 1 shows the NPU        DeepSeekV3-671B
+
+core pipeline. The frontend fetches VLIW instructions and                                        0%     20%        40%      60%          80%     100% 0%         20%     40%        60%       80%        100%
+
+dispatches them in-order. Each VLIW instruction consists of
+multiple commands. To prevent data and structural hazards, the     Fig. 2. Energy breakdown of an LLM inference request. We use input/output
+                                                                   sequence length 4096/512 as an example.
+architecture employs a lightweight scoreboard using a wait bit
+per register to stall conflicting commands. Once issued, com-
+                                                                                           SA Temp.               VU Temp.                     SRAM BW                  HBM BW                  ICI BW
+mands are routed to specialized execution backends: systolic
+                                                                                                                                                Prefill
+arrays (SAs) handle matrix multiplications and convolutions,
+
+
+                                                                   Utilization (%)
+while vector units (VUs) execute generic vector computations                         100       86
+                                                                                                                                                     72
+                                                                                      80                                  68                                                                        70
+such as element-wise and activation functions. Commands can                           60                                                                           45                         41
+                                                                                      40                                                       31
+retire out-of-order, overlapping execution across components.                                        17 15 13 13                         23                             21     18
+                                                                                      20                                         13 13                     14 15                     7    5
+   The memory hierarchy employs an on-chip SRAM (vector                                0
+                                                                                                      Llama3                     Llama3.1            DeepSeekV2                 DeepSeekV3
+                                                                                                        70B                        405B                 236B                       671B
+memory) to exploit data reuse and hide the latency of the                                                                                      Decode
+
+off-chip High-Bandwidth Memory (HBM). A Direct Memory
+
+                                                                   Utilization (%)
+                                                                                     100
+                                                                                                             76                                                    73
+Access (DMA) engine orchestrates asynchronous data move-                              80       62                                              64
+                                                                                      60                                                                                                      47 52
+ment between the SRAM and HBM. To scale out, multiple                                 40                          25      30             37
+                                                                                                                                                     29                 25
+                                                                                                     10 15                                                 16 10               12 10 5
+                                                                                      20                                         5   7
+NPU chips can be interconnected via high-speed inter-chip                              0
+                                                                                                      Llama3                     Llama3.1                 DeepSeekV2            DeepSeekV3
+interconnect (ICI) links to form an NPU pod (typically a                                                70B                        405B                      236B                  671B
+2D/3D torus [70]). The DMA engine orchestrates remote
+DMA (RDMA) to access other chips’ HBM or SRAM.                     Fig. 3. Per-component utilization of an LLM request. “Temp.”: temporal
+NPU software stack. An ML program is defined as a compu-           utilization. “BW”: bandwidth.
+tation graph of tensor operators [7], [11], [20], [56]. ML com-
+pilers apply optimizations such as operator fusion and tiling.     negligible wiring delays (typically less than a clock cycle
+For each operator, the compiler generates low-level commands       at maximum frequency). For clock domain crossing, control
+for each component (e.g., push/pop vectors from/to SAs,            signals rely on multi-stage flip-flops to mitigate metastabil-
+vector commands on VUs, load/store from/to the SRAM,               ity [39] and recirculation MUX to ensure data coherency [15].
+and DMA commands for HBM/ICI access) and performs static           For high-throughput data buses, asynchronous FIFOs are em-
+instruction scheduling based on deterministic instruction laten-   ployed, which consist of a dual-port SRAM to stage data and
+cies. The compiler performs register renaming and employs          recirculation MUXes to synchronize control signals [39].
+optimizations such as loop unrolling and software pipelining
+to exploit instruction-level parallelism (ILP).                    C. DVFS Opportunities in NPUs
+B. Dynamic Voltage and Frequency Scaling                              In this section, we quantify the DVFS opportunities of
+   Dynamic voltage and frequency scaling (DVFS) is a com-          large language model (LLM) inference services on NPUs. We
+mon technique for managing power and energy consumption.           cover popular LLM architectures and different model sizes,
+It is enabled by three key primitives as discussed below.          including dense models (Llama3 [38]) and mixture-of-experts
+Integrated voltage regulators (IVRs). IVRs convert a high          (MoE) models (DeepSeek [16]). As LLM prefill and decode
+input voltage to the localized voltage required by a power         phases have distinct resource demands, we employ state-of-
+domain. With recent packaging technologies, IVRs can be            the-art prefill/decode (P/D) disaggregation [44], [69] and study
+integrated within the same package as the NPU die, providing       the P/D phases separately. We use a production-level NPU
+nanosecond-scale voltage transitioning times and high power        simulator (see §III-E) to conduct our study. We study the
+conversion efficiency [10], [33].                                  energy and resource utilization of all major components (SAs,
+Frequency generation. To enable fast DVFS, IVRs are paired         VUs, SRAM, ICI, and HBM) when running a single LLM
+with a clock generator to adjust frequency in nanosecond-          request. As LLM requests have diverse service-level objec-
+scale [10]. One approach is to use a phase-locked loop (PLL)       tives (SLOs) [54], we also analyze cluster-level scheduling to
+to generate a reference clock and a digital frequency synthe-      quantify each request’s SLO slack (i.e., how much it can slow
+sizer (DFS) to quickly select derivative output frequencies.       down without violating its SLO).
+An alternative approach is to use voltage-adaptive frequency-      Energy consumption breakdown. We run a single request
+locked loops (FLLs/DFLLs), which can adjust output fre-            of input/output sequence length 4096/512 (see Table III for
+quency by tracking the supply voltage.                             the P/D node configuration) and break down the component
+Cross V/f domain synchronization. For voltage domain               energy in Figure 2. Since prefill is compute-bound, dynamic
+crossing, voltage level shifters [28] are used. They incur         SA energy generally accounts for over 50% of total energy. An
+                                               SA Temporal Util.        VU Temporal Util.          SRAM BW Util.            HBM BW Util.             ICI BW Util.
+
+                                             Llama3-70B                                        Llama3.1-405B                                       DeepSeekV3-671B
+                                  Prefill                    Decode                  Prefill                   Decode                      Prefill                Decode
+
+
+
+
+   Utilization (%)
+                     100
+
+
+
+
+                       0
+                           0     20          40       0      200      400   0      10       20        0           4     8       0          15          30     0           500       1000
+                                                                                               Time (ms)
+
+
+Fig. 4. Utilization of each component over time. Since the transformer layers have the same architecture in each model, we show a representative time
+window as an example in each subplot. We do not show DeepSeekV2-236B due to space limitations.
+
+
+
+                             TABLE I                                                                                                TABLE II
+   1 ST PERCENTILE (P1), MEAN , STANDARD DEVIATION , AND 99 TH                                          SLO SETTINGS USED IN OUR EXPERIMENTS . S EQUENCE LENGTH
+ PERCENTILE (P99) OPERATOR EXECUTION TIME OF DIFFERENT LLM S .                                        PERCENTILES : P33 ( INPUT: 1,291; TOTAL : 1,313), P66 ( INPUT: 2,777;
+    T HE REQUEST INPUT / OUTPUT SEQUENCE LENGTH IS 4096/512.                                          TOTAL : 2,802), P100 ( INPUT: 7,691; TOTAL : 9,071). F OR PREFILL , WE
+                                                                                                      USE INPUT LENGTHS . F OR DECODE , WE USE TOTAL LENGTHS , AS THE
+Model                          Phase        P1 (µs)       Mean (µs)    Std (µs)    P99 (µs)                   TPOT IS CORRELATED TO THE TOTAL KV CACHE SIZE .
+
+Llama3                         Prefill       9.99          291.37       381.74      1079.44                                               TTFT (sec)                 TPOT (millisec)
+70B                            Decode        0.50           9.51         13.03       39.57                Model
+                                                                                                                                    P33      P66       P100         P33     P66      P100
+Llama3.1                       Prefill       2.83          170.45       175.24       501.18
+405B                           Decode        0.50           18.59        21.31        49.95               Llama3-70B             0.725      1.488      4.405         91      93       100
+                                                                                                          Llama3.1-405B          0.803      1.508      5.660        709     709       710
+DeepSeekV2 Prefill                           0.50           10.51       78.95        173.50               DeepSeekV2-236B        0.642      1.302      5.158        271     286       339
+236B       Decode                            0.50            5.12       13.59         98.91               DeepSeekV3-671B        1.098      2.151      6.113        297     323       412
+DeepSeekV3 Prefill                           0.50           18.96       156.12       308.42
+671B       Decode                            0.50           11.06        27.63       178.03
+                                                                                                                                    TABLE III
+                                                                                                      T HE PREFILL / DECODE NODE AND CLUSTER CONFIGURATIONS USED IN
+                                                                                                                   OUR EXPERIMENTS . “C ONFIG .” IS SHOWN AS
+exception is DeepSeekV3-671B, where MoE dispatch/com-                                                       DATA / TENSOR / PIPELINE / EXPERT PARALLELISM DEGREES .
+bine incurs high ICI overhead. The decode phase is memory-
+bound, so most dynamic energy is spent on HBM. Static                                                                               Prefill Node        Decode Node             # of Nodes
+                                                                                                          Model
+energy accounts for 23%–47% for prefill and decode.                                                                            Chips       Config.    Chips       Config.       P     D
+Diverse component utilization. Figure 3 shows per-                                                        Llama3-70B              4        1/4/1/1       4         1/4/1/1 20          8
+component utilization, which correlates with the dynamic                                                  Llama3.1-405B          32       1/32/1/1      16        1/16/1/1 24         52
+                                                                                                          DeepSeekV2-236B         4        1/4/1/1       4         1/4/1/1 24         24
+energy in Figure 2, except that the SA can exhibit over                                                   DeepSeekV3-671B        32       1/16/1/2      32        1/16/1/2 36         24
+60% temporal utilization but consumes little dynamic energy
+in decode phase. This is because decode processes a single
+token at a time, incurring significant SA padding overhead                                             To fairly quantify the exploitable SLO slack, we replay a
+and underutilizing FLOPS. Underutilized components draw                                             production LLM service trace from AzurePublicDataset [54]
+substantial static energy (23%–38% for prefill and 41%–47%                                          (see §IV-A). We categorize request sequence lengths into the
+for decode). Because they are often not critical to end-to-end                                      33rd/66th/100th percentiles and set the SLO target for each re-
+performance, we can throttle their voltage and frequency to                                         quest as 5× the single-request TTFT/TPOT2 on the minimum
+save energy with minimal performance degradation.                                                   number of NPU chips [54]. Table II shows the SLO settings.
+   Figure 4 shows component utilization over time. Both prefill                                     We sweep NPU pod sizes, LLM parallelism degrees, and
+and decode consist of diverse tensor operators, and they exhibit                                    batch sizes to identify the most energy-efficient configuration
+distinct resource demands on each component. The average                                            that satisfies the SLO for all requests. We sweep P/D node
+operator execution time is 5.12–291.37 µs across the evaluated                                      counts to determine the minimum cluster provisioning required
+models (see Table I). This timescale makes operator-level                                           to achieve 99% SLO satisfaction across the trace [44], [69].
+DVFS feasible with modern IVRs that support nanosecond-                                             Table III shows the P/D node and NPU pod configurations.
+scale transitions [10], [19]. We can adjust each component’s                                           Figure 5 reports the SLO slack over time. For most requests,
+V/f separately to match the precise demands of each operator,                                       the TTFT/TPOT is shorter than 20% of the SLO target. Ideally,
+saving energy with minimal performance penalty.                                                     they can be slowed down by up to 5× (for both prefill
+SLO slacks. LLM requests vary in input/output sequence                                              and decode) without violating SLOs. When the request rate
+lengths, which introduce diverse service-level objectives                                           increases (i.e., between 14 and 22 hours), the SLO slack
+(SLOs) [54]. Moreover, production LLM services often over-                                          drops as the queuing delay increases. However, at least 75%
+provision resources to meet SLOs for large requests and load
+spikes, allowing performance to be traded for energy savings                                          2 Time-to-first-token (TTFT) is the prefill latency. Time-per-output-token
+via DVFS without SLO violation.                                                                     (TPOT) is the metric for measuring decode latency.
+                              Avg.   P25     P75        P1   P99                                                                       Frontend                                         VU                               SA
+                   100                                                                                 Scalar/Vector
+                                                                                                                                                    Writeback
+                                                                                                                                                     FIFO
+                                                                                                                                                                               Shadow                 SA Output FIFOs
+                    90
+      TTFT
+                                                                                                                                       Writeback
+                                                                                                          Regfile                                                            Vector Regfile
+                    80
+                                                                                                                                                                                                SA Command
+                                                                                                        Scoreboard                                                    Forward
+
+                                                                                                                                                   VU Command
+   SLO Slack (%)
+                    70
+                                                                                                                                                                Dispatch
+
+
+
+
+                                                                                 VLIW Instruction Bundle
+                        SLO
+
+
+
+                                                                                                            Fetch/Decode/Dispatch
+                    500
+                                                                                                                                                                                ALU
+
+
+                                                                                                                                                                                                   Queue
+                                                                                                                                                                                ALU
+
+
+                                                                                                                                                      Queue
+                                                                                                                                                                                ALU
+                                                                                                                                                                                ALU   ...
+                                                                                                                                                                                 ......
+                   100                                                                                                                 ALU
+                                                                                                                                    Scalar ALUs                               Vector Units                   Systolic Arrays
+                   100
+
+      TPOT
+                    80                                                                                                                              VMem                    Vector
+                                                                                                                                                                                        SRAM                      ICI
+
+
+
+   SLO Slack (%)
+                                                                                                                                    Load/Store      Ld/St                  Memory       DMA
+                    60                                                                                                                 Unit         Queue                  (SRAM)      Engine                    HBM
+                      0 SLO
+                    100       5       10           15        20                 Fig. 6. NPU core pipeline divided into different V/f domains. Each V/f
+                                      Time (hours)                              domain is marked by a dashed green box. The asynchronous FIFO queues
+                                                                                used for inter-domain synchronization are also in green. The queues for HBM
+Fig. 5. Normalized SLO slack time over time. For each request, the SLO slack    and ICI controllers are omitted from the figure for simplicity.
+is computed as (SLO target − actual latency)/(SLO target). At each timestamp
+in the graph, the P1, P25, Avg., P75, and P99 values on the curves represent
+the SLO slack distribution of all requests finished in the past minute (e.g.,
+1-min rolling window). We plot Llama3-70B as an example (other models           software pipeline depth or loop unrolling factors). This makes
+have a similar trend).                                                          prior DVFS approaches ineffective, as they assume a fixed
+                                                                                code sequence and only search for the best DVFS setting
+                                                                                for that fixed schedule [59]. Instead, the compiler must co-
+of requests still have more than 80% SLO slack during both                      optimize instruction scheduling and DVFS decisions.
+prefill and decode. A few requests (less than 1%) violate their                 Complex DVFS plan search space. Prior compiler-assisted
+SLOs and have negative slacks. This result aligns with our                      DVFS techniques for NPUs typically assume a single coarse-
+target of 99% SLO satisfaction rate.                                            grained compute domain and decide how much each oper-
+D. Challenges of Component-Level DVFS                                           ator can slow down under a performance target [59]. With
+                                                                                component-level DVFS, we must determine the V/f state of all
+   DVFS techniques are widely studied in CPUs/GPUs. They                        components for every operator. This expands the search space
+typically employ multiple V/f domains across homogeneous                        combinatorially. As each candidate V/f plan may change
+cores, along with a separate uncore domain (last-level cache,                   instruction latencies, scheduling decisions, and operator bot-
+memory controller, etc.). However, an NPU chip typically                        tlenecks, the compiler cannot rely on simple heuristics over
+features a large core consisting of heterogeneous components                    a fixed code sequence. We need a systematic approach to
+(SA, VU, etc.). Enabling component-level DVFS on NPU                            efficiently explore the component-level DVFS search space.
+chips introduces unique challenges.
+Monolithic NPU pipeline vs. independent V/f domains.                                                                                 III. D ESIGN AND I MPLEMENTATION
+Conventional NPU pipelines are tightly coupled: a centralized                      We propose eNPU, a hardware-software co-design for
+frontend dispatches commands to all components, and differ-                     component-level DVFS on NPUs. eNPU partitions the NPU
+ent components share data via the register file. Component-                     into separate V/f domains (§III-A). It exposes fine-grained
+level DVFS requires decoupling them into separate V/f do-                       DVFS control by extending the NPU ISA (§III-B), which
+mains and inserting asynchronous FIFOs and voltage level                        enables the compiler to control DVFS (§III-C). At runtime,
+shifters between domains. This requires every instruction to                    the LLM serving system tracks request-level SLO slack and
+cross V/f domain boundaries twice (dispatch and retire),                        applies eNPU’s DVFS decisions (§III-D).
+significantly inflating instruction latency. This can severely
+degrade performance when dependent instructions are close                       A. Hardware Support for Fine-Grained DVFS
+to each other, such as elementwise or reduction operators on                       In this section, we present the necessary hardware support
+the VU, as the compiler cannot find enough independent work                     for enabling component-level V/f domains on NPUs.
+to hide the extra delay. Thus, component-level DVFS requires                    Fine-grained V/f domains. Figure 6 shows the component-
+careful refactoring of the NPU core pipeline beyond simply                      level V/f domains in eNPU. Each domain has its own IVR and
+inserting domain-crossing logic.                                                clock generator. The frontend domain coordinates the NPU
+Statically scheduled VLIW ISA vs. frequency-dependent                           execution. Its frequency is no lower than that of any other
+instruction latencies. Modern NPUs use a statically sched-                      domain to avoid becoming a bottleneck. The SA, VU, and
+uled VLIW ISA to reduce hardware complexity. The ML                             SRAM domains exchange data via the frontend’s register file.
+compiler assumes deterministic instruction latencies to per-                       The HBM and ICI domains include on-chip controllers,
+form low-level optimizations such as loop unrolling, soft-                      I/O links, and DRAM dies. While the controller is standard
+ware pipelining, and VLIW instruction packing [31], [40].                       CMOS logic and supports DVFS by default, the V/f of I/O and
+With component-level DVFS, instruction latencies become                         DRAM core are defined by strict standards [29]. To abstract
+frequency-dependent. Changing one component’s frequency                         this complexity, eNPU interfaces directly with the HBM/ICI
+can alter the optimal instruction schedule (e.g., changing                      controller, allowing software to set a target frequency state (see
+ Dispatch           I0 I1 I2 I3                                   I0 I1                                       I2 I3                                              I0 I1 I2 I3
+                                                                                                                                                                      I0
+  FE->VU                                                                  I0                                          I2                                                   I1
+                                                                                   I1                                  I3                                                        I2
+                                                                                                                                                                                  I3
+ VU Exec.             I0 I1 I2 I3                                                       I0     I1                             I2        I3                                      I0     I1    I2    I3
+                                                                                                                                                                                        I0
+  VU->FE                                                                                          I0                                     I2                                                   I1
+                                                                                                         I1                                     I3                                                  I2
+                                                                                                                                                                                                         I3
+Writeback                  I0 I1 I2 I3           Time                                                         I0 I1                             I2   I3   Time                                I0    I1   I2   I3   Time
+
+   (a) Original execution timeline.                         (b) Execution timeline with cross-domain dispatch/writeback (CDDW). (c) Exec. timeline with CDDW using shadow vector register file.
+
+
+
+Fig. 7. Example of instruction execution timeline with/without VU internal forwarding. VU frequency is set to the frontend frequency in (a), and halved in
+(b) and (c). Same-color commands have back-to-back data dependencies and must execute in order. FE: frontend. TF E : frontend clock period. TV U : VU
+clock period. For simplicity, domain crossing takes 1 cycle in each domain (i.e., only clock phase alignment is accounted for).
+
+
+                                   RMSNorm                         Attention                                   FFN                           In the worst case, Depth = 10 when Ti = To . Hence, each
+                   100%
+                                                                                                                                             async FIFO in eNPU has a minimum depth of 10 to prevent
+         Prefill
+                   50%                                                    p99=3841                             p99=1932                      pipeline stalling due to cross-domain synchronizations.
+                                   p50=2 p99=63                   p50=2                                  p50=3
+
+
+   CDF
+                     0%                                                                                                                      VU internal forwarding. Many operators issue back-to-back
+                   100%
+                                                                                                                                             data-dependent commands, especially elementwise and reduc-
+         Decode
+                   50%                                                                                                                       tion operators on VUs; profiling shows that in at least 50% of
+                               p50=1        p99=105               p50=2        p99=128                   p50=2    p99=79
+
+                    0%
+                                                                                                                                             cases, data-dependent VU instructions are separated by at most
+                               0            2           4     0                2              4      0
+                          10           10         10 10                   10                 10 10              102         104
+                                                                                                                                             3 independent instructions. Figure 8 quantifies the dependency
+                                                Dependency Distance
+                                                                                                                                             distances (i.e., distance is 1 for consecutive commands, and
+Fig. 8. Dependency distances of VU commands in representative Llama3-                                                                        n + 1 for those separated by n commands) for all pairs of
+70B layers, with input/output sequence length 4096/512, for the generated                                                                    data-dependent VU commands in representative LLM layers.
+VLIW bundles on TPUv4 chips.                                                                                                                 Only immediate (direct) dependencies are included. With the
+                                                                                                                                             V/f domain crossing, the frontend scoreboard enforces that a
+                                                                                                                                             consumer command cannot be dispatched until its producer re-
+§III-B). The controller then utilizes an internal lookup table
+                                                                                                                                             tires, so each command must wait for the complete round-trip
+to select the appropriate V/f for the I/O link or DRAM dies.
+                                                                                                                                             latency of the previous command. This incurs pipeline bubbles
+This design ensures eNPU seamlessly supports both current-
+                                                                                                                                             that cannot be easily hidden via compiler optimizations.
+generation hardware with controller-only DVFS and future
+standards that support different I/O voltages or DRAM core                                                                                      As an example, Figure 7a shows the execution timeline of
+voltages, such as HBM4 [30]. §IV evaluates both scenarios.                                                                                   two pairs of VU commands (the dependency chain is I0→I2
+Cross-domain communications. For the SA, VU, and SRAM,                                                                                       and I1→I3) with dependency distance 2 without V/f do-
+eNPU replaces the command queues, output FIFOs, and                                                                                          main crossing overhead. Assuming VU frequency is halved,
+load/store queues with async FIFOs and voltage level shifters.                                                                               with domain crossing overhead (FE->VU and VU->FE in
+Each async FIFO must be sized appropriately to avoid pipeline                                                                                Figure 7b), the IPC (commands per frontend cycle) drops from
+bubbles at minimal hardware cost. Let Ti and To be the                                                                                       1 to 0.31. The compiler must find at least 6 independent VU
+clock periods of the input (producer) and output (consumer)                                                                                  commands to achieve the ideal IPC of 0.5.
+domains. To sustain maximum steady-state throughput, the                                                                                        To address this issue, we employ a lightweight shadow
+FIFO must absorb the round-trip feedback latency of synchro-                                                                                 vector register file in the VU domain so that register val-
+nizing the gray-coded read/write pointers via 3-stage flip-flops.                                                                            ues can be forwarded to dependent VU commands without
+Synchronizing the write pointer to the output domain takes 5To                                                                               crossing between VU and frontend. To avoid extra hardware
+(1 cycle for phase alignment, 3 cycles for the flip-flops, and 1                                                                             scheduling logic, the n shadow registers map to the first
+cycle for logic). Similarly, synchronizing the read pointer to                                                                               n architectural registers. eNPU leverages the compiler to
+the input domain takes 5Ti . The round-trip latency is                                                                                       manage shadow registers. The compiler calculates priority
+                                                                                                                                             for register allocation based on dependency distance between
+                                                Trt = 5Ti + 5To .                                                                 (1)        each producer-consumer command pair. If the dependency
+                                                                                                                                             distance between two commands is long enough to hide the
+  Assuming the FIFO input/output rate is 1 entry/cycle (we                                                                                   FE-VU round-trip (Trt in Equation (1) plus VU execution
+can use multiple FIFOs to scale the aggregated bandwidth), the                                                                               delay), they can directly access the FE regfile without stalling,
+maximum steady-state pipeline throughput is 1/ max(Ti , To ),                                                                                so shadow registers should not be allocated. Otherwise, the
+and the minimum queue depth is                                                                                                               shorter the dependency distance is, the longer the FE would
+                                                                                                                                             stall without forwarding, so the compiler prioritizes command
+                                                   
+                          1              5Ti + 5To
+    Depth = Trt ·                   =                   .  (2)                                                                               pairs with shortest dependency distances, assigning the first n
+                    max(Ti , To )       max(Ti , To )
+Other slots (SA, VU, ld/st, etc.)            Misc. Slot                                        Algorithm 1: Operator-level DVFS plan exploration.
+  ...       vf.set      (reserved)        $freq_state           $sync      0 $domain_mask     1    Function get pareto plans for op(op):
+            opcode         (2 bits)    Target Frequency       Sync/Async    V/f Domain Mask           // start with lowest frequencies (50MHz) for all components
+                                       State Index (8 bits)     (1 bit)          (6 bits)
+                                                                                              2       cur plan ← (50, 50, 50, 50, 50)
+  ...       vf.set      %src_sreg_lh       %src_sreg_uh         $sync      1 $domain_mask
+                                                                                              3       explored plans ← { cur plan }
+            opcode     Source Scalar Register Pair (2x5 bits)                                 4       while any(c < MAX FREQ for c in cur plan) do
+                                                                                                          // increment freq of ≥ 1 components (up to 31 plans)
+                Fig. 9. ISA extension for component-level DVFS.                                5          candidates ← generate next candidates(cur plan)
+                                                                                               6          best cand ← null
+                                                                                               7          best gradient ← ∞
+architectural registers when possible.                                                         8          for cand in candidates do
+                                                                                                               // evaluate candidates using cost model
+   A local scoreboard in the VU domain enforces data depen-                                    9               ∆E, ∆T ← evaluate diff(cur plan, cand)
+dencies that involve shadow registers. Hence, the frontend does                                                // pick plan with the best energy-delay tradeoff
+not need to stall for VU commands that depend on them. As                                     10               if ∆T < 0 and (∆E/|∆T |) < best gradient
+shown in Figure 7c, this forwarding mechanism achieves ideal                                                     then
+IPC without requiring extra independent commands, despite                                     11                    best gradient ← ∆E/|∆T |
+                                                                                              12                    best cand ← cand
+the longer pipeline warmup time.                                                                          // stop if no candidate achieves better performance
+                                                                                              13          if best cand is null then
+B. ISA Extension for µs-scale DVFS on NPUs                                                    14               break
+   As tensor operators execute on a µs-scale (see Table I), it                                15          cur plan ← best cand
+                                                                                              16          explored plans ← explored plans ∪ { cur plan }
+is desirable to enable software DVFS configuration at sub-                                            // post-processing pass to filter out non-Pareto plans
+µs scale. To do so, we extend the NPU ISA with a new                                          17      pareto plans ← filter pareto plans(explored plans)
+command “vf.set”, as shown in Figure 9. The command                                           18      return pareto plans
+occupies the “misc.” slot in a VLIW instruction and can be
+issued concurrently with SA, VU, and SRAM commands in
+other slots. It offers two variants for flexibility.
+                                                                                              hundreds to thousands of operators, 5 components to con-
+   The first variant encodes target frequency as an 8-bit im-
+                                                                                              figure per operator, and 34 frequency choices – a total of
+mediate value ($freq_state). This can encode up to 256
+                                                                                              (345 )1000 ≈ 107657 DVFS plans.
+distinct frequency states, which is typically sufficient for fine-
+grained DVFS (in §III-E, we use 6 bits to encode 35 states                                       To systematically navigate this search space, eNPU relies
+from 0–1.7GHz at every 50MHz step). eNPU uses a lookup                                        on three key insights. First, we can safely decouple the global
+table for each component to map each frequency state to its                                   search space into tractable operator-level and request-level
+minimum required voltage level. $domain_mask specifies                                        search spaces. Second, because the energy-delay trade-off is
+which components (frontend, SA, VU, SRAM, HBM, and ICI)                                       generally convex (P ∝ V 2 f ), a greedy gradient descent works
+to adjust the V/f state. All selected components are scaled                                   effectively to find optimized configurations. Third, as we can
+to the same target frequency, which is useful for setting all                                 accurately calculate per-instruction domain crossing delay (see
+underutilized components in an operator to the lowest V/f                                     §III-A), we can build a cycle-accurate performance model
+level or resetting them to the peak frequency. The $sync field                                based on the static instruction schedule within the compiler
+specifies whether the vf.set is blocking. An asynchronous                                     to rapidly assess a DVFS plan’s execution time.
+vf.set only blocks the target components, allowing other                                      ML compiler workflow. The compiler takes the sequence
+components to continue execution.                                                             of operators in an LLM request and its SLO slack as inputs
+   To allow independent V/f adjustments of multiple compo-                                    and performs two passes of DVFS plan explorations. Modern
+nents in one command, the second variant takes two 32-bit                                     ML compilers like XLA [20] and PyTorch [7] typically
+scalar registers as operands. The two registers are concate-                                  assume static computational graphs with known tensor shapes
+nated, and the lower 48 bits are taken as the target V/f states                               and bounded loops. This enables accurate cost models and
+of all domains. Using register operands requires first loading                                allows the compiler to perform aggressive compilation-time
+the V/f state values into scalar registers, which typically take                              optimizations, such as tiling, operator fusion, and memory
+an extra 1–3 scalar commands (like lui and addi in RISC-                                      layout selection, based on the tensor shapes.
+V). As a VLIW bundle typically contains multiple scalar                                          eNPU performs the DVFS plan search after the compiler
+slots but only one misc. slot, this can save the number of                                    has finished all optimizations and generated the final VLIW
+bundles required compared to the first variant. The bit fields                                instruction schedule for each operator. For each operator,
+for domains that are masked out are ignored by vf.set.                                        eNPU generates DVFS plans that closely estimate the Pareto
+                                                                                              frontier of energy-delay tradeoffs. Then, it iteratively picks
+C. Software-Managed DVFS                                                                      an optimized DVFS plan from the Pareto frontier of each
+   Given the SLO slack of an LLM request, eNPU leverages                                      operator until exhausting the SLO slack and generates the NPU
+the ML compiler to select an optimized DVFS plan. This                                        program with vf.set commands.
+requires navigating a combinatorial search space defined by                                   Operator-level exploration. To perform static instruction
+scheduling, NPU compilers typically use an instruction-level       from 1 to 16 and multiple-of-16 batch sizes beyond 16, up
+cost model, which takes instruction latencies and a sequence       to 128. For sequence lengths, it uses 128-token increments up
+of VLIW bundles to evaluate the execution time of an operator.     to 1024 tokens and doubles the increment at each subsequent
+DMA/RDMA operations for HBM/ICI use a well-established             power-of-2 boundary, e.g., 256-token increments up to 2048
+link model [3], [5]. eNPU reuses this cost model with new          and 512-token increments up to 4096 [35]. For each graph,
+instruction latencies determined by the frequency setting and      eNPU covers an SLO slack of 0%, 2%, 5%, and 10%,
+domain-crossing delay (Equation 1).                                which are sufficient for achieving most DVFS benefits (see
+    For each operator, there are 345 ≈ 45M possible DVFS           Figure 11). This yields at most 1728/2112/2304 compilations
+plans. eNPU uses gradient descent to identify the (approx-         for up to 128K/512K/1M sequence length. The compilation
+imate) Pareto plans that represent the optimal energy-delay        time is manageable, as this can be done offline just once with
+tradeoffs for this operator, as shown in Algorithm 1. It starts    massive CPU cores (see §IV-C).
+with the lowest frequencies for all components, which rep-         DVFS-aware request scheduling. At runtime, the request
+resent the plan with the largest execution time (line 2). In       scheduler picks requests from a queue to form a batch [35],
+each iteration, it generates the next set of candidate plans by    [68]. eNPU preserves the batching policy of the request sched-
+incrementing the frequency of one or more components to the        uler, which is typically designed to maintain SLO and improve
+next available frequency point, yielding up to 25 −1 = 31 plans    system throughput. eNPU tracks each request’s queuing delay,
+(line 5). The candidate plans are evaluated with the cost model,   Tq , and computes its target execution time Ttarget = SLO −
+and eNPU picks the next plan to be the one that achieves           Tq . After forming a batch, eNPU looks up the best DVFS
+the best tradeoff between energy and execution time (i.e., the     plan based on the batch size, sequence length, and the smallest
+plan with the smallest ∆E/|∆T | where ∆E and ∆T are the            Ttarget in the batch. To ensure SLO for all requests in a batch,
+differences in energy consumption and execution time between       eNPU selects the DVFS plan assuming all requests have the
+the current and candidate plans) (line 8–12). The algorithm        same sequence length as the longest request.
+stops when no candidate plans achieve better performance or           Slowing down the execution of a batch to save energy
+all components reach peak frequency. The selected plan in          may exacerbate head-of-line blocking for subsequent requests.
+each iteration is recorded, and a final post-processing pass       When the system is stressed by load spikes or during peak
+filters out Pareto plans from the explored plans (line 17).        hours, slowing down the execution causes the entire system
+In the worst case, the greedy search increments only one           throughput to drop proportionally, which can cause significant
+component’s frequency per iteration, so the maximum number         SLO violations. To avoid this, eNPU enforces two safeguard
+of evaluated plans per operator is 5 × 34 × (25 − 1) = 5270.       rules. First, it adjusts the Ttarget of a batch such that it will
+Request-level exploration. Given the Pareto plans for all op-      not directly cause any request in the queue to violate SLO.
+erators, eNPU iteratively searches for the request-level DVFS      Second, it monitors the SLO satisfaction rate in the past time
+plan that minimizes energy consumption without violating           window (5 minutes by default) and temporarily locks the NPU
+SLO, using a similar heuristic based on the ∆E/∆T gradient.        chips at the peak frequency if the SLO drops under a specific
+eNPU starts with the fastest Pareto plan for each operator.        target (e.g., more than 1% of requests violate SLO).
+In each iteration, it picks the operator whose next plan on        Support for custom operators. By default, modern ML
+the Pareto frontier saves the most energy while incurring          compilers like XLA [20] and PyTorch [7] assume static com-
+the least performance degradation and updates the plan. The        putational graphs. For MoE models, dynamic behavior (e.g.,
+algorithm stops if either the SLO slack or candidate plans are     varying token counts for MoE experts) is often implemented as
+exhausted. In the worst case, the request-level search takes       a custom operator with a custom cost model. The ML compiler
+O(N P ) iterations, where N is the number of operators and         can treat this custom operator similarly to other compiler-
+P is the number of Pareto plans per operator.                      generated ones during cost-model-based optimizations. For
+                                                                   example, the execution time of an MoE expert depends on the
+D. LLM Serving System Integration
+                                                                   number of tokens it processes. By default, the cost model uses
+Offline DVFS plan generation. In production LLM serving            an expert capacity factor [24] to estimate the worst-case token
+systems, multiple graphs are compiled ahead-of-time before         count for an expert3 , and eNPU conservatively selects DVFS
+deployment for various pre-bucketed batch sizes and sequence       plans that do not violate SLO, despite sacrificing potential
+lengths. At runtime, the request scheduler [35] selects the most   DVFS opportunities. The user can adjust the expert capacity
+appropriate pre-compiled graph to execute. The batch size and      factor based on real workload profiling and SLO requirements.
+sequence length are padded to the smallest bucket that can
+accommodate them, avoiding runtime compilation overhead.           E. Implementation
+Background compilation of extra buckets can be triggered if an     Hardware synthesis. To verify eNPU’s pipeline design
+unseen batch size or sequence length becomes frequent. eNPU        (§III-A), we implement our design based on the open-source
+additionally generates the DVFS plan for each batch size,          Coral NPU core [2], which is an in-order 4-issue RISC-V
+sequence length, and SLO slack. The generated results can
+be shared by all services using the same backbone LLM. By            3 The expert capacity factor measures the ratio between the token count for
+default, eNPU compiles graphs for all power-of-2 batch sizes       the most loaded expert and the average token count for all experts.
+                           TABLE IV                                                                      TABLE V
+ A REA AND POWER OVERHEAD BREAKDOWN OF E NPU FOR THE C ORAL                     P ROJECTED AREA OVERHEAD OF E NPU ON REAL TPU CHIPS . T HE
+ NPU CORE PROTOTYPE [2]. A LL PERCENTAGES ARE NORMALIZED TO                  SA/VU SYNC FIFO IS PER SA/VU. T HE SRAM SYNC FIFO IS PER CHIP
+        THE TOTAL AREA OF THE ORIGINAL C ORAL NPU CORE .                      AND SCALES WITH THE NUMBER OF READ / WRITE (R/W) PORTS . E ACH
+                                                                             FIFO ENTRY HAS THE SAME SIZE AS A VECTOR REGISTER . *TPU V 5 P DIE
+                                           Area             Power (mW)        AREA IS NOT PUBLICLY DISCLOSED , SO WE USE NVIDIA A100 GPU’ S
+                                       (µm2 )       (%)    @ 0.7V, 500MHz     DIE AREA [41] AS A PROXY, AS THIS IS ONE OF THE BIGGEST 7 NM DIES
+ Frontend                             11,853.0     4.07%            3.287                       GIVEN THE RETICLE SIZE LIMIT.
+ Systolic Array (16 × 16)            214,850.4    73.74%          127.074
+ Vector Unit (128-bit)                46,251.2    15.87%           14.509              Parameter                                                                                        TPUv4                                         TPUv5p
+ SRAM (32KB)                          11,007.5     3.78%            1.346
+                                                                                       # of SAs/VUs/SRAM Ports                                                                           8/4/4                                          8/6/6
+ FE ↔ SA Sync FIFO (16 Entries)        2,790.7     0.96%            2.002              Vector Register Size                                                                             4 KB                                           4 KB
+ FE ↔ VU Sync FIFO (16 Entries)        3,337.4     1.15%            2.394              SA/VU/SRAM Sync FIFO Depth                                                                      16/16/16                                       16/16/24
+ FE ↔ SRAM Sync FIFO (4 Entries)       1,287.2     0.44%            3.683              SA/VU/SRAM Async FIFO Depth                                                                     26/26/26                                       26/26/34
+ Original NPU Core Total             291,377.4    100.0%          154.295
+                                                                                                                                                                             (mm2 )                           %                 (mm2 )                %
+ Fixed-Voltage IVR [67]                  1,800     0.62%                -
+                                                                                       Original Total Die Area                                                                         600              100%                     *826           100%
+ FE ↔ SA Async FIFO (26 Entries)       4,570.6     1.57%            2.007
+ FE ↔ VU Async FIFO (26 Entries)       5,465.6     1.88%            2.400              FE ↔ SA Sync FIFO                                                                   2.405640                    0.40%            2.405640                0.29%
+ FE ↔ SRAM Async FIFO (14 Entries)     4,540.7     1.56%            3.692              FE ↔ VU Sync FIFO                                                                   1.202820                    0.20%            1.804230                0.22%
+ Shadow Vector Regfile (4 Regs)          261.1     0.09%            0.747              FE ↔ SRAM Sync FIFO                                                                 0.601410                    0.10%            1.353172                0.16%
+ Voltage Level Shifters (FE-SA)        1858.5      0.64%             2.40              Fixed-Voltage IVR [67]                                                                   3.27                   0.54%                 5.16               0.62%
+ Voltage Level Shifters (FE-VU)        2222.4      0.76%             2.86
+ Voltage Level Shifters (FE-SRAM)      1846.3      0.63%             2.38              FE ↔ SA Async FIFO                                                                  3.939825                    0.66%            3.939825                0.48%
+                                                                                       FE ↔ VU Async FIFO                                                                  1.969912                    0.33%            2.954869                0.36%
+ eNPU Core Total                     304,727.3   104.58%          162.702              FE ↔ SRAM Async FIFO                                                                0.984956                    0.16%            1.932029                0.23%
+ DVFS-Enabled IVR [10], [33]            6418.5     2.20%                -
+                                                                                       Shadow Vector Regfile (4 Regs/Core)                                                 0.075176                    0.01%            0.075176                0.01%
+                                                                                       Voltage Level Shifters (FE-SA)                                                      1.379705                    0.23%            1.379705                0.17%
+                                                                                       Voltage Level Shifters (FE-VU)                                                      0.689853                    0.11%            1.034779                0.13%
+                                                                                       Voltage Level Shifters (FE-SRAM)                                                    0.344926                    0.06%            0.676586                0.08%
+core with a RISC-V-compliant vector core (VU), a custom                                DVFS-Enabled IVR [10], [33]                                                              11.3                   1.88%                17.82               2.16%
+16×16 matrix core (SA), and SRAM. We implement vf.set                                  Total Area Overhead                                                                    13.204                   2.20%                    19.090          2.31%
+(§III-B) as a custom RISC-V control instruction and add the
+async FIFOs and shadow vector register file to the pipeline.                                                     SA                                   VU                                 SRAM                                          ICI
+
+
+
+
+                                                                             Total Power (W)
+                                                                                                                                                                                                                                                            Voltage (V)
+                                                                                                                                   5                                       5                                       5    6                               5
+                                                                                                                               0.7                                     0.7 80                                  0.7                                  0.7
+                                                                                               20   Power                               5
+We use the unified power format (UPF), a standard format                                       15   Voltage
+                                                                                                                               0.6
+                                                                                                                                   5    4
+                                                                                                                                                                       0.6
+                                                                                                                                                                           5 60
+                                                                                                                                                                                                               0.6
+                                                                                                                                                                                                                   5    4                           0.6
+                                                                                                                                                                                                                                                        5
+                                                                                                                                   5    3                                  5 40                                    5                                    5
+                                                                                               10
+to specify power-related settings in EDA tools [1], [12], to                                                                   0.5      2                              0.5 20                                  0.5      2                           0.5
+                                                                                                5                                  5    1                                  5                                       5                                    5
+                                                                                                0                              0.4      0                              0.4    0                                0.4      0                           0.4
+define voltage islands for the frontend, SA, VU, and SRAM.                                      0.0 0.5 1.0             1.5             0.0     0.5      1.0    1.5           0.0       0.5      1.0    1.5             0.0      0.5    1.0   1.5
+                                                                                                Frequency (GHz)                         Frequency (GHz)                       Frequency (GHz)                      Controller Freq. (GHz)
+We synthesized and placed & routed the pipeline in Synopsys                                                      DRAM Die              IO Link                Controller              Power             Controller V              IO Link V
+
+with ASAP7 PDK [14]. For async FIFOs, we use the default                                        HBM (Ctrl-Only)                         HBM (Ctrl-Only)                                HBM (Full)                               HBM (Full)
+
+
+
+
+                                                                             Total Power (W)
+                                                                                               60                                                                                                                                                       0
+
+
+
+                                                                                                                                                                                                                                                            Voltage (V)
+                                                                                                                                                                           5 60
+                                                                                                                                       60
+                                                                                                                                                                       0.7
+                                                                                                                                                                                                                       60                           0.9
+                                                                                               45                                                                                                                                                       5
+queue size +10 for each component based on our analysis in                                     30
+                                                                                                                                       45
+                                                                                                                                       30
+                                                                                                                                                                       0.6
+                                                                                                                                                                           5 45
+                                                                                                                                                                           5 30
+                                                                                                                                                                                                                       45
+                                                                                                                                                                                                                       30
+                                                                                                                                                                                                                                                    0.7
+                                                                                                                                                                                                                                                        0
+                                                                                               15                                                                      0.5 15                                                                       0.6
+                                                                                                                                       15                                                                              15
+§III-A. Table IV lists the area/power breakdown. eNPU incurs                                    0                                       0                              0.4
+                                                                                                                                                                           5
+                                                                                                                                                                              0                                         0                           0.4
+                                                                                                                                                                                                                                                        5
+                                                                                                    0        0        00 400                0        0        00 400              0          0        00 400                0      0      00 400
+6.16% area overhead in total: eNPU’s microarchitecture and                                              80       16     2                       80       16     2                       80       16     2                        80     16  2
+                                                                                                    Peak BW (GB/s)                          Peak BW (GB/s)                        Peak BW (GB/s)                            Peak BW (GB/s)
+voltage level shifters incur 4.58%/5.45% area/power overhead
+for the Coral NPU core; the DVFS-enabled IVR incurs 1.58%                    Fig. 10. Power usage and minimum required voltage of components at various
+area overhead compared to a fixed-voltage IVR4 .                             performance levels (peak frequency or bandwidth). The SA/VU plot shows
+                                                                             the power of a single SA/VU. The SRAM plot uses 128MB SRAM with six
+   The overhead will be relatively smaller for larger NPU chips              read/write ports. For HBM, the total power includes on-chip controller, I/O,
+whose SAs/VUs and their FIFO sizes are larger. The IVR                       and HBM die. For ICI, the total power includes controller and I/O. For all
+area scales with the chip’s peak power, which is typically                   plots, we show the power at peak component utilization (i.e., peak achievable
+                                                                             FLOPs/sec or bandwidth).
+manageable for modern datacenter AI chips [10]. As pro-
+jected in Table V, for a TPUv4/TPUv5p chip [31], [58], the
+total area overhead is 2.20%/2.31%, with 0.46%/0.4% due to                   proprietary, we build our own instruction scheduling passes
+eNPU’s structures, 0.4%/0.37% due to voltage level shifters,                 (including loop unrolling and software pipelining) based on
+and 1.34%/1.54% due to the DVFS-enabled IVR.                                 the reconstructed instruction dependency graph and implement
+Simulator methodology. We build our simulator framework                      eNPU’s DVFS algorithm (§III-C). We validate this perfor-
+to model eNPU at instruction, request, and LLM service levels.               mance model on different operator types on a TPUv4 chip.
+   First, we build an instruction-level performance model to                    For request-level simulation, we use a production-level
+estimate the impact of eNPU’s NPU pipeline changes. It takes                 NPU chip simulator that simulates each component (SA, VU,
+the VLIW assemblies for each operator (dumped from the                       SRAM, ICI, and HBM) at tile level. Taking the model graph
+XLA compiler in a Cloud TPUv4 VM [57]), reconstructs the                     as input, it computes each operator’s per-component execution
+instruction dependencies, and estimates the execution time                   time using the tile shape, FLOPs per tile, and component-
+under different V/f settings by accounting for frequency-                    specific parameters (e.g., SA/VU width, HBM/ICI bandwidth),
+dependent instruction latencies, async FIFO delays, and VU                   plus SRAM, HBM, and ICI traffic. The per-component execu-
+internal forwarding (see §III-A). As the TPU compiler is                     tion time is validated against real TPU chips across operator
+   4 Even without DVFS, a fixed-voltage IVR is necessary for mitigating      types and tensor shapes. The simulator scales execution time
+transient voltage droops and improving off-chip power delivery efficiency.   and power of each component based on the selected V/f ,
+                          TABLE VI                                          7.2% (decode) higher energy savings than the state-of-the-art
+ NPU CHIP AND IVR SPECIFICATIONS USED IN OUR SIMULATIONS . T HE             NPU DVFS solution on average (§IV-B). (2) eNPU’s compiler-
+NPU CHIP DATA ARE BASED ON TPU V 5 P [64]. T HE IVR DATA ASSUME A
+          HYBRID 22 NM SCVR/DLDO DESIGN [10], [33].                         driven DVFS algorithm efficiently navigates the huge search
+                                                                            space (§IV-C). We also analyze eNPU’s overhead (§IV-D) and
+ Parameter               Value                                              its sensitivity to the shadow vector register file size (§IV-E).
+ TFLOPS (bf16)           445.6 TFLOP/s @ 1.7 GHz                            (3) eNPU’s benefits generalize to different temporal DVFS
+ # of SAs/VUs            8 SAs & 6 VUs, 32 architectural vector registers
+ SA Config.              128×128 (bf16 MAC)
+                                                                            granularities, V/f domain count, sequence lengths, and expert
+ VU Config.              8×128 SIMD ALU, 4 shadow vector registers          load imbalances in MoE models (§IV-F). (4) Combining DVFS
+ SRAM                    128 MB, six 128×8×4B read/write ports              and power gating can further achieve up to 24.9%/32.4%
+ HBM                     95 GB, 2765 GB/s
+ ICI                     3D torus, 6 links/chip, 100 GB/s/link              energy savings for prefill/decode (§IV-G). (5) For end-to-end
+ DCN                     50 GB/s/chip                                       LLM services, eNPU achieves 16.3%–20.5% energy savings
+ IVR Transition Delay    4 ns / 54 mV                                       with strict SLO guarantees (§IV-H).
+ Vin → Min/Max Vout      0.75 V → 0.45 V / 0.7 V
+ Power Conversion Eff.   SCVR: 63%@0.45V; DLDO: 44%@0.45V–87%@0.7V
+ Clock Frequency         0 (clock-gated)–1.7 GHz, 50 MHz steps
+
+                                                                            A. Experimental Setup
+models V/f transitioning delay and IVR power conversion                     Workloads. We evaluate four LLMs, including dense (Llama)
+loss, and invokes the instruction-level model to quantify the               and MoE (DeepSeek) models. We study prefill and decode sep-
+impact of domain-crossing delay and shadow regfile size.                    arately since they exhibit distinct resource demands, following
+   We combine the performance simulator with a power model                  state-of-the-art prefill/decode disaggregation (PDD) [44], [69].
+to derive energy consumption. As TPUs lack a publicly                       We evaluate both single-request (§IV-B–§IV-G) and LLM
+available power-measurement API, we build our own power                     service-level (§IV-H) benefits. For single-request evaluation,
+model based on RTL prototypes of SA, VU, and SRAM,                          we use 4096/512 input/output sequence lengths and study dif-
+plus public datasheets for HBM [6], [18], [30], [47] and                    ferent performance degradation thresholds (i.e., SLO slacks).
+Google’s datacenter optical network [52]. We use Synopsys                   We study other sequence lengths in §IV-F. For service-level
+to synthesize our components with ASAP7 [14] using the                      evaluation, we replay production traces [54] (Table II and
+nominal 0.7V supply voltage and a 1.7GHz frequency target                   Table III for the SLO targets and cluster setup). As the trace
+(to roughly match TPUv5p). We use Synopsys PrimeTime to                     only contains timestamps and input/output sequence lengths
+estimate static and dynamic power at different V/f corners                  per request with no prompt or output content, we simulate the
+(see Figure 10). For HBM, we include two power models:                      worst-case expert capacity factor [24] for MoE models by
+“HBM (Ctrl-Only)” fixes the voltage of I/O link and DRAM                    default. We study different capacity factors in §IV-F.
+dies and only scales the V/f of on-chip memory controller.
+                                                                            Simulator setup. We use TPUv5p [58] specifications (see
+This resembles current HBM technology that requires fixed
+                                                                            Table VI). We use a modern IVR [10], [33] that achieves high
+I/O and DRAM core voltages for stability [29]. “HBM (Full)”
+                                                                            power conversion efficiency and low V/f scaling delay.
+adjusts V/f for both controller and I/O link, reflecting future
+HBM4 standards [30] that allow multiple I/O voltage levels.                 Baselines. We compare five designs:
+For ICI, we only apply DVFS to the controller, as DVFS                      • NoDVFS: the NPU chip always runs at peak V/f . It employs
+cannot apply to the optical link. We validated our power model                a fixed-voltage IVR with an 89%–93% power conversion
+against published data [31], [55], [64]: the estimated TDP of                 efficiency [67]. It does not incur domain crossing overhead.
+a TPUv3/TPUv4 chip is within 4%/8%.                                         • DVFS-C [59]: the state-of-the-art NPU DVFS solution,
+   To evaluate eNPU at LLM service level, we use the                          which scales the V/f of the compute domain (SA, VU, and
+request-level simulator as backend to build a cluster simulator,              SRAM). To ensure fair comparison, we use the ns-scale
+which replays LLM inference service traces and evaluates                      IVR transition delay in Table VI and modify the design’s
+latency, end-to-end throughput, and SLO satisfaction rate. It                 genetic algorithm to search for the optimal compute domain
+implements the same request routing and continuous batch-                     frequency per operator, instead of per ms-scale epoch as the
+ing policies as a production LLM serving engine [35]. It                      original paper proposed. We study the impact of temporal
+also models the KV cache transfer between prefill/decode                      DVFS granularity in §IV-F.
+instances [44], [69]. We validated the prefill/decode throughput            • eNPU-C: our design with DVFS for HBM controller but not
+and the TTFT/TPOT of the cluster simulator against vLLM                       I/O and DRAM dies.
+deployment [35] on a Cloud TPUv4-64 instance.                               • eNPU-All: our design with full DVFS for both HBM
+                                                                              controller and I/O link.
+                          IV. E VALUATION                                   • Ideal: this design uses exhaustive search for operator-level
+  We show that: (1) At 0% performance degradation thresh-                     and greedy search for request-level exploration (as sweeping
+old, eNPU saves 15.1%/20.1% energy for LLM prefill/decode.                    all request-level plans is impossible). It still accounts for
+As the threshold increases to 10%, its energy savings rise                    IVR power conversion loss, but no V/f scaling delay or
+to 20.9%/20.1%. eNPU achieves 9.4%–12.6% (prefill) and                        domain crossing overhead.
+                                                                                               DVFS-C           eNPU-C       eNPU-All        Ideal
+                                              Llama3-70B                                    Llama3.1-405B                      DeepSeek-V2-236B                        DeepSeek-V3-671B
+                                       Prefill          Decode                         Prefill          Decode               Prefill        Decode                   Prefill        Decode
+
+ Energy
+                          18                      18                        24                      24               18                 24                 24                   24
+                          12                      12                        16                      16               12                 16                 16                   16
+
+Saving (%)                 6                       6                         8                       8                   6               8                  8                    8
+                           0                       0                         0                       0                   0               0                  0                    0
+
+
+
+
+Performance    Power
+                          30                      18                        30                      24               30                 24                 24                   24
+                          20                      12                        20                      16               20                 16                 16                   16
+                          10                       6                        10                       8               10                  8                  8                    8
+                           0                       0                         0                       0                   0               0                  0                    0
+
+
+
+
+Overhead (%) Saving (%)
+                          15                      0.9                       12                  0.75                 12                  3                 2.4                  4.5
+                          10                      0.6                        8                      0.5                  8               2                 1.6                   3
+                           5                      0.3                        4                  0.25                     4               1                 0.8                  1.5
+                           0                       0                         0                  0              0                0                           0                    0
+                               0       10 20 30         0       10 20 30         0   10 20 30     0 10 20 30     0 10 20 30       0             10 20 30         0   10 20 30         0   10 20 30
+                                                                                             Performance Degradation Threshold (%)
+
+
+Fig. 11. Energy saving (top), power saving (middle), and performance overhead (bottom) of an LLM request, given different SLO slacks (i.e., performance
+degradation thresholds).
+
+
+
+                               SA           SRAM                  VU             HBM          ICI           Other   Prefill vs. decode. For prefill, most designs reach maximum
+                                                                                                                    energy savings at ∼10% SLO slack since prefill is compute-
+
+
+
+Normalized Energy
+                                                        Prefill                                    Decode
+                    1.0
+                                                                                                                    bound and offers headroom to trade performance for energy by
+                                                                                                                    throttling SA, VU, and SRAM. As their power scales super-
+                    0.5
+                                                                                                                    linearly with frequency (P ∝ V 2 f ), additional slack enables
+                                                                                                                    further energy savings. In contrast, decode reaches maximum
+                    0.0
+                                   0         2              5          10            20        0            2       energy savings at 0–2% SLO slack since decode is memory-
+                                           Performance Degradation Threshold (%)
+                                                                                                                    bound and HBM dominates dynamic energy (see Figure 12).
+Fig. 12. Component-level breakdown of energy savings in an LLM request.                                             The HBM subsystem has a near-linear power-frequency rela-
+The bars from left to right are: NoDVFS, DVFS-C, eNPU-C, eNPU-All, and                                              tionship (see Figure 10), so lowering frequency reduces power
+Ideal. Due to space limitations, we show the breakdown of Llama3-70B as                                             only near-linearly and extends execution time linearly, yielding
+an example. We only show 0% and 2% performance degradation thresholds
+for decode, as the energy savings already saturate at 2%.                                                           minimal net energy reduction while increasing static energy for
+                                                                                                                    other components. Thus, most decode energy savings come
+                                                                                                                    from throttling non-bottlenecking compute components (SA,
+B. Energy and Power Savings                                                                                         VU, and SRAM) to reduce static power.
+    We first analyze the energy/power savings for a single LLM
+                                                                                                                    C. Analysis of eNPU’s DVFS Plan Search
+request with input/output sequence length 4096/512, as shown
+in Figure 11. We study various performance degradation                                                              Operator-level search. Table VII shows how eNPU tackles
+thresholds (i.e., SLO slacks). As the power-saving trend is                                                         the combinatorial search space of component-level DVFS.
+similar to that of energy savings, we focus on the energy                                                           Because DVFS-C restricts its search space to a coarse-grained
+savings in the following discussion.                                                                                V/f domain (34 V/f choices per operator), it only evaluates
+Overall energy savings. With the entire compute core (SAs,                                                          578–1,394 total operator-level plans across unique operators
+VUs, and SRAM) as a single V/f domain, DVFS-C achieves                                                              (LLMs repeat many operators across stacked transformer
+5.4%–15.3% energy savings for prefill and 8.1%–16.7% for                                                            layers). eNPU’s component-level DVFS unlocks 345 ≈ 45M
+decode. DVFS-C’s energy saving at low SLO slacks is limited,                                                        possibilities per operator; its two-level gradient descent ex-
+as it must set a uniform frequency for all components, forcing                                                      plores 15K–38K plans to discover near-Pareto ones.
+them to follow the bottleneck component’s frequency. In                                                             Request-level search. Table VII also compares request-level
+contrast, eNPU-C precisely throttles each component to its                                                          search overhead. We empirically configure DVFS-C’s genetic
+optimal frequency. On average, it achieves 7.2%/6.4% (pre-                                                          algorithm to use 500 generations and population size 1000 per
+fill/decode) higher energy savings than DVFS-C at 0 SLO slack                                                       performance degradation threshold, seeding larger thresholds
+and 10.3% (prefill) at large SLO slacks. eNPU-All achieves                                                          with results from smaller thresholds to speed up convergence
+slightly better energy savings than eNPU-C by allowing DVFS                                                         (e.g., results of 2% are used as the seed for 5%). This forces
+for HBM I/O voltage, and it closely tracks Ideal. The limited                                                       it to explore 2.5M request-level plans total, regardless of the
+extra saving of eNPU-All is due to the fixed DRAM core                                                              model’s operator count. In contrast, eNPU converges to a near-
+voltage in current HBM generations; supporting DRAM-core                                                            optimal plan within only 2.9K–119K evaluations. Notably,
+DVFS could further improve memory energy efficiency.                                                                decode has a limited request-level search space. As degrading
+                               TABLE VII                                                                                                       NoDVFS          DVFS-C        eNPU-C    eNPU-All        Ideal
+
+        N UMBER OF EXPLORED DVFS PLANS WITH 20% PERFORMANCE                                                                              Llama3-70B          Llama3.1-405B   DeepSeek-V2-236B DeepSeek-V3-671B
+
+
+                                                                                                     Decode        Prefill
+      DEGRADATION THRESHOLD . “O P.” MEANS O PERATOR - LEVEL PLANS .                                                           9.5
+                  “R EQ .” MEANS R EQUEST- LEVEL PLANS .
+                                                                                                                                8
+
+
+
+                                                                                                     Energy       Energy
+                                                                                                                               6.5
+                                         DVFS-C                eNPU-All               Ideal
+                                                                                                                               8.5
+                                       Op.        Req.   Op.        Req.        Op.      Req.
+
+                                                                                                   Overhead (%) Overhead (%)
+                                                                                                                               7.5
+ Llama3                       Prefill 578         2.5M   15,345     2881        45M      2881
+ 70B                          Decode 714          2.5M   19,561     1           45M      1                                     6.5
+                                                                                                                                     0    10   20     30 0     10   20   30 0    10   20   30 0   10     20    30
+ Llama3.1                     Prefill 578         2.5M   15,376     4537        45M      4537                                                         Performance Degradation Threshold (%)
+ 405B                         Decode 714          2.5M   19,034     1           45M      1
+ DeepSeekv2 Prefill 1326                          2.5M   36,373     118,861     45M      118,861                                     Fig. 14. Energy overhead due to IVR power conversion.
+ 236B       Decode 1326                           2.5M   37,045     1           45M      1
+                                                                                                                       1.2     Prefill        12         Decode
+                                                                                                   Performance
+ DeepSeekv3 Prefill 1394                          2.5M   37,944     27,451      45M      27,451                                                                                              Llama3 70B
+ 671B       Decode 1394                           2.5M   36,890     1           45M      1                             0.8                     8                                             Llama3.1 405B
+                                                                                                                       0.4                     4
+                                                                                                   Overhead (%)
+                                                                                                                                                                                             DeepSeekV2 236B
+                                                                                                                       0.0 0 2 4 8 16 32 0 0 2 4 8 16 32                                     DeepSeekV3 671B
+                                      eNPU-All Op.        eNPU-All Req.         DVFS-C                                         Shadow Vector Register File Size
+
+  DVFS Plan
+                   10   5               Prefill                              Decode
+                                                                                                    Fig. 15. Impact of varying VU shadow vector register file size at performance
+                   101                                                                              degradation threshold 0%.
+
+Search Time (s)
+                  10−3
+                            0 2% 0% 0 2% 0% 0 2% 0% 0 2% 0%     0 2% 0% 0 2% 0% 0 2% 0% 0 2% 0%
+                                2       2       2       2           2       2       2       2
+                            Llama3 Llama3.1 DS-V2 DS-V3         Llama3 Llama3.1 DS-V2 DS-V3
+                              70B    405B    236B    671B         70B    405B    236B    671B       IVR power conversion overhead. Figure 14 quantifies the
+                                        Performance Degradation Threshold
+                                                                                                    energy lost due to IVR power conversion inefficiency. IVR
+                                                                                                    power conversion efficiency degrades at lower output voltage,
+                               Fig. 13. Compilation time overhead of eNPU.
+                                                                                                    so conversion overhead grows slightly as eNPU throttles V/f
+                                                                                                    more aggressively at larger SLO slacks. However, eNPU’s net
+decode performance often yields no extra energy savings (see                                        energy savings outweigh this overhead.
+§IV-B), there is usually only one Pareto plan per operator.                                         E. Benefits of VU Shadow Vector Register
+Compilation time. Figure 13 evaluates the DVFS search time
+                                                                                                       Figure 15 shows how the VU shadow vector register file size
+of compiling one LLM request with 24 Intel Xeon Gold 6136
+                                                                                                    (§III-A) impacts performance. We focus on 0% performance
+CPU cores and 128 GB host memory. We break down the time
+                                                                                                    degradation threshold, as the overhead is the most obvious.
+for operator- and request-level search phases. For each phase,
+                                                                                                    For larger thresholds, the component frequencies are lower,
+the search time scales with the number of explored plans, as
+                                                                                                    so the overhead becomes less obvious.
+shown in Table VII. eNPU’s compilation time overhead for
+                                                                                                       A shadow regfile size of 4 achieves <4% performance
+individual operators/kernels is small (less than 10 seconds for
+                                                                                                    penalty. Decode has a higher sensitivity to the shadow register
+all operators in a model); it is unlikely to bottleneck kernel
+                                                                                                    file size, as many operators are VU-intensive. A larger shadow
+development or optimization iterations. Users can also tem-
+                                                                                                    regfile maps more simultaneously live VU dependencies to
+porarily disable eNPU during development. For each request,
+                                                                                                    shadow registers, reducing frontend stalls when the depen-
+eNPU takes at most 40 minutes, while DVFS-C can incur
+                                                                                                    dency distance is not long enough to hide frontend-VU round-
+more than 8 hours of search time due to the inefficiency of
+                                                                                                    trip latency, despite its larger area and power cost. The
+genetic algorithm. With up to 2304 pre-compiled buckets per
+                                                                                                    performance penalty is near-0 if the shadow regfile is as large
+model (see §III-D), the compilation takes 15360 core-hours
+                                                                                                    as the frontend regfile (32 registers). We empirically pick a
+(≈5 hours with 3000 CPU cores, which is manageable for
+                                                                                                    default shadow regfile size of 4, which provides a reasonable
+production LLM services deployed in datacenters).
+                                                                                                    trade-off between area overhead and performance.
+D. Overhead Breakdown                                                                               F. Sensitivity Analysis
+Performance overhead. As shown in Figure 11, at zero                                                DVFS granularity. Figure 16 isolates the impact of spa-
+performance degradation threshold, eNPU’s performance over-                                         tially and temporally fine-grained DVFS. In DVFS-C-ms and
+head stays below 4%. The overhead stems primarily from V/f                                          eNPU-ms, we merge consecutive sub-millisecond operators
+transition delays and domain-crossing overhead. The domain-                                         into epochs (≥5 milliseconds) following the preprocessing step
+crossing penalty would be much higher without eNPU’s VU                                             in the original paper [59], and then apply DVFS-C’s genetic
+internal forwarding mechanism (§III-A); we perform a sen-                                           algorithm or eNPU’s DVFS policy for each epoch. DVFS-C
+sitivity study in §IV-E. At larger thresholds, eNPU’s perfor-                                       and eNPU-All use operator-level (sub-µs-scale) DVFS.
+mance degradation always stays below the allowed threshold,                                            With temporally fine-grained DVFS, eNPU-All achieves up
+Despite these overheads, eNPU preserves the target SLO                                              to 8.1% higher energy saving than eNPU-ms. eNPU-ms applies
+guarantees in end-to-end serving (see §IV-H).                                                       a unified V/f setting across an entire time epoch, forcing less
+                           DVFS-C           DVFS-C-ms       eNPU-All        eNPU-ms           Ideal                                                           Llama3-70B                                                        DeepSeekV3-671B
+
+
+
+
+                                                                                                           Input Sequence Length
+                                                                                                                                                     Prefill                            Decode                              Prefill                            Decode
+                                                                                                                                                                                                                                                                                          25
+                      Llama3-70B           Llama3.1-405B        DeepSeek-V2-236B     DeepSeek-V3-671B                                1M   12   13   14   17   20   21   21    19   19   19   19   19   19   19   13   14   16   18   20   20   20    19   19   19   19   19   19   19
+
+
+
+
+                                                                                                                                                                                                                                                                                               Energy Saving (%)
+                                                                                                                                   512K   12   13   15   17   20   21   21    19   19   19   19   19   19   19   13   14   16   18   20   20   20    19   19   19   19   19   19   19
+             24                                                                                                                    256K   12   13   15   17   20   21   21    19   19   19   19   19   19   19   13   15   16   19   20   21   21    19   19   19   19   19   19   19     20
+  Prefill                                                                                                                          128K   12   13   15   17   20   21   21    19   19   19   19   19   19   19   14   15   17   19   21   21   21    19   19   19   19   19   19   19
+             18                                                                                                                     64K   12   13   15   17   20   21   21    19   19   19   19   19   19   19   15   17   18   20   21   21   21    19   19   19   19   19   19   19
+ Energy      12                                                                                                                     32K   12   13   15   18   20   21   21    19   19   19   19   19   19   19   16   18   19   21   21   21   21    19   19   19   19   19   19   19     15
+                                                                                                                                    16K   12   13   15   18   20   21   21    19   19   19   19   19   19   19   17   19   20   22   22   22   22    20   20   20   20   20   20   20
+Saving (%)    6                                                                                                                      8K   12   14   15   18   20   21   21    19   19   19   19   19   19   19   19   21   21   22   22   22   22    20   20   20   20   20   20   20
+                                                                                                                                                                                                                                                                                          10
+                                                                                                                                     4K   12   14   15   18   20   21   21    19   19   19   19   19   19   19   20   22   23   23   23   23   23    21   21   21   21   21   21   21
+              0                                                                                                                      2K   12   14   15   18   20   21   21    19   19   19   19   19   19   19   21   22   22   22   22   22   22    21   21   21   21   21   21   21
+                                                                                                                                     1K   12   14   15   18   20   21   21    19   19   19   19   19   19   19   20   21   22   22   22   22   22    22   22   22   22   22   22   22     5
+             24                                                                                                                     512   12   14   15   18   20   21   21    19   19   19   19   19   19   19   20   21   21   21   21   21   21    22   22   22   22   22   22   22
+ Decode      18                                                                                                                     256   13   14   16   18   20   20   20    19   19   19   19   19   19   19   20   20   20   20   20   20   20    22   22   22   22   22   22   22
+                                                                                                                                                                                                                                                                                          0
+ Energy
+                                                                                                                                          0    1     2   5 10 20 30           0    1    2    5 10 20 30          0    1    2    5 10 20 30           0    1    2    5 10 20 30
+             12
+                                                                                                                                                                        Performance Degradation Threshold (%)
+Saving (%)    6
+              0
+                  0   10    20     30 0       10   20   30 0      10    20    30 0      10      20    30
+                                          Performance Degradation Threshold (%)                            Fig. 18. Energy savings of eNPU over NoDVFS with various sequence
+                                                                                                           lengths. We show two models due to space limits.
+Fig. 16. Energy saving of different temporal and spatial DVFS granularities.
+                                                                                                                                                                              SA                  VU                  SRAM                      HBM                      ICI
+                                                                                                                                                                             Prefill                                                                  Decode
+                                   5 Domains        4 Domains        3 Domains        Ideal                                                        AllGather                         Attention Einsum                              Softmax                          Attention Einsum
+                                                                                                                                               DeepSeek-V3-671B                     DeepSeek-V3-671B                            Llama3.1-405B                        Llama3.1-405B
+                      Llama3-70B           Llama3.1-405B        DeepSeek-V2-236B     DeepSeek-V3-671B
+                                                                                                           Frequency
+                                                                                                                                      1.5
+             24
+  Prefill                                                                                                                             1.0
+             18
+                                                                                                             (GHz)
+ Energy
+                                                                                                                                      0.5
+             12
+                                                                                                                                      0.0
+Saving (%)    6
+                                                                                                                                    100%
+                                                                                                           Temporal
+              0
+             24                                                                                                                      50%
+ Decode      18                                                                                            Utilization
+                                                                                                                                          0%
+ Energy      12                                                                                                                                256       4K        64K       1M    256        4K        64K      1M        256       4K        64K       1M     256           4K    64K       1M
+Saving (%)    6                                                                                                                                                                               Input Sequence Length
+              0
+                  0   10    20     30 0       10   20   30 0      10    20    30 0      10      20    30
+                                          Performance Degradation Threshold (%)
+                                                                                                           Fig. 19. Frequencies selected by eNPU-All (top row) and the original compo-
+                                                                                                           nent utilization without DVFS (bottom row) for representative operators, w.r.t.
+Fig. 17. Energy saving of eNPU with different V/f domain configurations.                                   various sequence lengths. We plot the results for performance degradation
+                                                                                                           threshold 30%; other thresholds have a similar trend.
+
+critical operators to run at high V/f , while eNPU-All allows
+varying V/f for different operators. Even with coarse temporal                                             ings with various input sequence lengths. We keep the output
+granularity, eNPU-ms still saves 4.95%–14.76% more energy                                                  sequence length at 512 tokens, as the decode performance and
+than DVFS-C-ms by exploiting component-level DVFS.                                                         energy consumption depend on the total context length, which
+V/f domain count. Figure 17 studies eNPU’s sensitivity to                                                  is covered by sweeping the input lengths.
+the number of V/f domains. The 5-domain configuration is                                                      The energy saving depends on the request’s bottlenecking
+eNPU-All. The 4-domain version merges the frontend (FE),                                                   component, which depends on the model architecture and the
+SA, and VU into one “compute” domain, while keeping the                                                    sequence length. For Llama3-70B prefill, the energy saving
+SRAM, HBM, and ICI separate. The 3-domain version forms                                                    is similar across sequence lengths, as the request is compute-
+an “NPU core” domain for FE, SA, VU, and SRAM, plus                                                        intensive and SA-bound. For DeepSeekV3-671B prefill, when
+separate HBM and ICI “uncore” domains.                                                                     we increase sequence length from 256 to 4K, the request
+   4-domain saves 2.3%–11.0% more energy than 3-domain,                                                    is ICI-bound; it cannot saturate the 128×128 SA, but the
+and 5-domain saves 0.1%–1.5% more than 4-domain. The                                                       ICI overhead grows near-linearly. Hence, the SA temporal
+major benefit comes from separating SAs and SRAM into                                                      utilization (similarly for VU and SRAM) drops relatively,
+different V/f domains, because in our simulated NPU chip                                                   exposing more throttling opportunities. As we increase se-
+(TPUv5p), SA dominates the on-chip power for prefill, and                                                  quence length beyond 4K, the SA, VU, and SRAM busy time
+SRAM dominates that for decode (see Figure 12). Hence,                                                     increase quadratically due to the attention layer. Hence, the
+the energy saving from separately throttling VUs is relatively                                             energy savings from SAs, VUs, and SRAM shrink, leading to
+modest. Nevertheless, the extra hardware cost of having 5                                                  relatively smaller total energy savings. The takeaway is similar
+domains over 4 domains is small (only 0.64% for TPUv5p,                                                    for decode: Llama3-70B is always memory-bound, so the en-
+including the VU async FIFO, the voltage level shifters, and                                               ergy saving is similar across sequence lengths; DeepSeekV3-
+the shadow vector register file in Table V).                                                               671B is ICI-bound for shorter sequence lengths (≤ 4K) and
+   As future NPU chips incorporate more powerful VUs [21]                                                  becomes more memory-bound for longer sequences, so the
+for increasingly VU-intensive LLM operators (e.g., Gated                                                   energy saving drops slightly due to the near-linear power-
+DeltaNet [46], [65] and compressed/sparse-attentions such as                                               frequency relationship of HBM (see Figure 10).
+HCA and CSA [17]), the VUs will account for a larger portion                                                  In Figure 19, we investigate how sequence lengths affect
+of NPU core power relative to SAs and SRAM. Similarly,                                                     the DVFS plans generated by eNPU. In general, the selected
+for NPUs with smaller SAs (e.g., the Coral NPU core in                                                     frequency of a component is proportional to its temporal
+Table IV), VU power is relatively larger. In these cases, a                                                utilization measured at peak frequency (i.e., NoDVFS). This is
+separate VU domain would bring more energy savings.                                                        expected, as a highly utilized component has less slack in the
+Variable sequence length. Figure 18 shows the energy sav-                                                  operator schedule and hence must run at a higher frequency
+                                           Energy Saving at 20%                                                    Loss from
+                                                                                                                                                                                                NoDVFS   DVFS-C    eNPU-All
+
+
+
+
+  Total Energy Saving (%)
+                                          Perf. Degrad. Threshold                                           Worst-Case Provisioning
+
+
+
+
+                                                                              Δ Energy Saving (%)
+                            30
+                                                                                                    4                              DVFS-C
+                                                                                                                                                                      100%
+                                                                                                                                                                                      Prefill                                 Decode
+                                                                                                                                                                                                          100%
+
+
+                                                                                                                                              Normalized SLO
+                                                                                                                                   eNPU-All
+                            20                                                                                                                                         99%
+                                                                                                                                                                       98%
+                                                                                                    2                                                                  97%
+                            10            Ideal Provisioning
+                                                                                                                                                                       96%                               99.9%
+                                                                                                                                                                       95%
+
+
+                                                                                                                                              Joule/Token Sat. Rate
+                                          Worst-Case Provisioning
+                             0                                                                      0
+                                  1        2      4     8      16        32                             1     2      4     8      16     32                             1.0                                 1.0
+                                           Expert Capacity Factor                                             Expert Capacity Factor                                    0.9                                 0.9
+                                                                                                                                                                        0.8                                 0.8
+Fig. 20. Left: Energy savings over NoDVFS at different expert load                                                                                                      0.7                                 0.7
+                                                                                                                                                                              12 14 16 18 20 22 24                12 14 16 18 20 22 24
+imbalances. Right: Energy saving difference between ideal and worst-case                                                                                                           Time (hours)                         Time (hours)
+provisioning, averaged across 0%–20% performance degradation thresholds
+(this threshold has negligible impact on the energy saving difference). We
+only show DeepSeekV3-671B prefill due to space limits. The energy saving                                                                      Fig. 22. End-to-end energy savings for LLM serving. We show 12–24 hours,
+in decode is not affected by load imbalances since the number of tokens is                                                                    as the trend is flat during off-peak hours.
+very small.
+
+
+                                             SA          SRAM            VU                             HBM         ICI        Other          actively trade excess performance for energy savings. At large
+                                                                                                                                              SLO slacks for prefill, DVFS-Only outperforms PG-Only. By
+
+
+
+Normalized Energy
+                                                     Prefill                                                       Decode
+                            1.0
+                                                                                                                                              combining DVFS and PG, we can achieve maximum energy
+                                                                                                                                              savings (up to 24.9%/32.4% for prefill/decode).
+                            0.5
+
+                                                                                                                                              H. Energy Savings for LLM Service
+                            0.0
+                                      0         2        5          10   20                             0      2       5      10       20        In Figure 22, we evaluate the end-to-end energy savings of
+                                                    Performance Degradation Threshold (%)
+                                                                                                                                              eNPU for a 24-hour production LLM serving trace. The trace
+                                                                                                                                              includes both peak hours (14–20 hours) and off-peak hours.
+Fig. 21. Energy savings with DVFS and power gating (PG). The bars from left
+to right are None (no DVFS or PG), PG-Only, DVFS-Only, and PG+DVFS.                                                                           We employ eNPU-All and DVFS-C using the same DVFS-
+                                                                                                                                              aware request scheduling mechanism and safeguarding rules
+                                                                                                                                              (§III-D). We study Llama3-70B as an example. The insights
+to meet the performance target. In contrast, a less-utilized                                                                                  apply to other models as well.
+component is often off the critical path, so it can be throttled                                                                                 eNPU-All only needs ≈10% SLO slack to achieve max-
+with little impact on end-to-end latency.                                                                                                     imum energy savings. During off-peak hours, DVFS-C and
+MoE expert load imbalance. By default, eNPU selects DVFS                                                                                      eNPU-All achieve 4.8%/9.0% and 20.5%/19.3% energy sav-
+plans based on the worst-case expert load imbalance (§III-D),                                                                                 ings for prefill/decode with no obvious drop in SLO sat-
+which “overprovisions” energy budget if the real token distri-                                                                                isfaction rate. During peak hours, the available SLO slack
+bution is more balanced. In Figure 20, we study different token                                                                               shrinks, so DVFS is applied less aggressively. In eNPU-All,
+distributions by varying the simulated expert capacity factor,                                                                                12%/10% of prefill/decode batches during peak hours use a
+and compare eNPU with an ideal provisioning that perfectly                                                                                    less aggressive DVFS plan (safeguard rule 1 in §III-D), and
+predicts the load imbalance and incurs no SLO violations.                                                                                     only 2.3%/1.1% of prefill/decode batches are locked to the
+When the load is perfectly balanced (expert capacity factor                                                                                   peak clock speed (rule 2). Nevertheless, eNPU-All achieves
+= 1), eNPU will save 4.7% less energy, but it still achieves                                                                                  much higher energy savings than DVFS-C under limited SLO
+18% energy saving over NoDVFS. Regardless of the load                                                                                         slacks (16.4%/16.3% vs. 4.2%/8.2% for prefill/decode).
+imbalance, eNPU always saves more energy than DVFS-C.
+                                                                                                                                                                                            V. D ISCUSSION
+G. Benefits of DVFS + Power Gating                                                                                                            Adapting eNPU for overclocking. eNPU’s DVFS policy
+   Figure 21 quantifies the benefits of combining DVFS and                                                                                    (§III-C) can be adapted to overclock an NPU chip given
+power gating (PG). We compare None (no DVFS or PG),                                                                                           a power budget. The operator-level exploration can cover
+PG-Only, DVFS-Only, and PG+DVFS. We apply the state-                                                                                          overclocking options for each component. Then, the request-
+of-the-art NPU PG solution ReGate [64], which uses the                                                                                        level search can work the same way, starting from the fastest
+compiler to analyze component idleness and orchestrate PG                                                                                     plan and iteratively throttling each component’s frequency
+at instruction level. We first apply eNPU’s DVFS algorithm                                                                                    until the DVFS plan satisfies the power budget.
+to each operator, and then apply ReGate to instrument power                                                                                   Implications of advanced technology nodes. In our pro-
+gating commands based on the VLIW code sequence after                                                                                         totype of eNPU, we use ASAP7 PDK as a reproducible
+DVFS. When the performance degradation threshold is 0, PG-                                                                                    case study, which roughly matches the technology nodes of
+Only outperforms DVFS-only. This is because PG-Only can                                                                                       TPUv4/TPUv5p. As long as the P ∝ V 2 f law continues
+exploit component underutilization by throttling the supply                                                                                   to hold, DVFS will remain an effective technique for future
+voltage to near-zero, yielding more static power reductions                                                                                   nodes. Moreover, as different components scale at different
+than DVFS-Only (which only throttles voltage to 0.45V).                                                                                       paces (e.g., logic scales faster than SRAM) and have different
+However, the unique advantage of DVFS lies in its ability to                                                                                  performance requirements, their V/f and power characteristics
+will remain diverse. eNPU offers a solution to manage such         eNPU addresses the unique HW and SW challenges and
+component diversity and maximize DVFS opportunities.               provides a holistic solution for exploiting component-level
+Prefill/decode disaggregation vs. mixed continuous batch-          DVFS on NPU chips for LLM serving.
+ing. In our evaluation, we employ prefill/decode (P/D)
+                                                                                        VII. C ONCLUSION
+disaggregation following state-of-the-art LLM serving sys-
+tems [44], [69], as these two phases have distinct resource           We identify the DVFS opportunities for LLM serving on
+demands. eNPU can also be integrated with aggregated P/D           NPUs and propose eNPU, which enables component-level
+serving (i.e., mixed continuous batching [4]) in the same way      DVFS on NPUs. eNPU improves the energy efficiency of LLM
+as described in §III-D, as it picks the DVFS plan for each         serving while preserving strict SLO guarantees.
+batch, no matter whether it is a batch of prefill requests or                         ACKNOWLEDGEMENTS
+decode requests. The per-batch energy saving trend would be           We thank the anonymous reviewers for their valuable feed-
+similar to P/D disaggregation, as prefill batches are typically    back. We thank Shaobo Li, Eric Zhou, Yikang Yue, Jeff Zhang,
+still compute-bound and decode batches are memory-bound.           and Anna Li from the Systems Platform and Intelligence Lab
+                    VI. R ELATED W ORK                             (Illinois PlatformX) for proofreading the paper and improving
+                                                                   the presentation of the figures. This work was partially sup-
+DVFS techniques. Prior work explored different DVFS gran-          ported by Google’s TPU Research Cloud (TRC) program and
+ularities and policies. They often treat an entire chip as one     NSF grants CAREER CNS-2144796 and CCF-2107470.
+V/f domain, or partition V/f domains only across replicated,
+homogeneous units such as CPU cores [34] or GPU SM,                                              R EFERENCES
+and core/uncore domains [22], [23], [36]. In contrast, eNPU         [1] “Ieee standard for design and verification of low-power energy-aware
+enables independent DVFS across heterogeneous components                electronic systems,” IEEE Std 1801-2024 (Revision of IEEE Std 1801-
+                                                                        2018), pp. 1–614, 2025.
+within an NPU core. Prior work explores dynamic schemes             [2] “Coral NPU,” https://github.com/google-coral/coralnpu, 2026.
+based on runtime feedback [13], [27], [50], [60]–[62] and           [3] H. A. Abdelhafez, C. Zimmer, S. S. Vazhkudai, and M. Ripeanu,
+static schemes based on offline profiling or compiler anal-             “Ahead: A tool for projecting next-generation hardware enhancements
+                                                                        on gpu-accelerated systems,” in 2019 IEEE International Parallel and
+ysis [25], [49], [63]. They assume one coarse-grained V/f               Distributed Processing Symposium Workshops (IPDPSW), 2019, pp.
+domain or a few homogeneous domains, which cannot directly              583–592.
+apply when we must jointly optimize V/f choices for multiple        [4] A. Agrawal, N. Kedia, A. Panwar, J. Mohan, N. Kwatra, B. Gulavani,
+                                                                        A. Tumanov, and R. Ramjee, “Taming Throughput-Latency tradeoff in
+components and account for their interaction with VLIW                  LLM inference with Sarathi-Serve,” in 18th USENIX Symposium on
+instruction scheduling. eNPU addresses this challenge with a            Operating Systems Design and Implementation (OSDI 24). Santa Clara,
+compiler-driven greedy search.                                          CA: USENIX Association, Jul. 2024, pp. 117–134. [Online]. Available:
+                                                                        https://www.usenix.org/conference/osdi24/presentation/agrawal
+Power management techniques for AI chips. Recent works              [5] A. Alexandrov, M. F. Ionescu, K. E. Schauser, and C. Scheiman,
+have explored both static and dynamic power management                  “Loggp: incorporating long messages into the logp model—one
+for AI chips. PCSTALL [10] uses a program counter-based                 step closer towards a realistic model for parallel computation,” in
+                                                                        Proceedings of the Seventh Annual ACM Symposium on Parallel
+prediction mechanism to configure DVFS on GPUs. The                     Algorithms and Architectures, ser. SPAA ’95. New York, NY, USA:
+Ascend NPU [59] employs a genetic algorithm to search for               Association for Computing Machinery, 1995, p. 95–105. [Online].
+the optimal AI core frequency. eNPU enables component-                  Available: https://doi.org/10.1145/215399.215427
+                                                                    [6] AMD, “Axi high bandwidth memory controller logicore ip product
+level V/f domains on NPUs and addresses the unique HW                   guide (pg276).” [Online]. Available: https://docs.amd.com/r/en-US/
+and SW challenges of exploiting the new DVFS optimization               pg276-axi-hbm
+space. UPTPU [42] power gates MAC units in spatially                [7] J. Ansel, E. Yang, H. He, N. Gimelshein, A. Jain, M. Voznesensky,
+                                                                        B. Bao, P. Bell, D. Berard, E. Burovski, G. Chauhan, A. Chourdia,
+underutilized systolic arrays. ReGate [64] enables compiler-            W. Constable, A. Desmaison, Z. DeVito, E. Ellison, W. Feng, J. Gong,
+directed power gating across all major NPU components.                  M. Gschwind, B. Hirsh, S. Huang, K. Kalambarkar, L. Kirsch, M. Lazos,
+eNPU is complementary to these power gating techniques.                 M. Lezcano, Y. Liang, J. Liang, Y. Lu, C. K. Luk, B. Maher, Y. Pan,
+                                                                        C. Puhrsch, M. Reso, M. Saroufim, M. Y. Siraichi, H. Suk, S. Zhang,
+Power/energy-aware LLM serving. Power/energy efficiency                 M. Suo, P. Tillet, X. Zhao, E. Wang, K. Zhou, R. Zou, X. Wang,
+of LLM serving has become a critical concern. Proposed                  A. Mathews, W. Wen, G. Chanan, P. Wu, and S. Chintala, “Pytorch
+optimizations include request routing techniques that account           2: Faster machine learning through dynamic python bytecode transfor-
+                                                                        mation and graph compilation.” New York, NY, USA: Association for
+for renewable energy [48] or power hotspots across server               Computing Machinery, 2024.
+racks [53]. Many works scale down GPU frequency to exploit          [8] AWS, “Amazon ec2 trn1/trn1n architecture,” nov 2025.
+SLO slack and save energy, using offline profiling [32], [54],          [Online]. Available: https://awsdocs-neuron.readthedocs-hosted.com/en/
+                                                                        latest/about-neuron/arch/neuron-hardware/trn1-arch.html
+online feedback-based control [45], [66], and ILP solvers [48]      [9] O. Basit, Y. Liu, Z. J. Kong, and Y. C. Hu, “Biscale: Energy-efficient
+to find the optimal frequency. They are designed for whole-             disaggregated llm serving via phase-aware placement and dvfs,” arXiv
+chip DVFS on GPUs and cannot directly apply to spatially                preprint arXiv:2602.18755, 2026.
+                                                                   [10] S. Bharadwaj, S. Das, K. Mazumdar, B. M. Beckmann, and
+fine-grained DVFS on NPUs. Prior studies also examine model             S. Kosonocky, “Predict; don’t react for enabling efficient fine-grain dvfs
+placement strategies, such as varying the tensor parallelism            in gpus,” in Proceedings of the 28th ACM International Conference
+degree [51] to enable latency-energy trade-offs [9], [32], [37],        on Architectural Support for Programming Languages and Operating
+                                                                        Systems, Volume 4, ser. ASPLOS ’23. New York, NY, USA:
+[45], [54] or grouping operators by their sensitivity to chip           Association for Computing Machinery, 2024, p. 253–267. [Online].
+frequency [45]. Compared to these system-level optimizations,           Available: https://doi.org/10.1145/3623278.3624756
+[11] T. Chen, T. Moreau, Z. Jiang, L. Zheng, E. Yan, H. Shen, M. Cowan,                Advancing Bandwidth, Efficiency, and Capacity for AI and HPC,”
+     L. Wang, Y. Hu, L. Ceze, C. Guestrin, and A. Krishnamurthy, “TVM:                 https://www.jedec.org/news/pressreleases/jedec%C2%AE-and-industry-
+     An Automated End-to-End Optimizing Compiler for Deep Learning,”                   leaders-collaborate-release-jesd270-4-hbm4-standard-advancing, Apr.
+     in Proceedings of the 13th USENIX Symposium on Operating Systems                  2025.
+     Design and Implementation (OSDI’18), Carlsbad, CA, 2018.                     [31] N. Jouppi, G. Kurian, S. Li, P. Ma, R. Nagarajan, L. Nai, N. Patil,
+[12] ChipVerify, “Introduction to upf,” https://chipverify.com/unified-power-          S. Subramanian, A. Swing, B. Towles, C. Young, X. Zhou, Z. Zhou, and
+     format/introduction-to-upf, 2026, accessed: June 2026.                            D. A. Patterson, “Tpu v4: An optically reconfigurable supercomputer
+[13] K. Choi, R. Soma, and M. Pedram, “Fine-grained dynamic voltage and                for machine learning with hardware support for embeddings,” in
+     frequency scaling for precise energy and performance tradeoff based               Proceedings of the 50th Annual International Symposium on Computer
+     on the ratio of off-chip access to on-chip computation times,” IEEE               Architecture (ISCA’23), Orlando, FL, USA, 2023. [Online]. Available:
+     Transactions on Computer-Aided Design of Integrated Circuits and                  https://doi.org/10.1145/3579371.3589350
+     Systems, vol. 24, no. 1, pp. 18–28, 2005.                                    [32] A. K. Kakolyris, D. Masouros, P. Vavaroutsos, S. Xydis, and D. Soudris,
+[14] L. T. Clark, V. Vashishtha, L. Shifren, A. Gujja, S. Sinha, B. Cline,             “throttll’em: Predictive gpu throttling for energy efficient llm inference
+     C. Ramamurthy, and G. Yeric, “Asap7: A 7-nm finfet predictive process             serving,” in 2025 IEEE International Symposium on High Performance
+     design kit,” Microelectronics Journal, vol. 53, pp. 105–115, 2016.                Computer Architecture (HPCA). IEEE, 2025, pp. 1363–1378.
+     [Online]. Available: https://www.sciencedirect.com/science/article/pii/      [33] S. T. Kim, Y.-C. Shih, K. Mazumdar, R. Jain, J. F. Ryan, C. Tokunaga,
+     S002626921630026X                                                                 C. Augustine, J. P. Kulkarni, K. Ravichandran, J. W. Tschanz, M. M.
+[15] T. Dave, “Clock domain crossing techniques & synchronizers,”                      Khellah, and V. De, “Enabling wide autonomous dvfs in a 22 nm
+     EDN Network, September 2014, accessed: April 3, 2026.                             graphics execution core using a digitally controlled fully integrated
+     [Online]. Available: https://www.edn.com/synchronizer-techniques-for-             voltage regulator,” IEEE Journal of Solid-State Circuits, vol. 51, no. 1,
+     multi-clock-domain-socs-fpgas/                                                    pp. 18–30, 2016.
+[16] DeepSeek-AI, “Deepseek-v3 technical report,” 2025. [Online].                 [34] W. Kim, M. S. Gupta, G.-Y. Wei, and D. Brooks, “System level analysis
+     Available: https://arxiv.org/abs/2412.19437                                       of fast, per-core dvfs using on-chip switching regulators,” in 2008
+[17] DeepSeek-AI, “Deepseek-v4: Towards highly efficient million-token                 IEEE 14th International Symposium on High Performance Computer
+     context intelligence,” Technical report and model card, 2026, accessed:           Architecture, 2008, pp. 123–134.
+     Jun 2026. [Online]. Available: https://huggingface.co/deepseek-ai/           [35] W. Kwon, Z. Li, S. Zhuang, Y. Sheng, L. Zheng, C. H. Yu, J. Gonzalez,
+     DeepSeek-V4-Pro                                                                   H. Zhang, and I. Stoica, “Efficient memory management for large
+[18] A.     Dhamba       and     A.     V.    Kulkarni,    “Design      consid-        language model serving with pagedattention,” in Proceedings of the
+     erations     for   high     bandwidth     memory      controller.”   [On-         29th Symposium on Operating Systems Principles, ser. SOSP ’23.
+     line]. Available: https://www.design-reuse.com/articles/41186/design-             New York, NY, USA: Association for Computing Machinery, 2023, p.
+     considerations-for-high-bandwidth-memory-controller.html                          611–626. [Online]. Available: https://doi.org/10.1145/3600006.3613165
+[19] S. Eyerman and L. Eeckhout, “Fine-grained dvfs using on-chip                 [36] J. Leng, T. Hetherington, A. ElTantawy, S. Gilani, N. S. Kim, T. M.
+     regulators,” ACM Trans. Archit. Code Optim., vol. 8, no. 1, Feb. 2011.            Aamodt, and V. J. Reddi, “Gpuwattch: enabling energy optimizations in
+     [Online]. Available: https://doi.org/10.1145/1952998.1952999                      gpgpus,” in Proceedings of the 40th Annual International Symposium
+[20] Google, “XLA: Optimizing Compiler for Machine Learning,” 2023.                    on Computer Architecture, ser. ISCA ’13. New York, NY, USA:
+     [Online]. Available: https://www.tensorflow.org/xla                               Association for Computing Machinery, 2013, p. 487–498. [Online].
+[21] Google Cloud, “Tpu 8t and tpu 8i technical deep dive,”                            Available: https://doi.org/10.1145/2485922.2485964
+     Google Cloud Blog, Apr. 2026, accessed: Jun 2026. [Online].                  [37] Y. Li, Z. Hu, E. Choukse, R. Fonseca, G. E. Suh, and U. Gupta,
+     Available: https://cloud.google.com/blog/products/compute/tpu-8t-and-             “Ecoserve: Designing carbon-aware ai inference systems,” arXiv preprint
+     tpu-8i-technical-deep-dive                                                        arXiv:2502.05043, 2025.
+[22] J. Guerreiro, A. Ilic, N. Roma, and P. Tomas, “Gpgpu power modeling          [38] Llama Team, “The llama 3 herd of models,” 2024. [Online]. Available:
+     for multi-domain voltage-frequency scaling,” in 2018 IEEE International           https://arxiv.org/abs/2407.21783
+     Symposium on High Performance Computer Architecture (HPCA), 2018,            [39] I. Miro Panades and A. Greiner, “Bi-synchronous fifo for synchronous
+     pp. 789–800.                                                                      circuit communication well suited for network-on-chip in gals ar-
+[23] D. Hackenberg, R. Schöne, T. Ilsche, D. Molka, J. Schuchart, and                 chitectures,” in First International Symposium on Networks-on-Chip
+     R. Geyer, “An energy efficiency feature survey of the intel haswell               (NOCS’07), 2007, pp. 83–94.
+     processor,” in Proceedings of the 2015 IEEE International Parallel           [40] T. Norrie, N. Patil, D. H. Yoon, G. Kurian, S. Li, J. Laudon, C. Young,
+     and Distributed Processing Symposium Workshop, ser. IPDPSW ’15.                   N. Jouppi, and D. Patterson, “The design process for google’s training
+     USA: IEEE Computer Society, 2015, p. 896–904. [Online]. Available:                chips: Tpuv2 and tpuv3,” IEEE Micro, vol. 41, no. 2, pp. 56–63, 2021.
+     https://doi.org/10.1109/IPDPSW.2015.70                                       [41] NVIDIA Corporation, “Nvidia a100 tensor core gpu,” https://www.
+[24] S. He, W. Cai, J. Huang, and A. Li, “Capacity-aware inference:                    nvidia.com/en-us/data-center/a100/, accessed: June 2026.
+     Mitigating the straggler effect in mixture of experts,” 2026. [Online].      [42] P. Pandey, N. D. Gundi, K. Chakraborty, and S. Roy, “Uptpu: Improving
+     Available: https://arxiv.org/abs/2503.05066                                       energy efficiency of a tensor processing unit through underutilization
+[25] C.-H. Hsu and U. Kremer, “The design, implementation, and evaluation              based power-gating,” in 2021 58th ACM/IEEE Design Automation
+     of a compiler algorithm for cpu energy reduction,” SIGPLAN                        Conference (DAC), 2021, pp. 325–330.
+     Not., vol. 38, no. 5, p. 38–48, May 2003. [Online]. Available:               [43] P. Patel, E. Choukse, C. Zhang, Í. Goiri, B. Warrier, N. Mahalingam,
+     https://doi.org/10.1145/780822.781137                                             and R. Bianchini, “Polca: Power oversubscription in llm cloud
+[26] International Energy Agency, “Energy and ai,” International Energy                providers,” 2023. [Online]. Available: https://arxiv.org/abs/2308.12908
+     Agency, Paris, Tech. Rep., Apr. 2025. [Online]. Available: https:            [44] P. Patel, E. Choukse, C. Zhang, A. Shah, Í. Goiri, S. Maleki, and
+     //www.iea.org/reports/energy-and-ai                                               R. Bianchini, “Splitwise: Efficient generative llm inference using phase
+[27] C. Isci, G. Contreras, and M. Martonosi, “Live, runtime phase                     splitting,” in 2024 ACM/IEEE 51st Annual International Symposium on
+     monitoring and prediction on real systems with application to dynamic             Computer Architecture (ISCA), 2024, pp. 118–132.
+     power management,” in Proceedings of the 39th Annual IEEE/ACM                [45] H. Qiu, W. Mao, A. Patke, S. Cui, S. Jha, C. Wang, H. Franke, Z. Kalbar-
+     International Symposium on Microarchitecture, ser. MICRO 39. USA:                 czyk, T. Başar, and R. K. Iyer, “Power-aware deep learning model
+     IEEE Computer Society, 2006, p. 359–370. [Online]. Available:                     serving with µ-Serve,” in 2024 USENIX Annual Technical Conference
+     https://doi.org/10.1109/MICRO.2006.30                                             (USENIX ATC 24), 2024, pp. 75–93.
+[28] B. Jamadi, M. S. Darban, and J. S. Walling, “Analysis of edge                [46] Qwen Team, “Qwen3-next-80b-a3b-thinking,” Hugging Face model
+     mismatch and output power degradation in cascoded class-d power                   card, 2025, accessed: Jun 2026. [Online]. Available: https://huggingface.
+     amplifiers using dual-range voltage level shifters,” 2026. [Online].              co/Qwen/Qwen3-Next-80B-A3B-Thinking
+     Available: https://arxiv.org/abs/2602.09820                                  [47] Rambus, “Hbm3e / hbm3 controller ip.” [Online]. Available: https:
+[29] JEDEC, “High bandwidth memory (hbm) dram,” 2026. [Online].                        //www.rambus.com/interface-ip/hbm/hbm3-controller/
+     Available: https://www.jedec.org/standards-documents/docs/jesd235a           [48] T. R. Reddy, R. Gandhi, A. Parayil, C. Zhang, M. Shepperd, L. Yu,
+[30] JEDEC Solid State Technology Association, “JEDEC and Industry                     J. Mohan, S. Iyengar, S. Kalyanaraman, D. Bhattacherjee et al., “Ai
+     Leaders Collaborate to Release JESD270-4 HBM4 Standard:                           greenferencing: Routing ai inferencing to green modular data centers
+                                                                                       with heron,” arXiv preprint arXiv:2505.09989, 2025.
+[49] H. Saputra, M. Kandemir, N. Vijaykrishnan, M. J. Irwin, J. S. Hu,                 Association, Nov. 1994. [Online]. Available: https://www.usenix.org/
+     C.-H. Hsu, and U. Kremer, “Energy-conscious compilation based on                  conference/osdi-94/scheduling-reduced-cpu-energy
+     voltage scaling,” in Proceedings of the Joint Conference on Languages,       [61] Q. Wu, P. Juang, M. Martonosi, and D. W. Clark, “Formal online
+     Compilers and Tools for Embedded Systems: Software and Compilers                  methods for voltage/frequency control in multiple clock domain
+     for Embedded Systems, ser. LCTES/SCOPES ’02. New York, NY,                        microprocessors,” in Proceedings of the 11th International Conference
+     USA: Association for Computing Machinery, 2002, p. 2–11. [Online].                on Architectural Support for Programming Languages and Operating
+     Available: https://doi.org/10.1145/513829.513832                                  Systems, ser. ASPLOS XI. New York, NY, USA: Association
+[50] G. Semeraro, G. Magklis, R. Balasubramonian, D. Albonesi,                         for Computing Machinery, 2004, p. 248–259. [Online]. Available:
+     S. Dwarkadas, and M. Scott, “Energy-efficient processor design using              https://doi.org/10.1145/1024393.1024423
+     multiple clock domains with dynamic voltage and frequency scaling,”          [62] Q. Wu, M. Martonosi, D. W. Clark, V. J. Reddi, D. Connors,
+     in Proceedings Eighth International Symposium on High Performance                 Y. Wu, J. Lee, and D. Brooks, “A dynamic compilation
+     Computer Architecture, 2002, pp. 29–40.                                           framework for controlling microprocessor energy and performance,”
+[51] M. Shoeybi, M. Patwary, R. Puri, P. LeGresley, J. Casper, and B. Catan-           in Proceedings of the 38th Annual IEEE/ACM International
+     zaro, “Megatron-lm: Training multi-billion parameter language models              Symposium on Microarchitecture, ser. MICRO 38.                     USA:
+     using model parallelism,” arXiv preprint arXiv:1909.08053, 2019.                  IEEE Computer Society, 2005, p. 271–282. [Online]. Available:
+[52] A. Singh, J. Ong, A. Agarwal, G. Anderson, A. Armistead, R. Bannon,               https://doi.org/10.1109/MICRO.2005.7
+     S. Boving, G. Desai, B. Felderman, P. Germano, A. Kanagala, J. Provost,      [63] F. Xie, M. Martonosi, and S. Malik, “Compile-time dynamic voltage
+     J. Simmons, E. Tanda, J. Wanderer, U. Hölzle, S. Stuart, and A. Vahdat,          scaling settings: opportunities and limits,” in Proceedings of the ACM
+     “Jupiter rising: A decade of clos topologies and centralized control in           SIGPLAN 2003 Conference on Programming Language Design and
+     google’s datacenter network,” in Sigcomm ’15, 2015.                               Implementation, ser. PLDI ’03. New York, NY, USA: Association
+[53] J. Stojkovic, C. Zhang, Í. Goiri, E. Choukse, H. Qiu, R. Fonseca, J. Tor-        for Computing Machinery, 2003, p. 49–62. [Online]. Available:
+     rellas, and R. Bianchini, “Tapas: Thermal-and power-aware scheduling              https://doi.org/10.1145/781131.781138
+     for llm inference in cloud platforms,” in Proceedings of the 30th ACM        [64] Y. Xue and J. Huang, “Regate: Enabling power gating in neural
+     International Conference on Architectural Support for Programming                 processing units,” in Proceedings of the 58th IEEE/ACM International
+     Languages and Operating Systems, Volume 2, 2025, pp. 1266–1281.                   Symposium on Microarchitecture, ser. MICRO ’25. New York, NY,
+[54] J. Stojkovic, C. Zhang, I. Goiri, J. Torrellas, and E. Choukse,                   USA: Association for Computing Machinery, 2025, p. 1160–1177.
+     “DynamoLLM: Designing LLM Inference Clusters for Performance                      [Online]. Available: https://doi.org/10.1145/3725843.3756038
+     and Energy Efficiency,” in 2025 IEEE International Symposium on High         [65] S. Yang, J. Kautz, and A. Hatamizadeh, “Gated delta networks:
+     Performance Computer Architecture (HPCA). Los Alamitos, CA, USA:                  Improving mamba2 with delta rule,” in International Conference
+     IEEE Computer Society, Mar. 2025, pp. 1348–1362. [Online]. Available:             on Learning Representations, 2025. [Online]. Available: https:
+     https://doi.ieeecomputersociety.org/10.1109/HPCA61900.2025.00102                  //arxiv.org/abs/2412.06464
+[55] T. Tang, S. Li, L. Nai, N. Jouppi, and Y. Xie, “Neurometer: An               [66] J. Yu, A. Taneja, J. Lin, and M. Zhang, “Voltanallm: Feedback-driven
+     integrated power, area, and timing modeling framework for machine                 frequency control and state-space routing for energy-efficient llm serv-
+     learning accelerators industry track paper,” in 2021 IEEE International           ing,” arXiv preprint arXiv:2509.04827, 2025.
+     Symposium on High-Performance Computer Architecture (HPCA), 2021,            [67] M. Zelikson, K. Luria, L. Gil, Y. Brown, V. Goldenbeg, D. Kasif,
+     pp. 841–853.                                                                      E. Hlees, and A. Vinichuk, “14.3 a digital low-dropout (ldo) linear
+[56] The JAX Authors, “Jax: High performance array computing.” [Online].               regulator with adaptive transfer function featuring 125a/mm2 power
+     Available: https://docs.jax.dev/en/latest/                                        density and autonomous bypass mode,” in 2023 IEEE International
+[57] P. C. Toulme, “From jax to vliw: Tracing a computation through the tpu            Solid-State Circuits Conference (ISSCC), 2023, pp. 230–232.
+     compiler stack,” https://patricktoulme.substack.com/p/from-jax-to-vliw-      [68] L. Zheng, L. Yin, Z. Xie, C. Sun, J. Huang, C. H. Yu, S. Cao,
+     tracing-a-computation, Dec. 2025.                                                 C. Kozyrakis, I. Stoica, J. E. Gonzalez, C. Barrett, and Y. Sheng,
+[58] A. Vahdat and M. Lohmeyer, “Enabling next-generation ai                           “Sglang: efficient execution of structured language model programs,” in
+     workloads: Announcing tpu v5p and ai hypercomputer,”                              Proceedings of the 38th International Conference on Neural Information
+     https://cloud.google.com/blog/products/ai-machine-learning/                       Processing Systems, ser. NIPS ’24.        Red Hook, NY, USA: Curran
+     introducing-cloud-tpu-v5p-and-ai-hypercomputer, 2023.                             Associates Inc., 2024.
+[59] Z. Wang, Y. Zhang, F. Wei, B. Wang, Y. Liu, Z. Hu, J. Zhang,                 [69] Y. Zhong, S. Liu, J. Chen, J. Hu, Y. Zhu, X. Liu, X. Jin, and H. Zhang,
+     X. Xu, J. He, X. Wang, W. Dou, G. Chen, and C. Tian, “Using                       “Distserve: disaggregating prefill and decoding for goodput-optimized
+     analytical performance/power model and fine-grained dvfs to enhance               large language model serving,” in Proceedings of the 18th USENIX
+     ai accelerator energy efficiency,” in Proceedings of the 30th ACM                 Conference on Operating Systems Design and Implementation, ser.
+     International Conference on Architectural Support for Programming                 OSDI’24. USA: USENIX Association, 2024.
+     Languages and Operating Systems, Volume 1, ser. ASPLOS ’25.                  [70] Y. Zu, A. Ghaffarkhah, H.-V. Dang, B. Towles, S. Hand, S. Huda,
+     New York, NY, USA: Association for Computing Machinery, 2025,                     A. Bello, A. Kolbasov, A. Rezaei, D. Du, S. Lacy, H. Wang, A. Wisner,
+     p. 1118–1132. [Online]. Available: https://doi.org/10.1145/3669940.               C. Lewis, and H. Bahini, “Resiliency at scale: Managing Google’s
+     3707231                                                                           TPUv4 machine learning supercomputer,” in 21st USENIX Symposium
+[60] M. Weiser, B. Welch, A. Demers, and S. Shenker, “Scheduling for                   on Networked Systems Design and Implementation (NSDI 24). Santa
+     reduced CPU energy,” in First Symposium on Operating Systems                      Clara, CA: USENIX Association, Apr. 2024, pp. 761–774. [Online].
+     Design and Implementation (OSDI 94). Monterey, CA: USENIX                         Available: https://www.usenix.org/conference/nsdi24/presentation/zu
+                              A PPENDIX                                         2) Retrieve the supplementary DVFS lookup cache and the
+    A. Abstract                                                                    input trace file:
+      This artifact contains the NPU simulator used to produce the                1   SUPPLEMENTARY_DIR=/tmp/micro26ae_supplementary_files
+                                                                                  2   git clone --depth 1 \
+    major motivation study (§II-C) and evaluation results (§IV)                   3     https://github.com/XZman/micro26ae_supplementary_files.git
+    in our paper. The simulator is based on the open-source                                  \
+                                                                                  4     "$SUPPLEMENTARY_DIR"
+    NeuSim codebase (https://github.com/platformxlab/NeuSim).                     5   (cd "$SUPPLEMENTARY_DIR" && sha256sum -c SHA256SUMS)
+    Our artifact provides automated scripts, input traces, and                    6
+                                                                                  7   unzip -q -o \
+    necessary instructions to reproduce these figures. The artifact               8     "$SUPPLEMENTARY_DIR/AzureLLMInferenceTrace_code_1day.zip"
+    can be executed on any x86 machine.                                                      \
+                                                                                  9     -d artifact_eval/micro26/data/azure
+    B. Artifact check-list (meta-information)                                    10   unzip -q -o \
+                                                                                 11     "$SUPPLEMENTARY_DIR/dvfs_lookup_dvfsc.zip" \
+      • Data set: https://github.com/Azure/AzurePublicDataset                    12     -d artifact_eval/micro26/data
+      • Run-time environment: Ubuntu 24.04, Python 3.12.                         13   unzip -q -o \
+      • Hardware: Any x86 machine. We recommend at least 24 CPU                  14     "$SUPPLEMENTARY_DIR/dvfs_lookup_enpu_all.zip" \
+                                                                                 15     -d artifact_eval/micro26/data
+        cores and 64 GB memory.
+      • Output: Simulator output statistics and plots.
+      • How much disk space required (approximately)?: 20 GB.                   3) Test the installation and verify hash of supplementary
+      • How much time is needed to prepare workflow (approxi-                      files:
+        mately)?: ≤10 minutes.
+      • How much time is needed to complete experiments (approx-                  1         python -c ’import neusim;
+        imately)?: 12 hours with 24 CPU cores and 64 GB memory.                                  print(neusim.__version__)’
+                                                                                  2         ./artifact_eval/micro26/run_all.sh --list
+      • Publicly available?: https://github.com/platformxlab/NeuSim/              3         sha256sum -c
+        tree/micro26ae enpu                                                                      artifact_eval/micro26/data/SHA256SUMS
+      • Code licenses (if publicly available)?: Apache 2.0.
+      • Archived (provide DOI)?:        https://doi.org/10.5281/zenodo.               These three commands should report NeuSim version
+        21542470
+                                                                                      0.1.0, list 11 ready chip-level figures, and validate all
+    C. Description                                                                    three extracted inputs. See micro26ae.md for an op-
+      1) How to access: The source code and traces can be                             tional 1–3 minute smoke test.
+    downloaded from Zenodo at https://doi.org/10.5281/zenodo.
+                                                                               E. Experiment workflow
+    21542470. For the latest version, we recommend visiting the
+    micro26ae_enpu branch of the NeuSim GitHub repository:                       Please see micro26ae.md for detailed instructions of the
+                                                                               experiment workflow. We summarize the key steps below.
+       https://github.com/platformxlab/NeuSim/tree/micro26ae enpu.
+                                                                               Request-level experiments. The following command repro-
+       2) Hardware dependencies: The artifact can be executed on               duces Figures 2, 3, 4, 11–13, 16–18, 20, and 21. It takes
+    any x86 machine. We recommend at least 24 physical CPU                     approximately 6–8 hours on a 24-core machine.
+    cores, 32 GiB of memory (64 GiB preferred), and 20 GiB of 1                   CHIP_OUT=artifact_eval/micro26/reproduced/chip
+    free disk space.                                                2             ./artifact_eval/micro26/run_all.sh \
+       3) Software dependencies: The artifact needs a Linux en- 3                  --results-dir "$CHIP_OUT" \
+                                                                    4              --output-dir "$CHIP_OUT" \
+    vironment (preferably Ubuntu 24.04 or newer), uses pip to 5                    --jobs 24 --trace-workers 4 \
+    manage software dependencies, and requires Python ≥3.12. 6                     --group-trace-workers standard_sweep=8 \
+                                                                    7              --group-trace-workers domain_count=8 \
+       4) Data sets: The artifact uses a truncated 1-day trace from 8              --group-trace-workers temporal_granularity=8 \
+    the AzurePublicDataset [54]. The truncated trace is supplied 9                 --group-trace-workers fixed_sequence_sweep=24 \
+                                                                   10              --group-trace-workers expert_imbalance=1 \
+    with this artifact.                                            11              --group-trace-workers power_gating=2 \
+                                                                          12       --allow-current-ideal --resume
+    D. Installation
+       To retrieve the artifact, clone the repository and switch to            LLM service-level experiments. The following command
+    the micro26ae_enpu branch:                                                 reproduces Figures 5 and 22 by replaying the supplied one-day
+1      git clone https://github.com/platformxlab/NeuSim.git                    trace. It takes approximately 4 hours.
+2      cd NeuSim
+3      git checkout micro26ae_enpu                                         1   FLEET_OUT=artifact_eval/micro26/reproduced/fleet
+                                                                           2   ./artifact_eval/micro26/run_fleet.sh \
+                                                                           3     --output-dir "$FLEET_OUT" \
+       We strongly recommend following the micro26ae.md 4                        --resume
+    for detailed instructions on installing the artifact and running
+    experiments. We list the key steps below. Run all commands          The --resume option validates and reuses completed
+    from the NeuSim repository root:                                 stages. Detailed commands, including lookup-cache regenera-
+      1) Install the NeuSim package and dependencies:                tion, are provided in micro26ae.md.
+       1       conda create --name neusim-dvfs-ae python=3.12.2
+       2       conda activate neusim-dvfs-ae
+       3       python -m pip install -e .
+       4       export PYTHON=python
+F. Evaluation and expected results                             G. Experiment customization
+  Successful execution produces the following review reports       The request-level (chip-level) simulation supports selecting
+and figures:                                                   figure subsets; changing models, phases, sequence lengths,
+  • Request-level report: artifact_eval/micro26/               NPU chip counts and DP/TP/PP/EP configurations; adjusting
+     reproduced/chip/FIGURE_REVIEW.md.                         performance-degradation thresholds, MoE expert imbalance,
+  • Request-level PDFs: artifact_eval/micro26/                 DVFS domain/temporal granularity, and power gating; and
+     reproduced/chip/figures/.                                 modifying hardware V/f and power curves.
+  • LLM      service-level   report:    artifact_eval/             The LLM service-level (fleet-level) simulation supports
+     micro26/reproduced/fleet/FIGURE_                          custom CSV traces, custom SLO targets, and custom pre-
+     REVIEW.md.                                                fill/decode fleet sizes and NPU instance configurations. These
+  • LLM service-level PDF (Figure 5): artifact_eval/           require re-generating a fresh DVFS lookup cache. Please see
+     micro26/reproduced/fleet/figure05/                        more details in micro26ae.md.
+     figures/figure_05_slo_slack.pdf.                          H. Methodology
+  • LLM service-level PDF (Figure 22): artifact_eval/
+     micro26/reproduced/fleet/figure22/                          Submission, reviewing and badging methodology:
+     figures/figure_22_fleetsim_dvfs_                            • https://www.acm.org/publications/policies/artifact-
+
+     timeseries.pdf.                                               review-and-badging-current
+                                                                 • https://cTuning.org/ae
+

@@ -1,0 +1,151 @@
+\documentclass[letterpaper,10pt]{article}
+
+% ---------------------------
+% Packages
+% ---------------------------
+\usepackage[margin=0.75in]{geometry}
+\usepackage{fontspec}
+\usepackage{amsmath, amsfonts, amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{hyperref}
+\usepackage{cleveref}
+\usepackage{multicol}
+\usepackage{multirow}
+\usepackage{siunitx}
+\usepackage{microtype}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{xcolor}
+
+% ---------------------------
+% Font setup (Linux Libertine)
+% ---------------------------
+\fontfamily{ltmnew}{} \selectfont
+
+% ---------------------------
+% Header/footer
+% ---------------------------
+\pagestyle{plain}
+\setlength{\parskip}{1ex plus 0.5ex minus 0.2ex}
+\renewcommand{\thefootnote}{\arabic{footnote}}
+
+% ---------------------------
+% Custom section formatting
+% ---------------------------
+\sectionfont{\bfseries\large}
+\subsectionfont{\bfseries\large}
+\subsubsectionfont{\bfseries\itshape}
+
+% ---------------------------
+% Hyperref setup
+% ---------------------------
+\hypersetup{
+    colorlinks=false,
+    pdfborder={0 0 0},
+    pdfauthor={Shwet Anand},
+    pdftitle={Energy-Efficient LLM Serving: Gap-Filling Design with Quality-Constrained Routing and Memory-Locality Scheduling}
+}
+
+% ---------------------------
+\begin{document}
+
+% ---------------------------
+% Title page
+% -------------------------%
+\begin{center}
+    {\LARGE \bfseries Energy-Efficient LLM Serving:}\\[0.5em]
+    {\LARGE \bfseries Gap-Filling Design with Quality-Constrained Routing}\\[0.5em]
+    {\LARGE \bfseries and Memory-Locality Scheduling}\\[1.5em]
+
+    {\large Shwet Anand}\\[0.5em]
+    {\small Lovely Professional University}\\[0.3em]
+
+    {\large \today}\\[2em]
+
+    {\large \textit{Technical Report} \#DA-2026-01}\\[0.5em]
+\end{center}
+
+\begin{multicols}{2}
+\noindent
+\textbf{Document type:} Research paper draft (format-in-progress)\\
+\textbf{Location:} /Users/shwet/Device-A/research/energy-efficient-ai/paper/\\
+\textbf{Status:} Draft (final real-inference sample completed for Big Pickle 500; physics/math + proxy/sim + real samples; not physically validated)\\
+\textbf{Date:} 2026-12-06\\
+\textbf{Primary Model:} opencode/big-pickle (single local model)\\
+\textbf{Energy Model:} Proxy: P_{\text{idle}}\cdot\text{latency} + \text{token terms}\\
+\textbf{Hardware Validation:} Not performed (no NVML/DCGM on this M3)
+
+\vspace{1em}
+\noindent
+\textbf{Keywords:} Distributed Systems, Large Language Models, Energy Efficiency, Model Routing, Memory-Distance Scheduling, Quality Constraints, Serverless, GPU Sharing, DVFS, Look-Up Table Optimization
+\end{multicols}
+
+\clearpage
+
+% ---------------------------
+% Abstract
+% -------------------------
+\begin{abstract}
+Large Language Model (LLM) serving energy consumption has become a central sustainability and cost problem. Existing LLM orchestration and serving methods often use proxy cost metrics, popularity-based selection, or Pareto heuristics, but they do not jointly enforce a calibrated quality threshold while minimizing end-to-end energy per correct answer. Separately, serving systems optimize latency/throughput or KV hit rate, but not a unified memory-distance-first energy objective.
+
+This document proposes two gap-filling contributions:
+
+1. \textbf{J-ROUTE}: Quality-constrained end-to-end energy routing. Objective: minimize $\mathbb{E}[J_{\text{total}}(x, a) \mid x]$ subject to $P(C(x, a) = 1 \mid x) \geq \tau$.
+
+2. \textbf{MDB-Sched}: Memory-distance-first scheduling. Objective: minimize expected bytes moved on high-cost memory paths subject to SLO constraints.
+
+We validate the math via exhaustive simulation/proxy runs, cross-check 10,000 questions against 71 corpus items, and collect real inference samples. This document is a design/implementation research draft; final publication quality requires full hardware-validated measurements.
+
+\noindent \textbf{Keywords:} Distributed Systems, Large Language Models, Energy Efficiency, Model Routing, Memory-Distance Scheduling, Quality Constraints
+\end{abstract}
+
+\clearpage
+
+% ---------------------------
+% Main content
+% -------------------------
+\section*{}
+
+% --- 1. Introduction ---
+\input{sections/01_introduction.tex}
+
+% --- 2. Related Work ---
+\input{sections/02_background.tex}
+
+% --- 3. Related Work ---
+\input{sections/03_related_work.tex}
+
+% --- 4. Problem Formulation ---
+\input{sections/04_problem_formulation.tex}
+
+% --- 5. Proposed System Architecture ---
+\input{sections/05_architecture.tex}
+
+% --- 6. Mathematical Model and Algorithm ---
+\input{sections/06_math_model.tex}
+
+% --- 7. Implementation ---
+\input{sections/07_implementation.tex}
+
+% --- 8. Experimental Results and Analysis ---
+\input{sections/08_experiments.tex}
+
+% --- 9. Discussion ---
+\input{sections/09_discussion.tex}
+
+% --- 10. Conclusion ---
+\input{sections/10_conclusion.tex}
+
+% ---------------------------
+% References
+% -------------------------
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}

@@ -1,0 +1,55 @@
+% -------------------------------------------------
+% Section: Limitations and Future Work
+% -------------------------------------------------
+\section{Limations and Future Work}
+
+% --- Limitations ---
+\subsection{Limitations}
+
+The following real limitations should be acknowledged:
+
+\begin{enumerate}
+  \item \textbf{No hardware-validated energy measurements on Device-A platform:} Device-A uses a MacBook Air M3 8GB, which does not have NVIDIA/NVML/DCGM/HBM counters. Energy values are proxy: $E_{\text{proxy}} = P_{\text{idle}} \cdot \text{latency} + \text{token terms}$, not hardware-measured joules. Hardware-validated measurements require an NVIDIA GPU server with DCGM/HBM counters.
+  
+  \item \textbf{Single-model local execution:} Only one local model (opencode/big-pickle) is available on the Device-A M3. The research assumes a heterogeneous candidate pool $\mathcal{A} = \{1,\dots,K\}$ but experimental validation on this specific platform uses a single model. Multi-model evaluation requires NVIDIA GPUs.
+  
+  \item \textbf{Proxy energy model, not physical joules:} The energy model is a proxy that combines $P_{\text{idle}} \cdot \text{latency}$ with token-level terms. It does not capture true hardware power consumption (Joules) as would be measured by NVML at 200ms intervals. The proxy model is sufficient for relative comparisons (baseline vs. Festina) but not for absolute energy claims.
+  
+  \item \textbf{One routing decision per question (single-turn):} The formulation assumes one routing action $a$ per query $x$; no multi-turn or interactive routing where correctness depends on prior actions. Extension to multi-turn would require defining correctness over dialogue trajectories.
+  
+  \item \textbf{Benchmark-specific correctness evaluator:} Correctness is determined by benchmark-specific evaluators $g_{b(i)}$, not a universal correctness model. Different benchmarks may have different evaluation criteria, limiting generalization.
+  
+  \item \textbf{Workload range limited to 256--8192 tokens:} The profiling grid and SLO constraints cover input/output lengths within 256--8192 tokens. Queries exceeding 8192 tokens are excluded from evaluation.
+  
+  \item \textbf{No live model calls at evaluation time:} All energy and correctness data are from precomputed profiles and offline look-up tables. No live model execution is performed during evaluation. Live deployment would have additional overhead not captured in the model.
+  
+  \item \textbf{MPS SM partitioning limits:} Multi-Process Service (MPS) on NVIDIA GPUs supports SM partitioning from 10\% to 100\% with stride 10\$. Finer-grained SM partitioning is not available, which limits the optimization granularity.
+  
+  \item \textbf{Static quality threshold $\tau$:} The quality threshold $\tau$ is calibrated as a risk-controlled value but is not a perfect per-request guarantee. In edge cases, the actual correctness probability may fall below $\tau$, especially for out-of-distribution queries.
+\end{enumerate}
+
+% --- Future work ---
+\subsection{Future Work}
+
+The following realistic extensions follow logically from the identified limitations:
+
+\begin{enumerate}
+  \item \textbf{Hardware-validated energy measurements:} Future work should validate the J-ROUTE and MDB-Sched frameworks on NVIDIA GPU servers with NVML/DCGM/HBM counters, collecting true hardware-measured joules per correct answer. This would replace the proxy energy model with physical measurements.
+  
+  \item \textbf{Multi-model evaluation:} Extend experiments to a heterogeneous candidate pool of LLMs (3B through 70B parameters) on multi-GPU servers. Evaluate routing/scheduling across model size diversity, not just single-model proxy runs.
+  
+  \item \textbf{Multi-turn routing:} Extend the J-ROUTE formulation to multi-turn/Dialogue LLM serving, where correctness depends on the trajectory of actions across turns. Define $P(C_{\text{trajectory}}=1 \mid x_{1:T}, a_{1:T}) \geq \tau$ and develop appropriate routing policies.
+  
+  \item \textbf{Finer-grained SM partitioning:} Explore MPS or MIG configurations with SM partitioning at finer granularity than 10\%. Potentially combine with NVIDIA Multi-Instance GPU (MIG) for physical isolation, though MIG offers only 5 fixed partition sizes (1, 2, 3, 4, or 7 GPCs) with too little memory for LLMs.
+  
+  \item \textbf{Adaptive quality threshold:} Replace the static $\tau$ with an adaptive threshold that varies based on query difficulty, domain, or confidence from the correctness evaluator. $p_{\text{cal}}(C=1 \mid x,a) \geq \tau(x)$ where $\tau$ is query-dependent.
+  
+  \item \textbf{Disaggregated setup evaluation:} Evaluate J-ROUTE and MDB-Sched in prefill-decode disaggregated (PD-D) architecture, where prefill and decode phases are on separate GPUs. Compare energy/SLO tradeoffs between PD-aggregated (colocated) and PD-disaggregated setups. PD-D yields additional 7\% energy saving over PD-A but with $\sim$1.5\% SLO degradation due to KV cache transmission overhead.
+  
+  \item \textbf{HBM frequency scaling:} If vendors provide HBM frequency adjustment capability, the Festina+ upper bound of 48\% additional energy savings (beyond the 56\% from core J-ROUTE/MDB-Sched) could be realized. The energy-aware workload consolidation and migration mechanisms would need to incorporate HBM frequency as a control knob.
+  
+  \item \textbf{Online correctness prediction:} Develop online predictors for $P(C=1 \mid x,a)$ that do not require full answer generation for calibration. Use early-exit predictors, embedding-based correctness estimators, or lightweight verifiers to compute the calibrated quality threshold without generating the full answer.
+\end{enumerate}
+
+% --- Connection to limitations ---
+\clearpage

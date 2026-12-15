@@ -1,0 +1,73 @@
+{
+  "generated_at": "2026-12-06T02:19:38",
+  "what": "MDB-Sched mathematical/proxy PnC simulation",
+  "parameter_sets": {
+    "model_weights_bytes": {
+      "M1": 2000000000,
+      "M2": 7000000000
+    },
+    "request_grid": {
+      "model_ids": [
+        "M1",
+        "M2"
+      ],
+      "prefix_tokens": [
+        0,
+        256,
+        1024
+      ],
+      "kv_needed_tokens": [
+        256,
+        1024
+      ],
+      "output_tokens": [
+        64,
+        256
+      ],
+      "slo_tight": [
+        true,
+        false
+      ]
+    },
+    "placement_states": [
+      "gpu_hot_same_model_prefix",
+      "gpu_hot_same_model_noprefix",
+      "gpu_warm_other_model_prefix",
+      "gpu_cold_noprefix",
+      "gpu_hot_but_memory_pressure"
+    ],
+    "b_per_kv_token": [
+      128,
+      256
+    ],
+    "e_hbm_j_per_byte": [
+      1e-11,
+      5e-11
+    ],
+    "static_power_w": [
+      50,
+      150
+    ],
+    "spill_penalty_bytes": [
+      0,
+      50000000
+    ]
+  },
+  "counts": {
+    "total_cases": 768,
+    "feasible_cases": 768,
+    "fallback_no_feasible": 0,
+    "violations": 0,
+    "feasible_with_bytes_saved_vs_cold": 768,
+    "feasible_with_proxy_energy_saved_vs_cold": 768,
+    "feasible_where_min_bytes_also_min_energy": 768,
+    "chosen_placement_counts": {
+      "gpu_hot_same_model_prefix": 768
+    }
+  },
+  "notes": [
+    "Proxy model only (not measured hardware counters).",
+    "Shows when bytes-minimization aligns with energy proxy and when it does not (runtime/static power can dominate).",
+    "Used to validate formula structure and decision logic on laptop without GPU."
+  ]
+}

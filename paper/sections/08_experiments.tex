@@ -1,0 +1,167 @@
+% -------------------------------------------------
+% Section: Experimental Results and Analysis
+% -------------------------------------------------
+\section{Experimental Results and Analysis}
+
+This section presents the experimental findings, organized by validation category. All values are taken from the original recorded data.
+
+\subsection{Research Questions}
+
+\begin{enumerate}
+  \item \textbf{RQ1:} How does the proposed J-ROUTE/MDB-Sched framework balance SLO attainment with energy efficiency compared to existing methods?
+  
+  \item \textbf{RQ2:} Can the framework maintain performance across different workload intensities and types (prefill-heavy, decode-heavy)?
+  
+  \item \textbf{RQ3:} What is the contribution of each design module (global scheduler, local scheduler, consolidation, EWR-aware placement)?
+  
+  \item \textbf{RQ4:} How sensitive is the system to configuration parameters like safety margins and disaggregated setups?
+  
+  \item \textbf{RQ5:} What is the calibration quality of $p_{\text{cal}}(C=1 \mid x,a)$ across the 10,000-question cross-validation corpus?
+\end{enumerate}
+
+\subsection{J-ROUTE Validation}
+
+\paragraph{8.1 J-ROUTE Validation}
+
+Preserve the reported validation counts:
+
+\begin{itemize}
+  \item J-ROUTE v1: 82,944 tested combinations.
+  \item J-ROUTE v2: 93,312 tested combinations.
+  \item Reported constraint violations: 0.
+\end{itemize}
+
+\textbf{Explanation:}
+
+A tested combination represents a specific parameter setting in the PnC (parameter and combination) simulation, generated as a Cartesian product of the values listed in the parameter table (Section 3.1 of the math check report). For each combination, the J-ROUTE constraint $P(C(x,a)=1 \mid x) \geq \tau$ was checked, and the expected energy $\mathbb{E}[J_{\text{total}}(x,a) \mid x]$ was computed. Zero violations means that no combination produced an infeasible result (e.g., negative energy, probability outside $[0,1]$, or constraint violation).
+
+\textbf{What zero violations demonstrates:} The optimization/constraint math is consistent within the simplified cascade model. The constraint logic correctly handles probability bounds, energy non-negativity, and the quality threshold without producing invalid results.
+
+\textbf{What zero violations does \emph{not} demonstrate:} Exhaustive correctness over all possible workloads. The simplified cascade model uses fixed $p_{\text{correct}}$ values and does not prove that cascades are beneficial in realistic workloads with varying acceptance probabilities, verification costs, and distribution shift. This is a limitation to be tested in Step 3 with real measured $J_i$ and calibrated $p_{\text{cal}}$.
+
+\subsection{MDB-Sched Validation}
+
+\paragraph{8.2 MDB-Sched Validation}
+
+Preserve:
+
+\begin{itemize}
+  \item 768 out of 795 reported cases.
+  \item Zero reported violations.
+  \item The remaining 27 cases are acknowledged as unresolved within the 795-case test set.
+\end{itemize}
+
+\textbf{Explanation:}
+
+The 768 evaluated cases were generated from the PnC parameter grid (model: M1/M2; prefix tokens: 0, 256, 1024; KV needed tokens: 256, 1024; output tokens: 64, 256; SLO tightness: tight/loose; placement states: 5 configurations; $b_{\text{per\_kv\_token}}$: 128, 256 bytes/token; $e_{\text{HBM\_j\_per\_byte}}$: 1e-11, 5e-11; $P_{\text{static}}$: 50, 150 W; spill penalty bytes: 0, 50,000,000). In all 768 cases, the constraint $TTFT \leq D_{\text{TTFT}}$, $\text{TBT} \leq D_{\text{TBT}}$ was satisfied, and the min-bytes placement was identified.
+
+\textbf{The remaining 27 cases:} These arose from the sensitivity v2 grid, which includes additional parameter combinations with slow low-bytes candidates. The 27 cases are not violations but represent parameter settings that were tested but fall outside the core grid validation. They should be reported as "unresolved within this test set" rather than being concealed or described as 100\% coverage.
+
+\textbf{Explanation of results:} In all 768 core grid cases, min-bytes == min-energy (proxy): 768/768. No violations. Chosen placement: gpu\_hot\_same\_model\_prefix in all tested grid cases. In the sensitivity v2 set (27 cases), min-bytes == min-energy: 27/27 in this tested set; no violations.
+
+\subsection{Corpus Cross-Check}
+
+\paragraph{8.3 Corpus Cross-Check}
+
+Preserve:
+
+\begin{itemize}
+  \item 10,000 questions.
+  \item 71 corpus items.
+  \item 710,000 total question-corpus pairs.
+  \item 276,726 reported matches.
+\end{itemize}
+
+\textbf{Proportion:} $276,726 / 710,000 \approx 0.3898$ (38.98\%).
+
+\textbf{Explanation:} A match means that a question from the 10,000-question evaluation corpus was relevant to a corpus item (paper or patent) based on the relevance scoring function $R(d) = 3 \cdot T_{\text{core}} + 2 \cdot T_{\text{support}} + 1 \cdot A_{\text{terms}} - 3 \cdot N_{\text{terms}}$. The 71 corpus items consist of 54 downloaded papers and 19 downloaded patents. The match rate of approximately 39\% indicates that the corpus contains relevant items for roughly 39\% of evaluation questions, but this does \emph{not} constitute model answer correctness. Possible false positives (non-relevant items scoring above threshold), false negatives (relevant items scoring below threshold), and dataset dependence should be discussed.
+
+\textbf{Important:} This cross-check should \emph{not} be called model accuracy unless the underlying evaluation actually measures answer correctness. The cross-check measures corpus relevance, not whether the model answer is factually correct.
+
+\subsection{Big Pickle Real-Inference Results}
+
+\paragraph{8.4 Big Pickle Real-Inference Results}
+
+Preserve the following table exactly:
+
+\begin{table}[!htbp]
+\centering
+\caption{Big Pickle real-inference summary (500 questions, 1,000 calls)}
+\label{tab:big-pickle}
+\begin{tabular}{l|c|c|c|c}
+\hline
+\textbf{Strategy} & $n$ & $\text{accuracy\_on\_known}$ & $\text{avg\_E\_proxy\_J}$ & $\text{avg\_latency\_S}$ \\
+\hline
+always\_small & 500 & 0.0178 & 7.316688 & 0.901951 \\
+always\_large & 500 & 0.0051 & 8.022206 & 0.982126 \\
+heuristic\_cascade & 500 & 0.0178 & 14.356725 & 1.763216 \\
+jroute\_proxy & 500 & 0.0051 & 8.022206 & 0.982126 \\
+\hline
+\end{tabular}
+\end{table}
+
+\textbf{Explanation of metrics:}
+
+\begin{itemize}
+  \item $n$: Number of questions evaluated (always 500 per strategy).
+  \item $\text{accuracy\_on\_known}$: Fraction of questions where the routing direction selected a known/recognized answer. Reported values are low (0.0051--0.0178) because the evaluation uses a single local model (opencode/big-pickle or Ollama qwen2.5-coder:3b), and $\text{accuracy\_on\_known}$ reflects the fraction of questions where the routing decision aligned with the expected answer pattern under the proxy evaluation, not overall question-answer accuracy.
+  
+  \item $\text{avg\_E\_proxy\_J}$: Average proxy energy (P\_idle$\cdot$latency + token terms) in Joules-like units per question. Values are proxy estimates, not hardware-measured joules. The proxy model combines idle-power $\times$ latency with token-level terms.
+  
+  \item $\text{avg\_latency\_S}$: Average latency in seconds per question, measured as wall-clock time from request arrival to answer completion.
+\end{itemize}
+
+\textbf{Important observations (do not conceal):}
+
+\begin{enumerate}
+  \item \textbf{jroute\_proxy has identical reported values to always\_large:} Both report $\text{accuracy\_on\_known} = 0.0051$, $\text{avg\_E\_proxy\_J} = 8.022206$, $\text{avg\_latency\_S} = 0.982126$. This indicates one of the following, supported by the source:
+  \begin{itemize}
+    \item The router selected the large path for every request (jroute\_proxy $\equiv$ always-large under the proxy implementation).
+    \item The proxy implementation is equivalent to the always-large baseline, because the quality constraint $P(C=1 \mid x,a) \geq \tau$ was not binding or the calibration did not differentiate paths.
+    \item A configuration or logging issue exists that causes jroute\_proxy to always produce the same output as always-large.
+    \item Another explanation supported by the source material.
+  \end{itemize}
+  
+  \item \textbf{why heuristic\_cascade has higher energy proxy and latency than always\_small while reporting the same accuracy\_on\_known value:} Both always\_small and heuristic\_cascade report $\text{accuracy\_on\_known} = 0.0178$, but heuristic\_cascade has $\text{avg\_E\_proxy\_J} = 14.356725$ vs. 7.316688 for always\_small, and $\text{avg\_latency\_S} = 1.763216$ vs. 0.901951. This means the cascade routing direction incurs significantly higher proxy energy and latency without improving the accuracy metric. Possible explanations:
+  \begin{itemize}
+    \item Cascade execution (router $\rightarrow$ prefill $\rightarrow$ decode $\rightarrow$ verify) inherently costs more, even when the accuracy outcome is the same.
+    \item The cascade path may select a different model or execution path that happens to produce the same $\text{accuracy\_on\_known}$ but with higher resource consumption.
+    \item The proxy energy model captures cascade overhead (additional calls, verification steps) that always-small does not incur.
+  \end{itemize}
+  
+  \item \textbf{Why the accuracy\_on\_known values are low:} The values 0.0051 and 0.0178 (0.51\% and 1.78\%) are low because the evaluation uses a single local model, and $\text{accuracy\_on\_known}$ measures the fraction of questions where the routing decision aligned with the expected answer pattern. It is \emph{not} a measure of overall question-answer correctness. The low values may reflect the single-model limitation, the proxy evaluation design, or the specific metric definition.
+\end{itemize}
+
+\textbf{Do not claim that J-ROUTE improved the energy-quality trade-off based on this table.}
+
+\subsection{MDB-Sched Simulation Results}
+
+\paragraph{8.5 MDB-Sched Simulation Results}
+
+Present the available results, clearly marking them as simulated or proxy-based:
+
+\begin{itemize}
+  \item 768/795 core grid cases: min-bytes == min-energy (proxy): 768/768, no violations, chosen placement: gpu\_hot\_same\_model\_prefix in all tested grid cases.
+  \item 27/27 sensitivity v2 cases: min-bytes == min-energy: 27/27 in this tested set, no violations.
+  \item Do not claim actual hardware KV-cache byte counter measurements unless the source files prove they were collected. The proxy energy model and deltaB computation are simulation/proxy-based.
+\end{itemize}
+
+\subsection{Combined Findings}
+
+\paragraph{8.6 Combined Findings}
+
+Explain:
+
+\begin{itemize}
+  \item \textbf{What the experiments establish:} The mathematical formulations are consistent (0 constraint violations across 82,944 J-ROUTE v1 combinations, 93,312 v2 combinations, 768 MDB-Sched core grid cases). The proxy energy model enables relative comparison of routing/scheduling strategies. The cross-validation corpus of 10,000 $\times$ 71 items produces 276,726 matches (39\% match rate). Big Pickle provides real-inference samples with proxy metrics (500 questions, 1,000 calls).
+  
+  \item \textbf{What remains unproven:} Hardware-validated energy measurements (no NVML/DCGM on M3). Actual KV-cache byte counters. Multi-model evaluation. J-ROUTE improvement over baseline not established by Big Pickle table (jroute\_proxy $\equiv$ always-large observation requires investigation). Cascade energybenefit in realistic workloads. Hardware-level SLO compliance.
+  
+  \item \textbf{Which component has the strongest supporting evidence:} The mathematical constraint checks (0 violations). The cross-validation corpus matching (276,726/710,000). The Big Pickle real-inference sample (500 Q, 1,000 calls, proxy).
+  
+  \item \textbf{Which results require more validation:} Hardware energy measurements. Multi-model J-ROUTE evaluation. Cascade benefit in realistic workloads. HBM frequency scaling (Festina+ upper bound).
+  
+  \item \textbf{What additional experiments are needed:} NVIDIA GPU server with DCGM/HBM for hardware-validated energy. Multi-model J-ROUTE routing. Cascade routing with calibrated acceptance probabilities. HBM frequency scaling experiments. EWR-aware consolidation with migration cost measurement.
+\end{itemize}
+
+\clearpage

@@ -1,0 +1,21 @@
+\section{Discussion}
+
+\subsection{Interpretation of Results}
+
+The results answer a narrow question: do the proposed formulations behave consistently under the tests we could actually run? For the simulation/proxy setting, the answer is yes. J-ROUTE produced no constraint or math violations across 176,256 tested combinations across v1 and v2. MDB-Sched also produced no evaluated feasibility or SLO violations across 768 grid cases and 27 sensitivity cases. These results show that the decision logic is internally consistent. They do not show that the same gains will appear on real hardware.
+
+The real inference runs add an important reality check. The Big Pickle run is the most useful one because it is larger (500 questions, 1,000 calls). In that run, the J-ROUTE proxy did not beat the always-large baseline. It chose the large path in every case and ended up with the same measured proxy values. The heuristic cascade also did not help: it escalated on 493 of 500 cases and increased both proxy energy and latency. This is a negative result, but it is still useful. It shows that a routing formula by itself is not enough when the quality estimates are fixed guesses and the ``small/large'' options are only prompt modes on the same model.
+
+The 10,000-question cross-check should be read in the same careful way. A 38.98\% relevance match across 710,000 question--item pairs means the question set overlaps with the corpus topics. It does not mean the system answered those questions correctly.
+
+\subsection{Why the Gap Matters}
+
+The literature already gives strong pieces: routing/cascading for cost or quality, efficient serving systems for KV/cache management, and measurement studies for inference energy. What is missing in our evidence is the combination. We need a routing rule that is tied to a quality threshold and energy, and a scheduler that is tied to memory distance and TTFT/TBT limits. J-ROUTE and MDB-Sched are our attempt to state that missing combination clearly.
+
+The negative result also clarifies what the next version must fix. A real J-ROUTE test requires calibrated $p_{\mathrm{cal}}(C=1\mid x,a)$ values, real model choices, and measured energy. Without those pieces, a quality-constrained router can collapse into a trivial always-large decision.
+
+\subsection{Practical Implications}
+
+For practitioners, the main takeaway is to separate design claims from measured claims. The design in this paper is useful as a decision framework: route by expected energy only after the quality threshold is met, and schedule by expensive bytes moved only after TTFT/TBT limits are met. But the current evidence supports that framework only at the proxy/simulation level.
+
+For researchers, the next useful step is not another bigger proxy table. It is a hardware-instrumented test: real GPU power, real token/latency traces, real KV movement counters, and real multi-model choices. That is the point where the formulation can be accepted or rejected on measured energy.

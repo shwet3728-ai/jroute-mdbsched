@@ -1,0 +1,145 @@
+% -------------------------------------------------
+% Section: Problem Formulation
+% -------------------------------------------------
+\section{Problem Formulation}
+
+This section formally defines the research problem, including system definition, notation, assumptions, mathematical objective, and constraints.
+
+\subsection{System Definition}
+
+The system under investigation is an LLM inference serving platform with the following components:
+
+\begin{description}
+  \item [Heterogeneous LLM pool:] A candidate pool $\mathcal{A} = \{1, \dots, K\}$ of $K$ available LLMs, ranging from compact models (e.g., 0.5B parameters) to large models (e.g., 32B+ parameters). Models are served locally through Ollama on the Device-A MacBook Air M3 platform. The existing implementation uses a single model (opencode/big-pickle or Ollama qwen2.5-coder:3b), but the mathematical formulation supports a heterogeneous pool.
+  
+  \item [Query context $x$:] Each incoming request includes a question and metadata (category, domain, difficulty, input length). The context $x$ determines the query's complexity and routing/Scheduling needs.
+  
+  \item [Routing policy $\pi_\theta(a \mid x)$:] A stochastic or deterministic policy that selects candidate action $a \in \mathcal{A}$ for query $x$. In the proposed framework, the policy is energy-aware and quality-constrained.
+  
+  \item [Selected model $m_a$:] The LLM indexed by $a$ generates the answer $y$.
+  
+  \item [Correctness evaluator $g_{b(i)}(y_i, a, y^*_i)$:] A benchmark-specific evaluator that determines correctness: $C(x,a) \in \{0,1\}$, where $C(x,a)=1$ iff the answer is correct according to the ground truth $y^*$.
+  
+  \item [Energy metrics:] $J_{\text{total}}(x,a)$ is the end-to-end energy consumption (in Joules) from query arrival to correct answer generation, including router, prefill, decode, verification, tool calls, retry, and host overhead. The proxy model estimates this as $E_{\text{proxy}} = P_{\text{idle}}\cdot\text{latency} + \text{token terms}$.
+  
+  \item [Latency SLOs:] TTFT (Time to First Token) and TBT (Time Between Tokens) deadlines from DynamoLLM Table 2, dependent on input/output length categories. TTFT captures latency from request arrival to the first output token (prefixel latency). TBT captures latency between successive output tokens (decode latency).
+\end{description}
+
+\subsection{Notation and Variables}
+
+\begin{table}[!htbp]
+\centering
+\caption{Notation table}
+\label{tab:notation}
+\begin{tabular}{l|l|l}
+\hline
+\textbf{Symbol} & \textbf{Definition} & \textbf{Unit} \\
+\hline
+$x$ & Query context & -- \\
+$a$ & Selected action/model index & $\{1,\dots,K\}$ \\
+$\pi_\theta$ & Routing policy & -- \\
+$C(x,a)$ & Correctness indicator & $\{0,1\}$ \\
+$J_{\text{total}}$ & End-to-end energy & Joules \\
+$P(C=1 \mid x)$ & Calibrated probability of correct answer & -- \\
+$\tau$ & Quality threshold & -- \\
+$E[J_{\text{total}} \mid x]$ & Expected energy given query & Joules \\
+$\text{TTFT}$ & Time to first token & seconds \\
+$\text{TBT}$ & Time between tokens & seconds \\
+$\text{deltaB}$ & Bytes-moved proxy & bytes \\
+$B_{\text{KV}}$ & KV cache size & bytes \\
+$\alpha$ & Activity factor & -- \\
+$C$ & Capacitance & Farads \\
+$V$ & Voltage & Volts \\
+$f$ & GPU frequency & MHz \\
+$T$ & Absolute temperature & Kelvin \\
+\hline
+\end{tabular}
+\end{table}
+
+\subsection{Assumptions}
+
+The following assumptions underlie the mathematical model. Each is classified by its nature:
+
+\begin{enumerate}
+  \item \textbf{Offline tournament profiling provides accurate outcome records:} Profiling data from prior runs correctly predicts routing and energy outcomes. (Theory)
+  
+  \item \textbf{Models served locally through Ollama on same device:} All models operate on the Device-A MacBook Air M3 8GB; no distributed GPU cluster. (Hardware)
+  
+  \item \textbf{One routing decision per question (single-turn routing):} Each query $x$ receives exactly one routing action $a$; no multi-turn or interactive routing. (Algorithm)
+  
+  \item \textbf{Correctness evaluator $g_{b(i)}$ defined per benchmark:} Correctness is determined by the benchmark-specific evaluator, not a universal model. (Algorithm)
+  
+  \item \textbf{Power measured via NVML at 200ms intervals, subtracting idle baseline:} Proxy energy model on platforms with NVML; on M3 laptop, $E_{\text{proxy}} = P_{\text{idle}} \cdot \text{latency} + \text{token terms}$. (Proxy)
+  
+  \item \textbf{Energy integral estimated from sampled trace, core energy within query call interval:} $E = \int_{t_{\text{start}}}^{t_{\text{end}}} P_{\text{inc}}(t) \, dt$ where $P_{\text{inc}}(t) = P_{\text{board}}(t) - P_{\text{idle}}$. (Proxy)
+  
+  \item \textbf{No live answer models called at evaluation time (offline lookup from profiles):} All energy and correctness data are from precomputed profiles, not live model execution. (Simulation)
+  
+  \item \textbf{Input/output length range:} Queries have input/output lengths within the profiling grid range (256--8192 tokens). (Hardware)
+  
+  \item \textbf{SLO constraints from DynamoLLM:} TTFT and TBT deadlines follow Table 2: Short ($<256$ output): TTFT 250 ms, TBT 100 ms; Medium ($\leq 1024$): TTFT 400 ms, TBT 100 ms; Long ($\leq 8192$): TTFT 2000 ms, TBT 100 ms. (Authority)
+\end{enumerate}
+
+\subsection{Mathematical Objective}
+
+The primary optimization problem is quality-constrained end-to-end energy minimization:
+
+\[
+\min_{a \in \mathcal{A}(x)} \; \mathbb{E}[J_{\text{total}}(x,a) \mid x] \quad \text{subject to} \quad P(C(x,a)=1 \mid x) \geq \tau
+\]
+
+where:
+- $\mathbb{E}[J_{\text{total}}(x,a) \mid x]$ is the expected end-to-end energy given query context $x$ and action $a$
+- $P(C(x,a)=1 \mid x)$ is the calibrated probability of correct answer
+- $\tau$ is the quality threshold (risk-controlled value, not a perfect per-request guarantee)
+
+The practical calibrated form is:
+
+\[
+a^*(x) = \underset{a \in \mathcal{A}(x)}{\arg\min} \; \mathbb{E}[J(x,a)] \quad \text{s.t.} \quad p_{\text{cal}}(C=1 \mid x,a) \geq \tau
+\]
+
+For the secondary MDB-Sched objective:
+
+\[
+\min_{\pi} \; \mathbb{E}[\text{BytesMoved}_{\text{high-cost}}(\pi)] \quad \text{s.t.} \quad \text{TTFT} \leq D_{\text{TTFT}},\; \text{TBT} \leq D_{\text{TBT}}
+\]
+
+where $\pi$ is the scheduling policy, and $\text{BytesMoved}_{\text{high-cost}}$ counts bytes moved on high-cost memory paths (KV reads, writes, spills).
+
+\subsection{Constraints}
+
+The following constraints are defined for the optimization problems:
+
+\begin{enumerate}
+  \item $\text{TTFT} \leq D_{\text{TTFT}}$, where $D_{\text{TTFT}}$ depends on input/output length category per DynamoLLM Table 2.
+  
+  \item $\text{TBT} \leq D_{\text{TBT}}$, where $D_{\text{TBT}} = 100$ ms across all categories per DynamoLLM Table 2.
+  
+  \item $P(C(x,a)=1 \mid x) \geq \tau$, where $\tau$ is a calibrated/risk-controlled threshold (e.g., $\tau = 0.95$).
+  
+  \item $\sum \text{SM}_{\text{allocation}} \leq \text{SM}_{\text{total}}$ (device budget).
+  
+  \item $\text{KV cache} + \text{model weights} \leq \text{GPU memory}$ (memory capacity).
+  
+  \item $f_{\text{min}} \leq f \leq f_{\text{max}}$, e.g., 795--1635 MHz for H100; on M3, frequency adjustments are proxy-only.
+  
+  \item Output token length prediction with 5\% safety margin for feasibility checking.
+\end{enumerate}
+
+\subsection{Complete Problem Statement}
+
+Given query context $x$ and candidate pool $\mathcal{M} = \{m_1, \dots, m_K\}$:
+
+\begin{quote}
+Select $a^* = \underset{a \in \mathcal{A}(x)}{\arg\min} \; \mathbb{E}[J_{\text{total}}(x,a) \mid x]$ \\
+subject to \\
+$P(C(x,a)=1 \mid x) \geq \tau$ \quad \textbf{(quality constraint)} \\
+$\text{TTFT} \leq D_{\text{TTFT}}(x)$ \quad \textbf{(SLO constraint)} \\
+$\text{TBT} \leq D_{\text{TBT}}$ \quad \textbf{(SLO constraint)} \\
+\text{SM and memory constraints} \quad \textbf{(resource constraints)}
+\end{quote}
+
+The J-ROUTE solution selects the action minimizing expected end-to-end energy per correct answer while maintaining calibrated quality. The MDB-Sched solution minimizes bytes moved on high-cost memory paths while satisfying latency SLOs. Both frameworks jointly address quality-constrained routing and memory-distance-first scheduling for energy-efficient LLM serving.
+
+\clearpage

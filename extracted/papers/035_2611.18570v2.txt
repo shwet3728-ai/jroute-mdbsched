@@ -1,0 +1,2068 @@
+                                         Towards Energy-Efficient Large Language Model Inference: A Systematic
+                                         Literature Review
+                                         SABIYA BANU MASTHAN ALI and SYED MUHAMMAD DANISH, Algoma University, Canada
+                                         RUPINDER KAUR, Toronto Metropolitan University, Canada
+                                         MARIN LITOIU, York University, Canada
+                                         ARGHAVAN ASAD, Algoma University, Canada
+                                         Large language model (LLM) inference is becoming a significant contributor to both operational cost and environmental impact in
+                                         modern AI deployments. Energy consumption during inference depends on multiple factors across the pipeline, including input and
+
+
+
+
+arXiv:2611.18570v2 [cs.SE] 20 Nov 2026
+                                         output length, model design, deployment-level decisions, and hardware characteristics. This paper presents a systematic literature
+                                         review (SLR) of energy-efficient and sustainable LLM inference. We analyze selected primary studies to identify techniques proposed
+                                         to reduce energy consumption across different levels of the inference pipeline, including input, model, deployment, and hardware.
+                                         We further examine the trade-offs between energy consumption, latency, and accuracy, highlighting inconsistencies in how these
+                                         relationships are evaluated. In addition, we review the tools, datasets, and metrics used for energy measurement, covering both
+                                         software-based and hardware-based approaches. This survey provides a comprehensive synthesis of existing literature, offering
+                                         insights into the effectiveness of different techniques in terms of energy savings and their associated impact on accuracy. It highlights
+                                         the trade-offs between energy efficiency and performance, and identifies limitations in current evaluation practices. Overall, this work
+                                         aims to support future research toward energy-efficient and environmentally responsible deployment of LLMs. Our repository of
+                                         relevant references is maintained on GitHub 1 .
+
+                                         Additional Key Words and Phrases: LLM energy consumption, LLM inference, Energy-Aware Optimization, AI sustainability
+
+                                         ACM Reference Format:
+                                         Sabiya Banu Masthan Ali, Syed Muhammad Danish, Rupinder Kaur, Marin Litoiu, and Arghavan Asad. 2018. Towards Energy-
+                                         Efficient Large Language Model Inference: A Systematic Literature Review. ACM J. Data Sci. 37, 4, Article 111 (August 2018), 40 pages.
+                                         https://doi.org/XXXXXXX.XXXXXXX
+
+
+                                         1   Introduction
+                                         Large Language Models (LLMs) have gained significant popularity due to their strong generative capabilities in tasks
+                                         such as reasoning, summarization [107, 161], and text generation in natural language processing [109]. However, their
+                                         real-world deployment is increasingly constrained by the high energy consumption of inference, which directly impacts
+                                         operational costs and sustainability goals [31, 59]. The environmental implications of large-scale deep learning systems
+                                         have been widely recognized, motivating increased attention toward energy-efficient and sustainable AI deployment
+                                         1 https://github.com/sabiyabanu829/Sustainable-LLM-INference-Survey/tree/main
+
+
+                                         Authors’ Contact Information: Sabiya Banu Masthan Ali, smasthanali@algomau.ca; Syed Muhammad Danish, syed.danish@algomau.ca, Algoma University,
+                                         Brampton, Canada; Rupinder Kaur, rupinder.kaur.ece@torontomu.ca, Toronto Metropolitan University, Canada; Marin Litoiu, mlitoiu@yorku.ca, York
+                                         University, Canada; Arghavan Asad, arghavan.asad@algomau.ca, Algoma University, Brampton, Canada.
+
+                                         Permission to make digital or hard copies of all or part of this work for personal or classroom use is granted without fee provided that copies are not
+                                         made or distributed for profit or commercial advantage and that copies bear this notice and the full citation on the first page. Copyrights for components
+                                         of this work owned by others than the author(s) must be honored. Abstracting with credit is permitted. To copy otherwise, or republish, to post on
+                                         servers or to redistribute to lists, requires prior specific permission and/or a fee. Request permissions from permissions@acm.org.
+                                         © 2018 Copyright held by the owner/author(s). Publication rights licensed to ACM.
+                                         Manuscript submitted to ACM
+
+
+                                         Manuscript submitted to ACM                                                                                                                             1
+2                                                                            Sabiya, Syed, Rupinder, Marin, and Arghavan
+
+
+[144]. According to a report by Amazon Web Services (AWS) [52], inference accounts for nearly 90% of the total energy
+consumption over the model lifecycle. Unlike training, which occurs during development or fine-tuning, inference is
+continuously executed whenever users interact with LLM-based systems. This persistent demand makes inference the
+primary contributor to computational cost, latency, and energy usage. As a result, measuring and optimizing inference
+efficiency is essential for reducing both operational expenses and the environmental impact of AI systems [183].
+    Most modern LLMs are based on the Transformer architecture [149] and generate text autoregressively through
+two main inference stages: prefill and decode [76]. During prefill, the model processes the input prompt in parallel
+and builds the key–value (KV) cache [2], making this stage primarily compute-intensive. During decode, tokens are
+generated sequentially while reusing the KV cache. Each new token attends to previously processed tokens, increasing
+memory access [24] and bandwidth requirements [136]. Consequently, prefill and decode exhibit distinct computational,
+memory, and energy characteristics [73]. Inference energy is further influenced by input length [30], model size [85],
+attention mechanisms [192], numerical precision [185], batching [118], scheduling [91], accelerator type [80], and
+kernel efficiency [50]. Thus, energy-efficient inference requires considering interactions among input characteristics,
+model design, deployment decisions, and hardware constraints.
+    A wide range of techniques has been proposed to reduce LLM inference energy, including input-level methods
+such as prompt optimization and token reduction, model-level approaches such as quantization and pruning, and
+deployment-level techniques such as batching, scheduling, and hardware acceleration. Although existing surveys
+review efficient LLM inference and related optimization techniques [10, 21, 27, 89, 97, 152, 176, 186, 196], relatively
+limited attention has been given to energy-efficiency and energy consumption as primary objectives rather than
+general efficiency. This motivates a systematic investigation of how energy is reduced, evaluated, and balanced against
+performance during LLM inference.
+    To address this gap, we present an SLR that identifies, collects, and organizes existing research on the energy efficiency
+of LLM inference. Our goal is to provide a structured and comprehensive understanding of how energy consumption is
+analyzed and reduced in modern LLM systems. Specifically, this study examines three key aspects of the literature.
+First, we investigate the range of techniques proposed to reduce energy consumption during LLM inference across
+different levels of the pipeline, including input, model, deployment, and hardware levels. This analysis categorizes
+existing approaches and highlights how energy reduction strategies are applied in practice, while identifying where
+the LLM inference pipeline can be optimized to improve energy efficiency. Second, we analyze the trade-offs between
+energy consumption, latency, and accuracy. Although many studies report improvements in efficiency, the relationship
+between these metrics is often not consistently evaluated. This creates a significant gap in understanding how energy
+savings affect performance and output quality, and which techniques improve energy efficiency without degrading
+accuracy. Finally, we examine the tools, datasets, and metrics used to measure energy consumption in LLM inference.
+This analysis can help researchers and practitioners select appropriate optimization techniques and evaluation methods
+for developing, deploying, and assessing energy-efficient LLM inference systems, while identifying gaps that require
+further investigation.
+    To conduct this study, we follow a systematic and well-defined methodology for identifying and analyzing relevant
+literature. Initially, a set of candidate studies is collected through database searches and reference exploration. These
+studies are then filtered through multiple screening stages using clearly defined inclusion and exclusion criteria to
+ensure relevance and quality. For the selected papers, data is collected using structured extraction forms to maintain
+consistency. Finally, the analysis is used to identify key trends, major findings, and limitations within the existing
+body of research. In this review, sustainable LLM inference refers to the environmental and operational aspects of
+Manuscript submitted to ACM
+Towards Energy-Efficient Large Language Model Inference: A Systematic Literature Review                                   3
+
+
+inference-time energy consumption, power demand, resource utilization, and associated carbon impacts. Broader social,
+economic, and embodied hardware impacts are outside the scope.
+Contributions: By synthesizing the existing body of research, this work provides a structured overview of techniques
+proposed to reduce energy consumption in LLM inference, along with the models and system configurations evaluated
+and the methodologies used for energy measurement. The analysis further highlights the trade-offs between energy
+consumption, latency, and accuracy, as well as the limitations present in current studies. Through this structured
+synthesis, key research gaps are identified, and directions for future work are outlined toward more sustainable and
+energy-efficient LLM inference.
+    The remainder of this paper is organized as follows. Section 2 reviews existing surveys and related work on energy-
+efficient and sustainable LLM inference. Section 3 describes the SLR methodology. Section 4 synthesizes the findings to
+answer the research questions. Section 5 discusses the future research directions. Section 6 presents the limitation of
+this study. Finally, Section 7 concludes the paper by summarizing the main findings and contributions.
+
+2    Related Work
+As a first step, we searched for existing systematic literature reviews and surveys related to LLMs, energy-efficient
+AI, and LLM inference optimization across major digital libraries such as Compendex, Inspec, Scopus, and Google
+Scholar. We identified several recent surveys and review papers covering related areas, including compression-based
+methods such as quantization, pruning, and architectural simplification [119, 147, 158, 197], speculative decoding and
+execution acceleration [168, 169, 189], LLM inference scheduling [46], hardware acceleration [72, 79, 80], edge-based
+LLMs [14], LLM inference engines [117, 120], and studies on prompt optimization, decoding strategies, serving systems,
+and memory-efficient inference [15, 20, 28, 61, 73, 87, 106, 195]. These surveys primarily focus on different aspects of
+LLM efficiency, often emphasizing specific techniques to improve scalability and performance. In contrast, this work
+adopts an end-to-end perspective, examining energy consumption across the entire LLM inference pipeline, including
+input, model, system, and hardware levels.
+    Several prior surveys have explored efficiency in LLMs from different perspectives. A number of studies provide broad
+taxonomies of efficient LLM techniques, organizing methods across multiple optimization dimensions [21, 196]. These
+studies categorize techniques across model, data, and system levels, offering structured overviews of approaches such
+as model compression, architectural optimization, and inference acceleration. More recent surveys further extend these
+taxonomies by providing comprehensive overviews of resource-efficient LLMs and efficient inference techniques [152].
+In addition, other studies adopt a more holistic view of efficiency across the LLM lifecycle [10, 27, 176, 186], analyzing
+multiple stages including architecture design, training, inference, and system-level optimization, often supported by
+frameworks or bottleneck analyses. Furthermore, some surveys focus on specialized aspects of efficiency, such as
+reasoning efficiency in large reasoning models and system-level serving optimizations for low-latency deployment
+scenarios [89, 97].
+Novelty of this survey: Existing surveys provide valuable coverage of efficient LLM inference, but most focus on
+computational efficiency, model compression, or system-level acceleration rather than energy consumption as a central
+objective. As summarized in Table 1, prior surveys typically cover only a subset of the input, model, deployment, and
+hardware optimization levels, with limited attention to techniques explicitly targeting inference energy reduction. They
+also provide limited analysis of energy–performance trade-offs and rarely synthesize the tools, datasets, and metrics
+used for energy evaluation. Moreover, existing surveys generally lack an energy-centered taxonomy. In contrast, this
+review systematically analyzes energy optimization techniques across all four levels, examines their trade-offs with
+                                                                                                 Manuscript submitted to ACM
+4                                                                                    Sabiya, Syed, Rupinder, Marin, and Arghavan
+
+         Table 1. Comparison of existing surveys. ✓ indicates explicit coverage, while – indicates limited or no explicit coverage.
+
+                       Optimization Levels           Energy Optimization    Energy–Performance      Tools, Datasets   Energy-Centered
+    Survey
+                                                         Techniques              Trade-offs           & Metrics         Taxonomy
+               Input   Model   System    Hardware
+    [21]         –       ✓        –          –                 –                      –                   –                 –
+    [196]        ✓       ✓        ✓          –                 –                      –                   –                 –
+    [152]        –       ✓        ✓          –                 –                      –                   –                 –
+    [186]        –       ✓        ✓          ✓                 –                      –                   –                 –
+    [10]         –       ✓        ✓          –                 –                      –                   –                 –
+    [27]         –       ✓        –          –                 –                      –                   –                 –
+    [176]        ✓       ✓        ✓          –                 –                      –                   –                 –
+    [89]         ✓       –        –          –                 –                      –                   –                 –
+    [97]         –       ✓        ✓          –                 –                      –                   –                 –
+    Ours         ✓       ✓        ✓          ✓                 ✓                      ✓                   ✓                 ✓
+
+
+
+latency and accuracy, synthesizes energy measurement tools, datasets, and metrics, and organizes the literature through
+an energy-centered taxonomy.
+3     Research Methodology
+Based on the identified gaps, we designed our SLR by following the guidelines proposed by Kitchenham [71]. First, we
+developed a review protocol that defined the main components of the study, including the research questions, search
+strategy, search string, selected digital libraries, inclusion and exclusion criteria, iterative study selection process, and
+data extraction strategy for classifying the primary studies. We applied, evaluated, and refined this process over several
+cycles until the final protocol was established. The finalized protocol is described in the rest of this section.
+
+                                                       Table 2. Research Questions
+
+
+    RQ       Description
+    RQ1      What techniques are proposed to reduce energy consumption during LLM inference, and at which levels (input, model,
+             system, and hardware) are they applied?
+    RQ2      What trade-offs exist between energy consumption, latency, and accuracy in LLM inference?
+    RQ3      What tools, datasets, and metrics are used to measure energy consumption in LLM inference?
+
+3.1      Research Questions (RQs)
+The following RQs were defined to guide the systematic literature review, as summarized in Table 2. RQ1 identifies
+techniques for reducing energy consumption during LLM inference and classifies them across input, model, deployment,
+and hardare levels. Its goal is to develop a structured taxonomy of optimization approaches and highlight commonly
+explored and underexplored areas. RQ2 examines trade-offs among energy consumption, latency, and accuracy to
+understand how energy optimizations affect performance and output quality. It helps identify techniques that provide
+favorable efficiency–performance trade-offs. RQ3 analyzes the tools, datasets, and metrics used to evaluate LLM inference
+energy, including software- and hardware-based measurement approaches and energy evaluation metrics.
+3.2      Search Strategy
+The search process and publication counts are shown in Fig. 1. Guided by the RQs, we adopt an iterative search strategy
+that queries digital libraries using Boolean combinations of relevant keywords. The keywords are refined after each
+iteration to improve coverage, and the process continues until all manually identified publications are retrieved.
+    The search string was refined iteratively to ensure that optimization-based studies were included. The initial query
+mainly focused on optimization-related terms such as optimization, reduction, and mitigation. Although this approach
+Manuscript submitted to ACM
+Towards Energy-Efficient Large Language Model Inference: A Systematic Literature Review                                                         5
+
+
+
+
+                                              Fig. 1. Overview of the study selection process
+
+                                                            Table 3. Search String
+
+ ( "large language model*" OR LLM OR "small language model*" OR SLM OR "foundation model*" OR "generative AI" ) AND ( inference OR serving OR
+ decod* OR deployment OR "model execution" OR "on-device" OR "resource-constrained" OR "resource-limited" ) AND ( energy OR "energy consumption"
+ OR "power consumption" OR "energy efficiency" OR "carbon footprint" OR sustainability OR "compute efficiency" OR "energy-intensive" OR "lifecycle
+ consumption" OR "environmental impact" ) AND ( optimiz* OR reduction OR improvement OR minimization OR mitigation OR "energy-aware" OR
+ "cost-aware" OR measurement OR "measurement-based" OR benchmarking OR "empirical study" OR "systematic analyses" )
+
+
+
+retrieved most relevant studies, only 13 out of 15 benchmark papers were identified, indicating that some measurement-
+based studies were missed. The benchmark studies [7, 8, 29, 32, 39, 44, 82, 94, 95, 100, 121, 125, 150, 155, 160] were
+identified through manual searches in Google Scholar and consisted of known relevant studies in the area. These studies
+were then used to validate and refine the search strategy.
+  To improve coverage, additional terms were added to capture empirical and deployment-related work. These included
+“on-device”, “energy-efficient”, “resource-limited”, “energy-intensive”, and “environmental impact”. These terms are
+commonly used in studies that examine real-world usage and energy behavior rather than proposing optimization
+techniques. In addition, terms such as systematic analyses were included to capture studies focused on evaluation or
+those using broader terminology. This refinement improved the inclusion of benchmark studies while maintaining
+relevant results. Overall, the final search string, shown in Table. 3 achieves a balance between recall and precision and
+includes both technique-based and measurement-based studies. We searched four databases: IEEE Xplore, Compendex,
+Inspec, and Scopus, and managed the retrieved publications using an Excel spreadsheet. The same search string was
+used in IEEE Xplore and Engineering Village, with Compendex and Inspec selected through database filters, while the
+Scopus string was adapted to its syntax while preserving the same search terms and intent.
+3.3   Inclusion and Exclusion Criteria
+Initially, we aimed to include all relevant studies, covering optimization-based work. To ensure the quality and relevance
+of the selected studies, inclusion and exclusion criteria were applied iteratively throughout the screening process. The
+inclusion and exclusion criteria are presented in Table 4. During the review, it was observed that several studies claim
+efficiency improvements but do not provide empirical evaluation of energy consumption. Therefore, an exclusion
+criterion was added to remove studies that do not include quantitative energy evaluation. Furthermore, since this
+research area is relatively recent and rapidly evolving, we also included preprints from arXiv to ensure broader coverage
+of recent developments.
+3.4   Study Selection Procedure
+The study selection procedure followed established SLR guidelines and PRISMA 2020 reporting recommendations
+[70, 116]. Applying the search strings reported in Table 3 retrieved 5,047 records. After removing 2,510 duplicates,
+                                                                                                                    Manuscript submitted to ACM
+6                                                                                Sabiya, Syed, Rupinder, Marin, and Arghavan
+
+                                              Table 4. Inclusion and Exclusion Criteria
+
+
+    Inclusion Criteria
+    – The study focuses on LLMs or generative models.
+    – The study addresses inference-time energy consumption, power usage, resource utilization, or related environmental impacts.
+    – The study proposes or evaluates an energy-efficient technique at the input, model, deployment, or hardware level.
+    – The study provides empirical evaluation or implementation results relevant to LLM inference.
+    Exclusion Criteria
+    – The study focuses only on training time energy or efficiency without addressing inference.
+    – The study does not involve LLMs, Transformers, or generative models (e.g., CNN-only or traditional ML approaches).
+    – The study does not evaluate or discuss energy, power, or sustainability aspects.
+    – The study is purely theoretical or conceptual without empirical evaluation or implementation.
+    – The study focuses solely on benchmarking or comparative evaluation without proposing or evaluating an energy-efficient
+    optimization technique.
+    – The publication is a doctoral symposium paper, editorial, position paper, or poster.
+    – The study is a survey, review, or tutorial without original experimental results.
+    – The full text is not accessible or is not written in English.
+
+
+2,537 unique records remained for title and abstract screening. Before screening the complete set, three researchers
+conducted a pilot study to ensure a consistent interpretation of the inclusion and exclusion criteria. A random sample of
+100 records was independently assessed by the reviewers, and inter-rater agreement was measured using Fleiss’ Kappa
+[38]. The first round resulted in a Kappa value of 0.378, indicating limited agreement. Most disagreements arose from
+different interpretations of terms such as efficient serving, efficient LLM inference, pruning, and other optimization-related
+concepts, as well as the treatment of benchmarking studies reporting latency or general efficiency without explicitly
+considering energy consumption. The reviewers discussed these differences and refined the inclusion and exclusion
+criteria accordingly.
+     To verify the refined criteria, a second independent random sample of 100 records, disjoint from the first sample, was
+assessed by the reviewers. This round produced an inter-rater agreement of 0.825, indicating strong agreement and
+confirming a more consistent interpretation of the selection criteria. The remaining 2,537 records were then evenly
+distributed between two researchers, who independently applied the refined criteria to their assigned studies. This
+process resulted in 234 publications being selected for full-text assessment. Inter-rater agreement was again evaluated
+during full-text screening using a sample of 30 studies, yielding a Fleiss’ Kappa value of 0.70, indicating substantial
+agreement. Disagreements and uncertain cases were resolved through discussion among the reviewers, with a third
+experienced researcher consulted when consensus could not be reached. The remaining studies were then evenly
+distributed between same two researchers, with each researcher performing the full-text assessment of their assigned
+studies using the agreed criteria. Following full-text assessment, 123 studies satisfied the final eligibility criteria and were
+retained as primary studies. No study was excluded solely on the basis of methodological quality, as the objective was to
+provide broad coverage of an emerging research area. Instead, differences in experimental reporting and methodological
+completeness were considered during data extraction, evidence synthesis, and interpretation of the findings.
+
+3.5     Data Extraction
+After study selection, we performed data extraction using the structured form shown in Table 5. Similar to the study
+selection process, data extraction was conducted collaboratively by multiple researchers. Before extracting data from all
+primary studies, two researchers independently extracted information from a common sample of 10 studies using the
+Manuscript submitted to ACM
+Towards Energy-Efficient Large Language Model Inference: A Systematic Literature Review                                        7
+
+                                                Table 5. Data extraction form.
+
+
+           Item                 Extracted Information
+           Optimization level   Classifies the study as input-, model-, deployment-, or hardware-level optimization.
+           Stage impact         Identifies whether the method affects prefill, decode, or both inference stages.
+           Model category       Groups models by size: small (≤7B), medium (8–30B), or large (>30B).
+           Model family         Identifies the model architectures or families evaluated in the study.
+           Energy metrics       Captures reported metrics such as energy, energy@k, energy/token, power, or emissions.
+           Measurement tool     Identifies tools used for measurement, such as CodeCarbon, pyNVML, RAPL, or others.
+           External hardware    Records whether external energy measurement devices were used, where applicable.
+           Dataset considered   Captures the datasets, benchmarks, or workloads used for evaluation.
+           Energy reduction     Records reported energy savings or reduction values, where available.
+           Trade-off reported   Identifies trade-offs involving energy, accuracy, and latency.
+
+
+initial extraction form. The extracted results were compared in joint discussions to identify differences in interpretation,
+inconsistencies in categorization, and ambiguous fields. These discussions were used to refine the extraction guidelines
+and establish a consistent interpretation of each field.
+    Once agreement on the extraction procedure was reached, the primary studies were randomly distributed among
+two researchers for full data extraction. To reduce errors associated with single-researcher extraction, an independent
+reviewer independently cross-checked 15 randomly selected samples of the extracted data for each reviewer. Any
+discrepancies, ambiguous cases, or unclear categorizations identified during extraction or cross-checking were discussed
+jointly and resolved by consensus. Only information explicitly reported in the primary studies was recorded; unavailable
+information was marked as Not Specified rather than inferred. The finalized dataset was then used for data synthesis
+and analysis across the three RQs.
+
+3.6    Data Extraction Form
+After selecting the primary studies, we designed a data extraction form, shown in Table 5, to systematically collect
+information relevant to all three RQs. The form captures the optimization level and inference stage, model characteristics,
+energy metrics and measurement approaches, datasets, reported energy reductions, and trade-offs with accuracy or
+latency. These fields enabled consistent comparison across studies and supported the identification of optimization
+trends, evaluation practices, and research gaps. Table 6 presents the optimization-level categories used for RQ1, based
+on where the proposed techniques are applied: input, model, deployment, hardware, or multiple levels. The detailed
+energy-reduction and trade-off analyses supporting RQ2 are presented in the main paper. To improve readability, detailed
+RQ3 extraction results, including model characteristics, energy metrics, measurement tools, external measurement
+hardware, and datasets or benchmarks, are provided in the Appendix.
+
+4     Results and Synthesis
+RQ1: What techniques are proposed to reduce energy consumption during LLM inference, and at which
+levels are they applied?
+4.1    Input Factors
+4.1.1 Prompt Optimization. The core idea of prompt compression is to reduce the length of the input prompt while
+preserving the quality of the generated output. By decreasing the number of input tokens, the model processes fewer
+tokens during the prefill stage, leading to reduced latency and lower energy consumption. Energy-efficient prompt
+                                                                                                      Manuscript submitted to ACM
+8                                                                                       Sabiya, Syed, Rupinder, Marin, and Arghavan
+
+                                                  Table 6. Optimization-level categories
+
+Optimization      Primary Studies (PS)                                                                                                      Total
+Level
+Input             [43, 96, 123, 141, 146, 150]                                                                                              6
+Model             [7, 16, 26, 39, 48, 51, 94, 105, 108, 125, 129, 130, 132, 138, 139]                                                       15
+Deployment        [3, 8, 9, 17, 18, 32, 55, 63, 74, 81, 95, 102, 121, 124, 126, 142, 143, 148, 151, 153, 164, 165, 179, 188, 190, 199] 26
+Hardware          [19, 44, 56, 58, 64, 78, 82, 115, 128, 134, 140, 156, 181, 193, 194, 198]                                                 16
+Multi-level Opti- [1, 6, 12, 13, 23, 29, 33–37, 40, 42, 45, 47, 49, 60, 62, 65, 66, 68, 69, 75, 77, 83, 84, 88, 90, 93, 100, 101, 103, 104, 60
+mization          122, 127, 131, 135, 137, 145, 154, 155, 157, 159, 160, 162, 163, 166, 167, 170–175, 177, 178, 180, 184, 187, 191]
+
+
+
+engineering practices in [123] demonstrated varying degrees of energy savings, with overall reductions in GHG (Green
+House Gas) emissions ranging from 39% to 48%. In [150], the authors released a taxonomy of energy sensitive prompt
+elements that preserve accuracy while significantly lowering energy cost and observed that green prompts reduce
+energy usage by 20–45% at iso-accuracy and achieves up to 1.6× improvement in Tokens-per-Joule.
+
+4.1.2    Output Length Control. Output length control aims to reduce energy consumption by limiting unnecessary
+token generation. One approach is format controls, which enforce structured outputs such as JSON, XML, YAML, or
+fixed templates to reduce verbosity. TOON [96] shows that structured output formats reduce token generation by
+15.3–49.4% and decoding emissions by 76.9–87.6%.
+
+4.1.3    Stop Criteria. Stop criteria reduce energy consumption by terminating generation once sufficient output has
+been produced. One approach is rule-based semantic stopping, where generation ends when a predefined condition
+indicating task completion is satisfied. For example, authors in [141] applies babbling suppression to code generation
+by executing unit tests during decoding and stopping generation once all tests pass. This approach reduces unnecessary
+token generation and achieves energy savings of up to 89%.
+
+4.1.4    Context Construction. Context construction aims to reduce inference cost by controlling the information
+provided to the LLM before generation. This includes selecting relevant context, retrieving external knowledge when
+necessary, reusing previous responses, and limiting unnecessary tool usage.
+
+    Token Pruning. Token pruning reduces computation by removing less important input tokens before they are
+processed by later transformer layers. This reduces computational cost, memory usage, and latency, especially for long
+sequences. ANTS [146] dynamically estimates token importance and retains only the most relevant tokens for further
+processing. By reducing the number of processed tokens, ANTS consumed significantly less energy across multiple
+tasks, leading to an average reduction of 19.6% in energy usage compared to the baseline model.
+
+    RAG Activation and Retrieval Control. Retrieval scope and depth can be controlled through retrieval capping, which
+limits the number of retrieved passages by selecting only the top-𝑘 most relevant results and discarding the rest. In [43],
+the authors report that increasing the similarity threshold to 0.78 reduces energy by 20.7%, and to 0.88 reduces energy
+by 51.0% with accuracy trade-offs at aggressive thresholds.
+
+4.2     Model Factors
+4.2.1    Model Size and Architecture Controls.
+Manuscript submitted to ACM
+Towards Energy-Efficient Large Language Model Inference: A Systematic Literature Review                                                           9
+
+
+   Architecture Choice (Dense/MoE, Layer/Width Variants). The goal of selecting an efficient architecture is to meet the
+required quality and minimize computation and memory. In a Mixture-of-Experts (MoE) model, the work per token
+can be reduced because only a small subset of experts is activated for each token. TokenPowerBench [108] reported
+that Mixtral-8×7B (MoE) uses roughly similar energy per token as a dense 8B, yet achieves quality closer to a much
+larger dense model; importantly, sparse routing (only two experts per token) reduces energy per token by about 2–3×
+compared to dense models with similar accuracy.
+
+   Mixture of Attention Spans. Mixture of Attention Spans (MoA) assigns different sliding-window attention lengths to
+individual attention heads and transformer layers based on their attention patterns. This improves inference efficiency
+while maintaining long-context modeling capabilities. The authors in [39] show that MoA increases the effective context
+length by 3.9× while maintaining the same average sliding-window length. MoA improves retrieval accuracy by 1.5–7.1×
+over uniform sliding-window attention and reduces energy per output token by 8.7–10× with lower GPU power.
+
+4.2.2   Numerical Precision and Quantization Controls. Numerical precision and quantization techniques reduce
+inference energy by lowering the precision of model computations, weights, or activations, or by improving how
+quantized models are stored and executed. Table 7 summarizes the main approaches and their reported benefits.
+
+                   Table 7. Numerical Precision and Quantization Techniques for Energy-Efficient LLM Inference
+
+ Technique                      Mechanism                                                  Example Reported Findings
+ Mixed-Precision    Inference   Uses lower-precision floating-point formats instead of     Reduces GPU energy consumption by up to 4 × during
+ (FP16/BF16)                    FP32 for most computations, reducing computational         prefill, while decode energy per token remains largely
+                                and memory overhead.                                       unchanged due to memory-bound execution [26].
+ Post-Training   Quantization   Quantizes model weights and, in some cases, activations    Post-training quantization (q3/q4) reduces inference en-
+ (PTQ)                          after training using formats such as INT8, INT4, weight-   ergy per token by up to 79% compared with FP16 on a
+                                only, or W8A8.                                             Raspberry Pi [51].
+ Activation-Aware Quantiza-     Uses activation patterns to identify important weights     AWQ INT4 and related quantized variants consume ap-
+ tion (AWQ)                     and preserve them during low-bit quantization.             proximately 2–2.5 × less energy per prompt than unquan-
+                                                                                           tized LLaMA 3.1 8B at the same output length [16].
+ Hybrid / Mixed-Precision       Applies lower precision to most model components           QServe W4A8KV4 achieves up to 30% lower energy per
+ Quantization                   while retaining higher precision for sensitive layers or   token [138]. FGMP reduces inference energy by 14% and
+                                blocks.                                                    weight memory by 30% with less than 1% perplexity degra-
+                                                                                           dation [48].
+ Adaptive Quantization          Dynamically selects numerical precision during infer-      Adaptive selection among INT4, INT8, FP16, and FP32
+                                ence according to input complexity or energy conditions.   achieves up to 59% energy savings [94].
+ Model Representation (GGM-     Uses optimized representations for storing and execut-     GGML and GGUF consume 308 mWh and 318 mWh, re-
+ L/GGUF)                        ing quantized models, reducing memory traffic and im-      spectively. GGUF achieves 342.11 tokens/s and 3.42 token-
+                                proving runtime efficiency.                                s/mWh [132].
+
+
+
+
+4.2.3   Activation Pruning / Freezing. These techniques reduce inference cost by avoiding unnecessary activation
+computations inside the model. In activation pruning, low-magnitude activations are masked or skipped because they
+contribute little to the final output. In activation freezing, activations that are close to zero or change minimally are
+reused instead of being recomputed. Eco-Transformers [139] combines dynamic weight masking and activation freezing
+to improve transformer efficiency without modifying the model architecture. This approach reduced CO2 emissions by
+up to 56.1% and inference latency by upto 47.0%, while maintaining output quality.
+
+4.2.4   Token and Layer Reduction Controls.
+                                                                                                                     Manuscript submitted to ACM
+10                                                                                 Sabiya, Syed, Rupinder, Marin, and Arghavan
+
+                          Table 8. Batching and Scheduling Techniques for Energy-Efficient LLM Inference
+
+
+ Technique                 Mechanism                                             Example Reported Findings
+ Continuous Batching       Dynamically adds and removes requests between         Text Generation Inference (TGI) reduces mean en-
+                           decoding steps to improve GPU utilization and         ergy consumption by 12.5× compared with sequential
+                           reduce sequential serving overhead.                   serving and by up to 100× when combined with fixed
+                                                                                 inter-arrival shaping [26].
+ Dynamic Batching          Groups incoming requests into dynamically sized       A CPU-based inference engine combining dynamic
+                           batches according to workload conditions, im-         batching, memory-tiled KV-cache management, and
+                           proving utilization and reducing per-request          NUMA-aware scheduling achieves 18–22× higher
+                           overhead.                                             token-generation throughput and 48.9% lower power
+                                                                                 consumption than an A100 GPU-based setup [126].
+ Layered Prefill Sched-    Partitions prefill computation across groups of       Layered Prefill improves TTFT, end-to-end latency,
+ uling                     transformer layers and interleaves prefill with de-   and serving efficiency for MoE models while reducing
+                           coding, reducing repeated expert-weight loading       per-token energy by up to 22% [74].
+                           and memory traffic.
+
+
+
+     Dynamic Token Compression (DTC) and Adaptive Layer Pruning(ALP). Dynamic token compression compresses the
+redundant or low-entropy tokens before inference, while ALP skips unnecessary layers based on input complexity.
+Potkins et al. [125] propose Dynamic Token Compression (DTC) and ALP to reduce redundant token processing and
+selectively skip unnecessary layers during inference. This approach reduces power consumption by 38.0% and inference
+time by 36.6%, while improving perplexity, BLEU score, and hallucination rate.
+
+4.2.5    Decoding Strategy Controls. Decoding strategy controls influence how tokens are selected during generation
+and can significantly affect inference cost.
+
+     Speculative Decoding (Draft-and-Verify). Speculative decoding improves efficiency by using a smaller draft model to
+propose multiple tokens, which are then verified by a larger target model. Authors in [130] propose a joint draft-and-
+verify approach that accepts multiple draft tokens jointly to reduce expensive large-model decoding iterations and
+achieves 23.6% lower energy consumption than vanilla speculative decoding.
+
+     Sampling Policy Control (Top-k, Top-p, Temperature). Sampling policy control restricts the set of candidate tokens
+during generation to reduce decoding complexity. Techniques such as top-k, top-p (nucleus sampling), and temperature
+scaling balance randomness and computational cost. Authors in [105] show that sampling-based decoding strategies
+such as top-p can provide competitive quality with lower GPU energy than beam search in some tasks. On GSM8K,
+top-p reduced energy consumption from 14.44 Wh to 12.78 Wh, with only a small decrease in exact-match accuracy
+from 0.87 to 0.84.
+
+4.3     Deployment Factors
+4.3.1 Batching and Scheduling. Batching and scheduling techniques improve inference efficiency by controlling
+how requests are grouped and executed on available hardware resources. Table 8 summarizes the main approaches and
+their reported benefits.
+
+4.3.2    Elastic Provisioning Controls. Elastic provisioning controls reduce inference energy by dynamically adjusting
+serving resources (e.g., GPUs) to match workload demand.
+Manuscript submitted to ACM
+Towards Energy-Efficient Large Language Model Inference: A Systematic Literature Review                                           11
+
+                     Table 9. Routing and Model Selection Techniques for Energy-Efficient LLM Inference
+
+
+ Technique                  Mechanism                                         Example Reported Findings
+ Task-Aware Model Selec-    Routes requests according to task complexity      GreenServ uses dynamic context-aware routing and
+ tion                       and resource requirements, assigning sim-         reduces cumulative energy consumption by 31% while
+                            pler queries to smaller models and more dif-      improving accuracy by 22% [199].
+                            ficult queries to larger models.
+ Confidence-Based Rout-     Processes a query first with a smaller model      HYBRIDSERVE reports up to 19.8× lower energy con-
+ ing                        and forwards it to a larger model only when       sumption than state-of-the-art DNN serving systems
+                            confidence falls below a predefined thresh-       [179]. Another approach reduces environmental cost
+                            old.                                              by 39% while improving response quality by 3.3% [164].
+ Carbon-Aware Schedul-      Routes requests or allocates workloads ac-        GAR jointly considers carbon emissions, accuracy, and
+ ing / Workload Alloca-     cording to carbon intensity, renewable-           latency when routing queries, reducing CO2 emissions
+ tion                       energy availability, hardware efficiency, elec-   by 74% compared with always using the largest model
+                            tricity cost, and performance requirements.       [9].
+
+
+
+   Traffic-Aware Autoscaling (Scale Up/Down). Traffic-aware autoscaling dynamically adjusts the number of active
+serving instances based on workload demand and system utilization. By scaling resources up during peak periods and
+down during low demand, it reduces idle energy consumption while maintaining service-level objectives. throttLL’eM
+[63] employs SLO-aware autoscaling and reports up to 43.8% lower energy consumption than NVIDIA Triton, with
+average savings of 24.7%.
+
+   Instance Scaling / Idle Instance Shutdown. Scale-to-zero techniques reduce energy consumption by shutting down or
+consolidating underutilized serving instances during low-traffic periods. While this can introduce cold-start latency, it
+enables significant savings by minimizing idle capacity. DynamoLLM [143] achieves a similar effect through dynamic
+server consolidation, reducing service-level energy consumption by approximately 4.1% while meeting latency SLOs.
+
+4.3.3   Memory Management.
+
+   KV-cache Reuse/Prefix Caching. KV-cache reuse improves inference efficiency by reusing previously computed
+key-value states instead of recomputing them. Prompt caching avoids repeated prefill computation, while KV-cache
+sharing enables multiple requests to access the same cached states until their outputs diverge. GreenCache [148] is
+a carbon-aware KV-cache management framework that dynamically allocates cache resources based on workload
+and latency requirements. By balancing the benefits of cache reuse against SSD storage overhead, it reduces carbon
+emissions by an average of 15.1% and up to 25.3% for Llama-3 70B workloads.
+
+   Pre-stored Attention Matrices. Pre-stored attention matrices reduce inference cost by reusing previously computed
+attention-related information instead of recomputing it for frequently occurring tokens. StoreLLM [153] pre-stores
+and reuses KVQ matrices across inference requests, replacing repeated KVQ computation with storage access. This
+approach achieves up to 1.45× energy savings compared with state-of-the-art LLM inference systems.
+
+4.3.4 Semantic Caching. Semantic caching reduces the number of LLM inference calls by reusing responses to identical
+or semantically similar queries. Across five reasoning strategies, five benchmarks, and three LLMs, [124] yields roughly
+25% cost savings and 35% CO2 reduction on average, and achieves up to ∼60% cost/carbon reduction by eliminating
+redundant generations in benchmarking and ablation settings.
+                                                                                                          Manuscript submitted to ACM
+12                                                                       Sabiya, Syed, Rupinder, Marin, and Arghavan
+
+
+4.3.5    Routing & Model Selection Controls. Routing and model selection techniques reduce inference energy by
+directing requests to suitable models or execution configurations based on query complexity, confidence, or carbon
+intensity. Table 9 summarizes the main approaches and their reported benefits.
+
+4.3.6    Hardware-Aware Scheduling and Resource Allocation. Hardware-aware scheduling and resource allocation
+improve inference efficiency by matching workloads to appropriate hardware resources and dynamically managing
+resource allocation based on performance and energy requirements. These approaches optimize where and how
+inference requests are executed across heterogeneous or shared hardware environments. Authors in [3] show that
+hybrid routing across NVIDIA H100 and RTX 4090 GPUs can balance throughput, latency, cost, and sustainability under
+SLO constraints.
+
+4.3.7    Parallelism & Disaggregated Serving. Parallelism and disaggregated serving improve inference efficiency by
+optimizing how computation is distributed across multiple devices.
+
+     Right-Sized Parallelism. Right-sized parallelism dynamically selects the minimum number of devices required to
+satisfy latency requirements. Using too many devices can increase communication and synchronization overhead, leading
+to additional energy consumption and underutilized resources, while using too few devices may increase execution
+time and energy per request. DynamoLLM [143] dynamically switches among TP2, TP4, and TP8 configurations based
+on workload characteristics, reducing energy consumption by approximately 7%, operational carbon emissions by 38%,
+and customer costs by 61% while meeting latency SLOs.
+
+     Disaggregated Serving. Disaggregated serving separates different stages of LLM inference across different GPUs or
+machines to improve resource utilization. Since the prefill stage is usually compute-intensive and the decoding stage
+is more memory-intensive, assigning them to suitable hardware can reduce cost, power consumption, and latency.
+Splitwise [121] assigns prompt computation and token generation to different machines, achieving up to 1.4× higher
+throughput at 20% lower cost and 2.35× higher throughput under the same cost and power budgets.
+
+4.4     Hardware / Platform Power Management Controls
+4.4.1    Hardware Power Management.
+
+     DVFS / Clock Scaling. Dynamic Voltage and Frequency Scaling (DVFS) adjusts processor or GPU operating frequencies
+to match workload requirements. Since prefill is typically compute-bound while decode is more memory-bound,
+different frequency settings can be applied to balance energy consumption and latency. Zhang et al. [193] showed that
+adjusting GPU frequency according to workload conditions can significantly improve energy efficiency by 70.83% with
+performance degradation of 2.18–12.49% compared to running the GPU at its maximum frequency.
+
+     Power Capping. Power capping limits the maximum power draw of GPUs or other accelerators during inference.
+By restricting peak power consumption, it can reduce energy usage and thermal overhead, although excessive power
+limits may increase execution time. Samsi et al. [134] shows that reducing the power cap of NVIDIA A100 GPUs from
+250W to 175W lowers inference energy by 23.21%, while a 150W cap achieves 32.76–34.66% energy savings at the cost
+of increased runtime. Zhao et al. [194] demonstrated that GPU power capping reduced LLaMA-65B inference energy
+by 22–24% with only a 5–8% performance degradation, indicating that moderate power limits can improve energy
+efficiency with relatively small latency overheads.
+Manuscript submitted to ACM
+Towards Energy-Efficient Large Language Model Inference: A Systematic Literature Review                                          13
+
+                              Table 10. Hardware Accelerators for Energy-Efficient LLM Inference
+
+
+ Accelerator Type      Mechanism                                       Example Reported Findings
+ CIM / PIM             Performs computation closer to the stored       A DRAM-based PIM architecture achieved 21.9× higher
+                       data to reduce data movement between mem-       energy efficiency and 1.3× higher throughput [140]. Related
+                       ory and processing units.                       CIM/PIM approaches also report improved energy efficiency
+                                                                       for Transformer and generative AI workloads [82, 160].
+ In-Storage Process-   Executes parts of the inference or retrieval    An in-storage retrieval system for RAG achieved 13× higher
+ ing (ISP)             pipeline within or near storage devices, re-    performance and 55× higher energy efficiency without sac-
+                       ducing data transfers among storage, mem-       rificing quality [19].
+                       ory, and processors [58].
+ ASIC / Dataflow Ac-   Uses specialized hardware and optimized         A custom ASIC that embeds LLM weights directly in hard-
+ celerators            dataflows to improve tensor execution, in-      ware achieved 49.6× higher energy efficiency while operat-
+                       crease data reuse, and reduce memory-access     ing at only 1.13 W device power [78].
+                       overhead.
+ TPU / NPU             Uses specialized tensor and matrix-processing   A CIM-MXU-based TPU approach achieved up to 27.3×
+                       engines together with optimized memory hi-      lower MXU energy consumption and improved inference
+                       erarchies and workload-aware execution.         performance by up to 44.2% for LLMs.
+ FPGA                  Uses reconfigurable dataflows, fine-grained     An FPGA accelerator for ternary LLMs achieved up to 19×
+                       parallelism, and workload-specific hardware     higher power efficiency than Jetson Orin Nano and 8×
+                       structures for efficient LLM execution.         higher power efficiency than NVIDIA A100 [181]. Addi-
+                                                                       tional FPGA-based approaches [44, 56, 128] demonstrate
+                                                                       significant energy savings while maintaining competitive
+                                                                       inference performance.
+
+
+
+
+4.4.2    Hardware Accelerators. Hardware accelerators reduce inference energy through architectural specialization,
+improved data movement, and workload-specific execution. Table 10 summarizes the main accelerator types and their
+reported benefits.
+
+
+4.5     Cross-Level Optimization Strategies
+Cross-level optimization jointly optimizes multiple layers of the LLM inference stack, including input, model, deployment,
+and hardware. By coordinating decisions across these layers, such approaches can reduce computation, improve resource
+utilization, and achieve better energy efficiency than isolated optimizations. Table 11 summarizes the main strategies.
+
+
+  Summary: Energy-efficient LLM inference research spans input, model, deployment, and hardware levels, with
+  many studies also adopting multi-level optimization. Among single-level approaches, deployment-level optimiza-
+  tion is most common, followed by hardware, model, and input-level optimization. Multi-level optimization appears
+  in 60 studies, highlighting growing interest in cross-layer approaches, while input-level optimization remains
+  comparatively underexplored.
+
+
+RQ2: What trade-offs exist between energy consumption, latency, and accuracy in LLM inference?
+Addressing this RQ requires comparing the trade-offs reported across the selected studies. We systematically examined
+how energy-saving techniques affect inference latency and model accuracy across different optimization levels.
+                                                                                                        Manuscript submitted to ACM
+14                                                                                                Sabiya, Syed, Rupinder, Marin, and Arghavan
+
+                         Table 11. Cross-Level Optimization Strategies for Energy-Efficient LLM Inference
+
+ Strategy             Joint Optimization                                                          Example Reported Findings
+ Input–Deployment     Combines prompt optimization with runtime inference manage-                 SPROUT dynamically selects generation directives based
+                      ment, dynamically adapting prompt or generation strategies ac-              on grid carbon intensity and generation quality to produce
+                      cording to energy, carbon intensity, and response-quality require-          concise responses and reduce decoding-related carbon
+                      ments [42, 77].                                                             emissions [77].
+ Input–Model          Jointly reduces input information and adapts the model architec-            A MobileVLMv2 framework combining image-token prun-
+                      ture to efficiently process the optimized input.                            ing with cross-modal sliding-window attention reduces
+                                                                                                  runtime energy by 51.9% with a 3.5 percentage-point de-
+                                                                                                  crease in accuracy [65].
+ Model–               Combines model-level optimization with deployment strategies                A framework combining model quantization with local
+ Deployment           according to workload demands and available system resources                inference reduces energy consumption and carbon emis-
+                      [36, 68, 145].                                                              sions by up to 55% while maintaining comparable accuracy
+                                                                                                  [68].
+ Deployment–          Coordinates serving strategies, scheduling, request routing, and            VoltanaLLM jointly optimizes request routing and GPU
+ Hardware             hardware controls such as frequency scaling and accelerator man-            frequency for disaggregated prefill–decode inference, re-
+                      agement [12, 33, 45, 49, 60, 66, 83, 88, 90, 93, 101, 104, 135, 157, 162,   ducing end-to-end energy by up to 36.3% while maintain-
+                      163, 174, 184].                                                             ing high SLO attainment [184].
+ Model–               Jointly coordinates model execution, inference scheduling, and het-         GreenLLM combines speculative decoding, disaggregated
+ Deployment–          erogeneous hardware allocation to reduce computation, communi-              serving, and heterogeneous GPU deployment, reducing
+ Hardware             cation overhead, and carbon emissions [13, 37, 47, 122, 137, 171].          total carbon emissions by up to 40.6% while meeting la-
+                                                                                                  tency SLOs [137].
+ Model–Hardware       Adapts model optimization to hardware characteristics such as               HALO jointly optimizes quantization and hardware execu-
+                      processing units, memory hierarchy, numerical precision, and                tion using circuit-level characteristics and DVFS, achiev-
+                      power-management mechanisms [1, 6, 23, 29, 34, 35, 40, 62, 69,              ing 51% energy savings and an average 270% improvement
+                      75, 84, 100, 103, 127, 131, 154, 155, 159, 160, 166, 167, 170, 172, 173,    in inference performance with minimal accuracy degrada-
+                      175, 177, 178, 180, 187, 191].                                              tion [62].
+
+
+
+
+     Input-Level Trade-off Analysis. Table 12 summarizes the trade-offs associated with input-level optimization
+techniques. Among the six reviewed studies, all reported energy savings, five (83.3%) evaluated accuracy, and only
+three (50%) reported latency. Consequently, only 3 (50%) studies assessed energy consumption, latency, and accuracy
+simultaneously, highlighting that comprehensive trade-off evaluations remain limited.
+     Overall, the reviewed studies indicate that reducing energy consumption does not necessarily require sacrificing
+accuracy. Semantic stopping [141] achieved energy savings of up to 89% with only minor accuracy variation, prompt
+optimization [150] reduced energy consumption by 20–45% without reported accuracy loss, and adaptive token pruning
+[146] reduced energy consumption by 19.6% while improving model performance. These results suggest that eliminating
+redundant computation is generally more effective than reducing model capability.
+     Energy consumption also appears to be more strongly correlated with latency than with accuracy. Techniques that
+reduce the amount of processed information or generated tokens typically lower both energy consumption and response
+time. For example, RAG capping [43] reduced energy consumption and latency by 60% and 77%, respectively, while
+adaptive token pruning achieved reductions of 19.6% and 25%. Although only three studies reported latency, none
+observed an increase in latency while reducing energy consumption.
+     The primary trade-off arises when energy savings are achieved by limiting information available to the model.
+Techniques such as semantic stopping, prompt optimization, and adaptive token pruning preserve relevant information
+and therefore maintain or improve accuracy. In contrast, RAG capping [43] and format controls [96] reduce computation
+by restricting contextual information or generation, leading to degraded output quality. Notably, larger energy savings
+do not necessarily imply greater accuracy loss: semantic stopping achieved the largest reported energy reduction while
+preserving accuracy, whereas RAG capping produced smaller energy savings but substantially reduced accuracy.
+Manuscript submitted to ACM
+Towards Energy-Efficient Large Language Model Inference: A Systematic Literature Review                                         15
+
+                                         Table 12. Input-Level Trade-off Analysis
+
+
+          Ref. Technique                 Energy      Carbon                         Accuracy                     Latency
+          [141] Semantic Stopping        ↓89%        -                              ±2%                          -
+          [43] RAG Capping               ↓60%        -                              ↓11–71%                      ↓77%
+          [123] Prompt Design            ↓39%        ↓48%                           -                            -
+          [150] Prompt Optimization      ↓20–45%     -                              Maintained                   -
+          [146] Token Pruning            ↓19.6%      -                              Slightly improved            ↓25%
+          [96] Format Controls           ↓15–49%     ↓77–88%                        Decreased                    Mixed
+
+
+
+  Overall, semantic stopping, prompt optimization, and adaptive token pruning provide the most favorable trade-offs
+between energy consumption, latency, and accuracy. Among them, adaptive token pruning represents the most favorable
+approach by simultaneously reducing energy consumption and latency while improving accuracy.
+
+  Summary: Input-level optimization generally reduces energy consumption by eliminating redundant computation.
+  Energy consumption is more strongly associated with latency than accuracy, with energy reductions typically
+  accompanied by lower latency. Accuracy degradation primarily occurs when contextual information or generated
+  content is restricted.
+
+
+  Model-Level Trade-off Analysis. Model-level optimization improves the sustainability of LLM inference by reducing
+the computational and memory requirements of the model itself. Table 13 summarizes the reported trade-offs among
+energy efficiency, accuracy, and latency. Among the fifteen reviewed studies, ten (66.7%) reported direct energy
+reductions, three (20.0%) evaluated energy efficiency improvements, one (6.7%) focused on carbon emission reduction,
+and one (6.7%) reported power reduction. Consequently, all studies assessed at least one sustainability-related metric.
+Furthermore, twelve studies (80.0%) evaluated accuracy, twelve (80.0%) reported latency, and eleven (73.3%) jointly
+assessed energy, accuracy, and latency, enabling comprehensive trade-off analysis.
+  The relationship between energy consumption and latency varies across optimization techniques. Methods that
+reduce computational complexity or memory traffic generally improve both energy efficiency and inference speed. For
+example, PTQ [51] reduced energy consumption by 79% and latency by 69%, adaptive quantization [94] reduced energy
+by 59% while improving latency, and self-pruning with activation freezing [139] reduced CO2 emissions by 34.2–56.1%
+together with latency by 12.1–47.0%. In contrast, techniques that introduce additional routing or verification overhead
+may reduce energy at the expense of response time. MoA attention [39] achieved the largest energy reduction (8.7–10×)
+but increased latency by 6.6–8.2×, while speculative beam decoding [129] reduced energy by 1.8–2.5× with a latency
+increase of 1.5–1.9×.
+  Accuracy is generally preserved when optimization removes redundant computation rather than task-relevant
+information. Adaptive quantization [94], speculative beam decoding [129], FGMP [48], and token compression with
+layer pruning maintain or even improve accuracy while reducing energy consumption. In contrast, aggressive mixed-
+precision quantization and excessive pruning can significantly degrade performance by compressing sensitive weights
+or removing important tokens, layers, or activation patterns.
+  Overall, the results indicate that energy consumption is more strongly associated with latency than with accuracy.
+Both energy and latency are primarily determined by computational complexity and memory access, whereas accuracy
+depends on preserving task-relevant information. Among the reviewed techniques, adaptive quantization, self-pruning
+                                                                                                        Manuscript submitted to ACM
+16                                                                               Sabiya, Syed, Rupinder, Marin, and Arghavan
+
+                                              Table 13. Model-Level Trade-off Analysis
+
+
+     Ref.    Technique                                 Energy / Carbon / Power             Accuracy            Latency
+                                                        A. Energy Reduction
+     [39]    MoA Attention                                    ↓8.7–10×                      <1% loss          ↑6.6–8.2×
+     [26]    Mixed Precision Inference                           ↓4×                            –               ↓10×
+     [108]   Architecture Choice                                ↓2–3×                           –                 –
+     [16]    AWQ                                               ↓2–2.5×                          –                 –
+     [129]   Speculative Beam Decoding                        ↓1.8–2.5×                    Maintained         ↑1.5–1.9×
+     [51]    PTQ                                                 ↓79%                    0.17–0.45 drop         ↓69%
+     [94]    Adaptive Quantization                               ↓59%                      Maintained         Improved
+     [138]   MP Quantization                                     ↓30%                         ↓92%              ↓70%
+     [130]   Speculative Decoding                               ↓23.6%                        ↑43%             ↑1.26×
+     [48]    FGMP                                                ↓14%                       <1% loss              –
+                                                        B. Carbon Reduction
+     [139]   Self-Pruning + Activation Freezing            ↓34.2–56.1% CO2                Maintained         ↓12.1–47.0%
+                                                        C. Power Reduction
+     [125]   Token Compression + Layer Prun-                Power ↓38.0%                   Improved             ↓36.6%
+             ing
+                                                  D. Energy-Efficiency Improvement
+     [7]     k-Quantization / BitNet Q1.58             ↑4–60× energy efficiency           Maintained           Improved
+     [132]   GGUF/GGML 4-bit Quantization           308–318 mWh; best tokens/mWh         Minimal Loss        290–342 tok/s
+     [105]   Sampling Policy Control                        3.83–12.78 Wh                 Maintained       1.29–4.18 s/query
+
+
+
+with activation freezing, token compression with layer pruning, and GGUF/GGML quantization [132] demonstrate the
+most favorable approaches by reducing energy while maintaining or improving accuracy and latency. In contrast, MoA
+attention and speculative beam decoding provide substantial energy savings with little or no accuracy degradation but
+are less suitable for latency-sensitive applications because of their additional overhead.
+
+     Summary: Model-level optimization generally reduces energy consumption by lowering computational complexity.
+     Energy is more strongly associated with latency than accuracy, while accuracy is largely preserved when redundant
+     computation is removed. However, aggressive quantization and pruning may degrade accuracy, and techniques
+     requiring additional routing or verification stages can increase latency despite improving energy efficiency.
+
+
+     Deployment-Level Trade-off Analysis. Tables 14 and 15 summarize the trade-offs associated with deployment-level
+optimization techniques. Among the twenty-six reviewed studies, fourteen (53.84%) reported direct energy reductions,
+six (23.07%) reported carbon reductions, two (7.69%) reported power reductions, and four (15.38%) evaluated energy
+efficiency improvements. Consequently, all studies assessed at least one energy-related metric. In addition, twenty
+studies (76.92%) evaluated accuracy, twenty-five (96.15%) reported latency, and nineteen (73.07%) jointly assessed energy,
+accuracy, and latency, providing a comprehensive basis for trade-off analysis.
+     Deployment-level optimization generally preserves model quality (accuracy) because it improves inference man-
+agement, scheduling, and resource utilization without modifying model parameters. Techniques such as caching,
+autoscaling, compiler optimization, GPU scaling, layered prefill scheduling, disaggregated serving, and KV-cache reuse
+Manuscript submitted to ACM
+Towards Energy-Efficient Large Language Model Inference: A Systematic Literature Review                                           17
+
+                                 Table 14. Deployment-Level Trade-off Analysis: Energy Reduction
+
+
+ Ref.    Technique                         Energy                               Accuracy                 Latency
+ [151]   Continuous batching               ↓42× energy/token                    –                        ↑3.6× gen. time
+ [179]   Cascade routing                   ↓up to 19.8×                         90.5%→89.8%              ↑1.7–8.9× throughput
+ [102]   SLIT scheduling                   Cost ↓96% vs Helix; ↓99% vs Split-   Maintained               TTFT ↓81%; ↓73%
+                                           wise
+ [188]   Context routing                   ↓67.5%                               93.6% retained           ↓68%
+ [95]    Dynamic routing                   ↓62%                                 99.1%                    ↓52–55%
+ [63]    Autoscaling                       ↓43.8%                               Maintained               Meets p99 SLOs
+ [81]    Complexity-aware        query     ↓40.4% avg.; up to ↓81.9%            89.6–90.7%; retained     148.6 tok/s (↑55.1% vs.
+         routing                                                                                         Llama-3.1-8B)
+ [199]   Task-aware routing                ↓31%                                 ↑22%                     7.77 ms overhead
+ [124]   Caching                           ↓25% cost                            Maintained               ↓up to 6×
+ [74]    Layered prefill                   ↓up to 22%                           Maintained               TTFT ↓up to 70%; E2E
+                                                                                                         ↓41%
+ [17]    Energy routing                    Energy ↓>18%; MMLU: 0.77 Wh/-        MMLU 58.17%; ARC-C       0.20–25.5 s
+                                           query; ARC-C: 0.95 Wh/query          74.66%
+ [142]   GPU scaling                       ↓up to 15%; 1.6 GHz uses <80% en-    Maintained               TTFT/TBT under SLOs
+                                           ergy vs 2.0 GHz
+ [55]    Compiler optimization             ↓13.5% 1B Q4; ↓5.3% 3B Q4; ≈↓12%     Maintained               Runtime ↓19.5%; ↓5.3%;
+                                           1B Q8                                                         ≈↓11.5%
+ [143]   Parallelism                       ↓7%                                  –                        Meets SLOs
+
+
+                       Table 15. Deployment-Level Trade-off Analysis: Carbon, Power, and Energy-Efficiency
+
+
+Ref. Technique                    Result                                               Accuracy              Latency
+
+                                                        A. Carbon Reduction
+
+[9] Carbon routing             ↓74% CO2 ; 2.2–12.0 Wh/1k tokens                     0.737 macro acc.         703 ms
+[164] Environmental-cost rout- ↓39% CO2                                             ↑3.3% quality            0.0976 s
+      ing
+[148] KV-cache reuse           ↓15.1% avg.; up to ↓25.3%                            –                        >90% SLO attainment
+                               QoR=1: 121 MWh; QoR=0.5: 87 MWh;
+[165] Carbon scheduling                                                             Maintained               –
+                               QoR=0: 53 MWh; ↓up to 10% CO2
+[190] Carbon scheduling        ↓1,652 lb CO2 /day; per 10M requests                 –                        ↓8.71–38.78%
+[3] Heterogeneous GPU          3.1× energy-efficient/token; 15.7 vs 48.4 gCO2 /M tokens
+                                                                                    –                        <55 ms; 200–500 ms
+
+
+                                                        B. Power / Efficiency
+
+[126] Dynamic batching            Power ↓48.9%                                         Maintained            ↑18–22×
+[18] FleetOpt                     ≈2.5× Tokens/Watt; ≈4.25× Tokens/Watt                Maintained            P99 TTFT ≤500 ms
+[121] Disaggregated serving       ↑2.35× throughput; ↓20% cost                         Maintained            ∼0.8% overhead; ↑1.4×
+
+[8] Batch tuning                  Up to 20×; about 3×                                  –                     Up to 50×; 7×; 95%
+[32] CPU/GPU                      91% energy saving vs CPU                             STAAR score           Up to 17× speedup
+[153] StoreLLM                    ↓1.45×; 43.82 mJ/token                               96.87% retained       ↑5.05%; ↑2.87%
+
+
+
+achieve energy gains while maintaining accuracy. For example, context-aware routing [188] reduced energy consump-
+tion by 67.5% while retaining 93.6% response quality, dynamic routing [95] reduced energy by 62% while maintaining
+                                                                                                         Manuscript submitted to ACM
+18                                                                               Sabiya, Syed, Rupinder, Marin, and Arghavan
+
+                                             Table 16. Hardware-Level Trade-off Analysis
+
+
+     Ref.    Technique        Result                                         Acc.                   Latency
+                                                        A. Energy Reduction
+     [82]    CIM/PIM          ↓ 1.199 × 10 −3 ×– 3.396 × 10 −5 × CPU         –                      ↓ 0.026×– 0.0035× CPU
+     [198]   CIM-MXU          ↓27.3× MXU energy                              –                      ↑44.2% LLM perf.; ↑33.8% DiT perf.
+             TPU
+     [115]   CIM/PIM          ↓10–20× energy/token; ↓6.9–13.4× energy/query–                        ↑25-45% QPS; ↑2.23-2.75× tokens/s
+
+     [64]    SLO-DVFS         ↓22.8–45.5%                                    Maintained             Maintains p95/p99 latency SLOs
+
+     [134]   GPU cap          ↓23.21–34.66%                                  –                      ↑6.23–21.70% runtime
+     [194]   Power cap        ↓22–24%                                        –                      ↑5.2–7.4% latency
+     [58]    ISP              ↓37.73% read energy                            –                      Maintained
+                              ↓35% energy at low-load prefill;
+     [156]   Stage-DVFS                                                      –                      ↓∼10% throughput
+                              ↓< 10% at medium/high prefill
+                                                                 B. Power
+     [44]    HLS FPGA         9 W avg.; 12 W max                             PPL 2.9679; +0.04% PPL 57.11 tok/s; 17.51 ms/token
+
+                              ↑19× power efficiency vs Jetson;                                      16,300 tok/s;
+     [181]   Ternary                                                         –
+                              ↑8× vs A100                                                           727 tok/s for 2.7B
+             FPGA
+                                                C. Energy-Efficiency Improvement
+     [19]    ISP              ↑55–157×                                       Maintained             ↑13–112× speedup
+     [78]    ASIC             ↑49.6×                                         –                      –
+     [140]   CIM/PIM          21.9×                                          –                      ↑1.3× speedup
+                                                                                                    25 tok/s (decode);
+     [128]   FPGA             ↑17.9× (LLaMAF); ↑26× (MEADOW)                 PPL 12.79
+                                                                                                    143 tok/s (prefill); TTFT 0.45–0.96 s
+     [56]    Sparse FPGA      ↑4.5×                                          Maintained             ↑1.2–2.5×speedup
+     [193]   Queue DVFS       ↑70.83%                                        –                      ↑2.18–12.49% performance loss
+
+
+
+
+99.1% accuracy, and environmentally aware routing [164] reduced carbon emissions by 39% while improving response
+quality by 3.3%.
+     The relationship between energy consumption and latency is more variable. Many techniques reduce both energy and
+latency by improving resource utilization or eliminating redundant computation. For example, context-aware routing
+[188] reduced energy consumption and latency by 67.5% and 68%, respectively, while dynamic routing [95] achieved
+reductions of 62% and 52–55%. Similarly, layered prefill scheduling [74] reduced energy by up to 22% while improving
+TTFT by up to 70%, and caching [124] improved latency by up to 6×. In contrast, techniques based on batching or
+resource consolidation may reduce energy at the expense of response time. Continuous batching [151] reduced energy
+per token by 42× but increased generation time by 3.6×, while dynamic batching [126] reduced power consumption
+by 48.9% but increased latency by 18–22×. These results indicate that deployment-level optimization primarily trades
+energy efficiency against latency, whereas accuracy is largely preserved unless requests are intentionally routed to
+smaller or lower-quality models.
+     Overall, energy consumption is strongly associated with latency than with accuracy at the deployment level.
+Among the reviewed techniques, context-aware routing, dynamic routing, caching, layered prefill scheduling, compiler
+Manuscript submitted to ACM
+Towards Energy-Efficient Large Language Model Inference: A Systematic Literature Review                                 19
+
+
+optimization, GPU scaling, and KV-cache reuse provide the most favorable approaches by improving energy-efficiency
+while maintaining accuracy and acceptable latency. In contrast, continuous and dynamic batching are better suited for
+throughput-oriented workloads where higher latency is acceptable.
+
+  Summary: Deployment-level optimization generally preserves model accuracy because it optimizes the serving
+  infrastructure rather than the model. Energy consumption is more strongly associated with latency than accuracy.
+  Routing and caching often reduce both energy and latency, whereas batching-based methods trade lower energy
+  consumption for higher latency.
+
+  Hardware-Level Trade-off Analysis. Hardware-level optimization improves the energy-efficiency of LLM inference
+through hardware-aware execution, specialized accelerators, and power management techniques that reduce energy
+consumption, power usage, and data movement. Table 16 summarizes their impacts on energy, accuracy, and latency.
+Among the sixteen reviewed studies, eight (50.0%) reported direct energy reductions, two (12.5%) reported power-related
+results, and six (37.5%) evaluated energy-efficiency improvements. In addition, five studies (31.25%) evaluated accuracy,
+while fifteen (93.75%) reported latency, throughput, or speedup. However, only five studies (31.25%) jointly assessed
+energy, accuracy, and latency, limiting comprehensive trade-off analysis.
+  The relationship between energy consumption and latency depends on the underlying hardware optimization
+strategy. Specialized accelerators generally improve both energy efficiency and inference performance by executing
+LLM operations more efficiently. For example, CIM/PIM-based accelerators [82, 115] achieved substantial energy
+reductions together with lower latency, higher throughput, and improved token generation rates. Similarly, in-storage
+processing [19] minimized data movement, providing significant energy savings and up to 112× speedup, while FPGA-,
+TPU-, and ASIC-based accelerators improved efficiency through hardware parallelism and customized data-paths.
+  In contrast, power management techniques such as DVFS and GPU power capping reduce energy by lowering
+processor voltage and frequency, often increasing execution time or reducing throughput. GPU power capping [134, 194]
+reduced energy consumption by 22–35% while increasing runtime by 5–22%, whereas stage-aware and queue-based
+DVFS [156, 193] improved energy efficiency at the expense of throughput. These findings indicate that, unlike specialized
+accelerators, power management techniques primarily trade latency for lower energy consumption.
+  Accuracy degradation is uncommon because most hardware-level techniques optimize the execution platform
+rather than modifying model parameters. Specialized accelerators and hardware-aware execution perform the same
+computations more efficiently, preserving inference quality. For example, SLO-aware DVFS [64], in-storage processing
+[19], and FPGA-based accelerators [44, 56, 128] maintained comparable model quality while substantially improving
+energy efficiency.
+  Overall, energy consumption is more strongly associated with latency than with accuracy at the hardware level.
+Among the reviewed techniques, CIM/PIM acceleration, CIM-MXU TPU acceleration, in-storage processing, and FPGA-
+based accelerators demonstrate the most favorable approaches by substantially reducing energy consumption while
+maintaining inference quality and, in many cases, improving performance.
+
+  Summary: Hardware-level optimization improves energy-efficiency without modifying model parameters, so
+  accuracy is generally preserved. Energy consumption is more strongly linked to latency than accuracy. Specialized
+  accelerators often reduce both energy consumption and latency, whereas power management techniques typically
+  exchange lower energy consumption for higher latency or lower throughput.
+
+                                                                                                Manuscript submitted to ACM
+20                                                                             Sabiya, Syed, Rupinder, Marin, and Arghavan
+
+                                Table 17. Input–Deployment Co-optimization Trade-off Analysis
+
+
+  Ref.       Technique                                              Energy           Carbon        Accuracy      Latency
+  [42]       Prompt optimization + Semantic cache                   ↓41.6%           –             –             9.2→3.8 s
+  [77]       Prompt opt. + Runtime and carbon aware scheduling      –                ↓40–60%       Maintained    –
+
+
+                                   Table 18. Input–Model Co-optimization Trade-off Analysis
+
+
+                 Ref.    Technique                                 Energy        Carbon Accuracy Latency
+                 [65]    Token pruning + KV cache                  ↓51.9%        –         ↓3.5 pts    –
+
+
+                                Table 19. Model–Deployment Co-optimization Trade-off Analysis
+
+
+  Ref.       Technique                              Energy              Carbon          Accuracy              Latency
+  [36]       Struct.-guided distributed decoding    ↑9–12× efficiency   –               Maintained            ↓74–87.7%
+  [68]       INT4 quantization + Local inference    ↓55%                ↓55%            Slightly improved     –
+  [145]      Adaptive cross-layer optimization      ↓52%                –               ↓0.3 pts              ↓48%
+
+
+
+Cross-Layer Trade-off Analysis
+Since many studies combine optimization techniques across multiple levels, discussing each co-optimization category
+independently would result in considerable overlap and repetitive observations. Therefore, we organize the synthesis
+according to the primary optimization focus, input-centric, model-centric, and hardware-centric. This perspective
+provides a more holistic comparison of the trade-offs among energy consumption, latency, and accuracy, while illustrating
+how shifting optimization closer to the execution hardware influences overall inference efficiency. Among the 60 primary
+studies, model–hardware co-optimization was most common (30 studies, 50.0%), followed by deployment–hardware (18,
+30.0%). Model–deployment–hardware and model–deployment appeared in 6 (10.0%) and 3 (5.0%) studies, respectively,
+while input–deployment and input–model remained largely unexplored, with only 2 (3.3%) and 1 (1.7%) studies.
+
+     Input-Centric Co-optimization. Input-centric co-optimization (Table. 17 & 18) demonstrates that the trade-off
+between energy, latency, and accuracy depends more on the optimization strategy than the magnitude of energy
+reduction. Deployment-assisted techniques, such as semantic caching and carbon-aware scheduling, consistently
+reduce energy or carbon emissions while maintaining accuracy and improving latency. In contrast, combining input
+optimization with model-level techniques, such as token pruning and KV-cache optimization, achieves larger energy
+savings but introduces small accuracy degradation because informative tokens may be removed. Overall, latency
+generally improves alongside energy reduction, whereas accuracy is affected only when optimization removes task-
+relevant information. It should also be noted that relatively few techniques focus on input-level co-optimization with
+model and deployment strategies.
+
+     Model-Centric Co-optimization. Model-centric co-optimization (Tables 19, 20, 21, and 22) combines model opti-
+mization with deployment- and hardware-level techniques to jointly improve computational and execution efficiency.
+The reviewed studies show that reducing energy consumption is generally accompanied by lower inference latency,
+higher throughput, or improved energy efficiency, making execution performance the metric most consistently aligned
+Manuscript submitted to ACM
+Towards Energy-Efficient Large Language Model Inference: A Systematic Literature Review                                               21
+
+                           Table 20. Model, Deployment and Hardware Co-optimization Trade-off Analysis
+
+
+Ref. Technique                                          Energy / Carbon / Power           Accuracy         Latency / Throughput
+                                                      A. Energy Reduction
+[37] Serving optimization                                         ↓up to 73%                  –                  (TP latency)
+                                                                                                                ↓40.16–61.34%
+[13] 4-bit AWQ + MARLIN kernel                                      ↓54.4%               Maintained          latency ↓29.4–51.9%
+[47] Cluster + GPT-Neo optimization                                 ↓47.6%               GLUE ↑5%                  ↓37.5%
+[171] Compression + quantization + scheduling                        ↓31%                Maintained                 ↓27%
+                                                      B. Carbon Reduction
+[122] Model Parallel inference + multi-level cache                 ↓7.67×                Minimal loss         Speedup 10.51×
+[137] Disaggregated serving + speculative decoding               ↓31.3–40.6%             Maintained         Meets 90% TTFT/TPOT
+                                                                                                                    SLOs
+
+
+                    Table 21. Model–Hardware Co-optimization Trade-off Analysis: Energy and Power Reduction
+
+
+Ref.    Technique                                          Energy / Power                    Accuracy                   Latency
+                                                         A. Energy Reduction
+[172]   Mobile NPU offloading                      Energy ↓30.7 × avg.; up to ↓59.5 ×        <1% loss           Prefill ↑22.4 × avg.; up to
+                                                                                                                          ↑43.6 ×
+[1]     Q4 quantization + edge tuning           CPU gen. ↓10–70%; GPU prefill ↓10–70%       Maintained          Orin 15W latency ↓>50%
+[62]    HALO PTQ + DVFS                                      Energy ↓51%                    Minimal loss        Perf. ↑270%; up to ↑353%
+[100]   Ternary quant. + FPGA HLS                 Energy ↓51.9%; power ↓37.3–41.0%          Maintained             Wall-clock ↓23.3%
+[34]    Sparse attention + KV mapping                 Attention energy ↓19–67%              Maintained         Attention latency ↓19–74%
+[131]   SW–HW NPU co-opt.                                SoC energy ↓14–35%                 Minimal loss         TTFT ↓12–28%; TPOT
+                                                                                                                         ↓17–47%
+[75]    XMC + PIM architecture                             Energy ↓>30%                     Maintained        3-cycle decompression delay
+[187]   Huffman weight compression                       Energy ↓up to 26%                  Maintained            Latency ↓up to 31%
+[191]   MixPE W4A8                                         Energy ↓1.4 ×                    Maintained               Speedup ↑2.6 ×
+[103]   Runtime cache eviction                          Energy saving ↑1.52 ×               Minimal loss            Speedup ↑3.62 ×
+                                                          B. Power Reduction
+[69]    Bit-layered NUQ accelerator                 Power ↓40.7%; 4.21 TFLOPS/W             Maintained                     –
+[29]    Spike transformer accelerator           Energy efficiency ↑11.3%; power ↓13.7%      Maintained                     –
+
+
+
+with energy optimization. This trend is particularly evident in model–hardware co-optimization, where quantization,
+pruning, sparse attention, KV-cache optimization, specialized accelerators, PIM/CIM architectures, and hardware-aware
+data formats achieve substantial improvements in tokens/J or energy efficiency while simultaneously increasing through-
+put or reducing latency. In contrast, accuracy exhibits comparatively limited degradation. Most studies either maintain
+prediction quality or report only small losses despite substantial energy and performance improvements. For example,
+model–deployment co-optimization achieves up to 52% energy reduction with only a 0.3 percentage-point accuracy
+decrease, while many model–hardware approaches report accuracy losses below 1–3% or characterize the degradation
+as minimal. A small number of studies even report improved task accuracy after optimization. Overall, model-centric
+co-optimization reduces computational and memory overhead, enabling substantial energy and performance gains
+while largely preserving model accuracy.
+
+  Hardware-Centric Co-optimization. Hardware-centric co-optimization (Table 23) combines deployment strategies
+with hardware-aware scheduling, DVFS, workload routing, and specialized accelerators. It shows a strong relationship
+                                                                                                           Manuscript submitted to ACM
+22                                                                                            Sabiya, Syed, Rupinder, Marin, and Arghavan
+
+                    Table 22. Model–Hardware Co-optimization Trade-off Analysis: Energy-Efficiency Improvement
+
+
+     Ref.    Technique                                       Energy / Power                          Acc.                     Latency
+                                                      C. Energy-Efficiency Improvement
+     [160]   RRAM PIM + mixed-precision MAC      Efficiency ↑165.1 × vs GPU; power ↓52%          Minimal Loss          Latency ↑3.8 × vs GPU
+     [180]   HW speculative decoding                  Tokens/s/W ↑117.95 × vs A100                Maintained               ↑6.99 × vs A100
+     [6]     NorthPole appliance                     Efficiency ↑72.7 × ; 42.19 tok/s/W           Minimal loss           2.5 × lower latency
+     [40]    Sparse attention + HB accelerator            Efficiency ↑6.22–73.48 ×                 0.87% drop          Speedup ↑5.20–48.21 ×
+     [154]   LAD + accelerator                   Attention efficiency ↑52.4 × ; E2E ↑13.4 ×      97% ROUGE-1        Attention ↑10.7 × ; E2E ↑2.3 ×
+     [155]   Bit-slice accelerator               Efficiency ↑31.1 × vs A100; power 2.395          Minimal loss        Speedup ↑9.43 × vs A100
+                                                                      W
+     [177]   KV pruning + CIM design                        Efficiency ↑5.3–27 ×                      –                 Speedup ↑4.2–16.7 ×
+     [84]    2:4 pruning + Λ-attention +         Efficiency ↑4.07 × vs FlightLLM; ↑24.8 ×         Maintained            Throughput ↑2.98 ×
+             W2A8KV4 + FPGA                                        vs A100
+     [166]   CrossKV                             Efficiency ↑6.03 × vs SOTA; ↑23.43 × vs          0.1–2% loss        Speedup ↑4.10 × vs SOTA
+                                                                    A100
+     [167]   Quantization + hardware              Efficiency ↑1.44 × avg.; up to ↑28.20 ×         1.94% drop          Speedup ↑3.00 × avg.
+     [173]   W8A8 GQMV + FPGA pipeline                    Power efficiency ↑6.1 ×                 PPL +0.57%          Speedup ↑14.3–15.8 ×
+     [127]   1.58-bit FPGA accelerator                   5.2 tokens/J; power <5 W                  PPL 12.79        Decode 25 tok/s; prefill 143
+                                                                                                                              tok/s
+     [170]   KV-cache + eDRAM co-design                    Energy saving ↑4.5 ×                     Negligible           Speedup ↑3.9 ×
+     [159]   BFP quant. + reconfigurable PE       Efficiency ↑2.03 × avg.; up to ↑3.90 ×            0.3% drop         Speedup ↑3.08 × avg.
+     [178]   DayPQ pruning + FP8 quant.          Efficiency ↑3.13 × ; total power 955 mW       ≤ 3.8% degradation     Speedup ↑1.18–3.44 ×
+     [35]    Activation format + bit-serial HW      Efficiency ↑3.1 × ; power 0.18 mW              0.1–1% loss           Speedup ↑2.4 ×
+     [23]    Low-precision MAC formats                      TOPS/W ↑1.8–2.2 ×                       <1% loss                    –
+     [175]   Sparse activation on NDP-GPU                 Efficiency ↑1.45–1.53 ×               98% maintained        Speedup ↑1.92–2.17 ×
+
+
+
+between energy reduction and execution performance, with most techniques simultaneously reducing energy and
+latency or improving throughput through better resource utilization and hardware acceleration. Accuracy is generally
+preserved because these approaches optimize execution without substantially modifying the model, while some studies
+also report lower carbon emissions. Overall, hardware-centric co-optimization provides a favorable balance among
+energy efficiency, performance, and accuracy, but often depends on specialized hardware or custom accelerators, which
+can limit portability across heterogeneous environments.
+
+     Summary: Cross-layer analysis shows that optimization becomes effective as it moves closer to the execution
+     hardware. Input-centric approaches improve energy efficiency with minimal impact on latency and accuracy,
+     provided context information is preserved. Model-centric optimization offers the best balance between energy
+     efficiency, latency, and accuracy by reducing computational redundancy while maintaining model capability.
+     Hardware-centric optimization delivers the greatest sustainability gains through efficient execution and hardware-
+     aware resource management, with deployment complexity as the primary trade-off rather than model performance.
+
+
+
+RQ3: What tools, datasets, and metrics are used to measure energy consumption in LLM inference?
+To answer this research question, we analyzed the evaluation metrics, measurement tools, and benchmark datasets
+reported in the selected studies. The results show common trends in how energy consumption is measured, while also
+highlighting several limitations in current evaluation practices.
+Evaluation Metrics: Energy consumption (61 studies) and power consumption (57 studies) are the most frequently
+reported metrics, showing that most studies focus on measuring the direct resource usage of LLM inference. Although
+these metrics are closely related, they measure different aspects of system behavior. Power represents the instantaneous
+Manuscript submitted to ACM
+Towards Energy-Efficient Large Language Model Inference: A Systematic Literature Review                                                         23
+
+                                     Table 23. Deployment–Hardware Co-optimization Trade-off Analysis
+
+
+Ref.    Technique                                  Energy / Carbon / Power                       Accuracy                   Latency
+                                                               A. Energy Reduction
+[66]    Tensor offloading + affin-     Prefill: ↓93.6% QK, ↓94.0% SV; Decode: ↓8.3%, ↓50.4%          –           Prefill latency ↓15.63 × , decode
+        ity scheduling                                                                                              speedup ↑1.09 × , ↑2.01 ×
+[49]    Carbon- and water-aware                      ↓57–59%; CO2 ↓78–80%                       Controlled         p95 TTFT/TPOT SLOs met
+        serving
+[93]    Model selection + GPU                                 ↓42%                            DVFS: no quality                  –
+        DVFS                                                                                   loss; routing
+                                                                                              changes quality
+[184]   GPU frequency scaling +                   ↓36.3%; power reduced                         Maintained        Near-perfect TTFT/ITL SLO
+        request routing
+[88]    GPU DVFS + prompt                               ↓up to 34%;                                  –           No throughput loss; <3.5% SLO
+        routing                                                                                                        violation increase
+[45]    Carbon-aware routing +                   ↓28.6%; carbon ↓45.45%                              –              Mean E2E latency ↓8.2%
+        scheduling
+[157]   GPU sharing + SM repar-                            ↓26%                                      –             SLO attainment ↑up to 4%
+        tition + clock tuning
+[90]    RL thermal-aware sched- Energy ↓17.46% air cooling; ↓18.61% water cooling; ∼6000        Maintained         Throughput ↑up to 40.94%
+        uling                                      tons/year CO2 saving
+[174]   Batching + DVFS              EDP ↓12.4–29.9%; search energy ↓27.13–34.43%               Maintained       Search latency ↓17.93% / 1.12%
+[33]    Prefill–decode splitting                       ↓1.8 – 2.11 ×                            Maintained                  ↑ 17–31%
+[12]    Disaggregated serving +         Prefill: ↓up to 39%; Decode: ↓up to 48%                 Maintained        Maintains TTFT/TPOT SLOs
+        DVFS
+                                                               B. Carbon Reduction
+[83]    Carbon-aware provision- Carbon ↓up to 47%; 1.4–2.2 × total carbon reduction; power      Maintained       Maintains performance targets
+        ing + scheduling                                reduced                                                            and SLOs
+                                              C. Power Reduction / Energy Efficiency Improvement
+[101]   GPU–NPU hybrid infer- Energy efficiency ↑3.9 × for Llama-3; ↑10.5 × for Phi-3;          Maintained            Up to ↑2.1 × speedup
+        ence                                        power ↓2.9 ×
+[60]    Scheduling + GPU power Uses 4800 W GPU budget instead of 6000 W; 1.7 × higher           Maintained       2 × SLO attainment at peak load
+        capping                                        QPS/W
+[163]   PIM-NoC + dynamic       Energy efficiency ↑71.94 × vs A100; ↑24.22 × vs H100;           Maintained        Throughput ↑2.55 × vs A100
+        placement                                  power 10.53 W
+[162]   Asymmetric model + SLO             ↑4.46–11.09 × energy efficiency                      Maintained             TTFT ↓1.71–1.73 ×
+        scheduler
+                                                          E. Profiling / Characterization
+[104]   Operational + embodied         T4 uses 20–28% less energy at batch size 1; embodied          –                T4 is 1.1–2.2 × slower
+        carbon profiling                     carbon: T4 10.3 kg, RTX6000 Ada 26.6 kg
+[135]   Compiler-guided SLM de-                            490 𝜇 J/token                             –                    340 tokens/s
+        ployment
+
+
+
+energy draw, whereas energy measures the total consumption over time. However, some studies use these terms
+interchangeably, making comparisons more difficult. Energy efficiency metrics are also widely used (40 studies),
+suggesting that researchers increasingly recognize that absolute energy values alone are not sufficient for comparing
+models and optimization techniques. Similarly, the growing use of energy per token (24 studies) and energy per request
+(18 studies) reflects a shift toward workload-aware evaluation, particularly for autoregressive LLMs where inference
+cost depends on the number of generated tokens.
+  Despite the increasing focus on sustainable AI, environmental metrics remain relatively underused. Only 21 studies
+report carbon-related metrics, while only 5 studies consider broader infrastructure-level measures such as PUE,
+WUE, or water consumption. One possible reason is that energy measurements can be collected directly through
+hardware monitoring tools, whereas environmental metrics often require access to additional operational information.
+                                                                                                                   Manuscript submitted to ACM
+24                                                                        Sabiya, Syed, Rupinder, Marin, and Arghavan
+
+
+Furthermore, only 6 studies report the Energy-Delay Product, which jointly considers energy consumption and latency.
+As a result, many studies evaluate energy savings without fully examining their impact on system performance. Overall,
+current evaluation practices focus mainly on operational energy measurements, while broader sustainability and
+performance-related metrics receive less attention. Since individual studies often report multiple energy-related metrics,
+the cumulative number of metric occurrences exceeds the total number of primary studies.
+Measurement Tools: NVML/PyNVML (28 studies) and NVIDIA-SMI (15 studies) are the most widely used tools for
+energy measurement. This reflects the dominant role of NVIDIA GPUs in LLM inference research. Carbon-aware
+frameworks such as CodeCarbon (11 studies) and CarbonTracker (2 studies) are also used, although less frequently. Intel
+RAPL appears in only 7 studies, indicating that most work focuses on GPU energy consumption rather than total system
+energy. A wide variety of other tools, including DCGM, ZeusMonitor, Linux perf, AMD-SMI, and NVIDIA Nsight,
+appear only in a few studies, indicating the lack of a widely accepted standard for measuring LLM inference energy.
+Additionally, 63 studies do not report the measurement tools used, limiting reproducibility and cross-study comparisons.
+Only 6 studies employ external hardware power meters, while 117 rely solely on software-based monitoring, which
+may not accurately capture whole-system power consumption. These findings highlight the need for standardized
+and transparent energy measurement methodologies. Since some studies use more than one measurement tool, the
+cumulative tool counts exceed the total number of primary studies.
+Benchmark Datasets: Question answering (QA) and reasoning benchmarks are the most commonly used dataset
+category (29 studies), followed by general NLP benchmarks (21 studies) and production traces or real-world logs (18
+studies). Although benchmark datasets provide consistency across studies, they may not fully represent real-world
+deployment workloads, which often involve longer contexts and more complex interactions. Several important workload
+categories remain underrepresented. Code generation datasets appear in only 11 studies, while long-context datasets are
+used in only 6, despite the significant impact of long contexts on KV-cache usage and energy consumption. Similarly, only
+2 studies evaluate energy consumption using vision or multimodal datasets. Overall, current benchmarking practices
+remain heavily focused on traditional text-based tasks and may not adequately reflect emerging LLM applications.
+
+
+     Summary: Energy and power consumption dominate evaluation metrics in LLM inference studies, while environ-
+     mental indicators such as carbon emissions, water usage, and PUE are reported less frequently. GPU-based tools,
+     particularly NVML/PyNVML and NVIDIA-SMI, are the primary measurement platforms, with few studies using
+     hardware power meters or reporting sufficient methodological details. Benchmarking is largely focused on QA and
+     general NLP tasks, with limited coverage of code generation, long-context inference, and multimodal workloads.
+
+
+5     Future Research Opportunities
+5.1     Cross-Layer and Adaptive Optimization
+5.1.1 Input-Aware and End-to-End Co-Optimization. Most existing studies focus on model–hardware and deployment–
+hardware co-optimization, while approaches involving the input level remain comparatively limited. Only a small
+number of studies investigate input-centric co-optimization (Tables 17 and 18), despite the potential of techniques
+such as prompt optimization, token pruning, & context compression, etc., to reduce unnecessary computation. Fu-
+ture research should therefore investigate frameworks that jointly optimize input-level techniques with model- and
+deployment-level optimizations. A broader direction is the development of end-to-end co-optimization frameworks
+spanning the input, model, deployment, and hardware levels. These frameworks could dynamically coordinate prompt
+Manuscript submitted to ACM
+Towards Energy-Efficient Large Language Model Inference: A Systematic Literature Review                                  25
+
+
+processing, model configuration, batching, caching, precision, and hardware selection based on workload characteristics,
+resource availability, and quality-of-service requirements, improving energy–latency–accuracy trade-offs. This leads to
+several open RQs: (RQ1) How can input-level optimization techniques be jointly optimized with model-, deployment-, and
+hardware-level techniques to reduce LLM inference energy consumption? (RQ2) How do different cross-layer optimization
+strategies influence the trade-offs among energy consumption, latency, and accuracy? (RQ3) How can LLM inference systems
+dynamically select the most suitable co-optimization techniques for different workloads and deployment conditions?
+
+5.2   Measurement, Evaluation, and Benchmarking
+5.2.1 Standardized Benchmarking and Energy Evaluation. The lack of standardized benchmarks and evaluation protocols
+limits comparison, reproducibility, and generalizability across studies. Existing evaluations vary in datasets, workloads,
+model configurations, hardware platforms, and measurement methodologies, while benchmark coverage remains
+concentrated on QAs, reasoning, and general NLP, with limited representation of code generation, long-context,
+multimodal, RAG, and agentic workloads. Future research should therefore develop representative benchmark suites
+that combine controlled microbenchmarks with realistic applications and systematically vary factors such as prompt
+and output length, batch size, model size, precision, and concurrency. This raises an important RQ: How can standardized
+benchmarks be designed to represent diverse and realistic LLM inference workloads across different application domains?
+  Energy metrics should also reflect the characteristics of emerging workloads. Energy per token may be insufficient
+for workflows involving retrieval, multiple reasoning steps, tool execution, or multimodal processing. This motivates a
+second RQ: Which energy metrics are most appropriate for evaluating end-to-end efficiency across emerging LLM workloads
+such as RAG, agentic AI, multimodal inference, and long-context processing? Metrics such as energy per request, completed
+task, successful answer, or session may provide more meaningful measures in these settings.
+  Beyond benchmark design, consistent measurement procedures are needed to ensure that reported energy savings can
+be fairly compared across studies. Common experimental protocols should define factors such as warm-up procedures,
+idle-power treatment, measurement duration, repetition count, numerical precision, system utilization, and reporting
+requirements. This leads to a third RQ: How can standardized experimental protocols be designed to enable consistent and
+reproducible energy measurement across different LLM models, workloads, frameworks, and hardware platforms? Evaluation
+should also consider latency, throughput, accuracy, memory consumption, carbon emissions, and implementation
+complexity alongside energy use to better capture practical deployment trade-offs.
+
+5.2.2 Fine-Grained Energy Profiling. Many studies report only aggregate energy consumption, providing limited insight
+into which inference components drive energy use. Future work should therefore explore fine-grained profiling across
+stages, modules, layers, and operations, including prefill, decoding, attention, feed-forward layers, KV-cache access,
+memory movement, sampling, and communication. This raises an important RQ: How can fine-grained energy profiling
+identify the contribution of individual inference components across different workloads and optimization settings? Such
+profiling could also improve explainability by identifying which components are affected by an optimization and under
+what workload conditions it remains effective, supporting more targeted and generalizable energy-saving techniques.
+
+5.3   Emerging LLM Workloads
+5.3.1 Energy Cost of Agentic AI. The energy consumption of agentic AI remains largely unexplored. Unlike traditional
+LLM inference, agentic systems may involve planning, retrieval, reasoning, reflection, verification, tool execution,
+memory access, and inter-agent communication, causing a single request to trigger multiple LLM calls and external
+                                                                                                 Manuscript submitted to ACM
+26                                                                         Sabiya, Syed, Rupinder, Marin, and Arghavan
+
+
+operations. Measuring only the main LLM call may therefore underestimate the true workflow energy cost. Future
+research should decompose energy consumption across individual agentic components and identify the dominant
+sources of energy use. This motivates an important RQ: How can the end-to-end energy consumption of agentic AI
+workflows be measured and attributed across planning, reasoning, retrieval, memory, tool execution, and inter-agent
+communication? Another important direction is understanding whether additional computation actually provides
+sufficient benefit. This leads to a second RQ: How do reasoning depth, reflection, retrieval frequency, tool use, and agent
+interactions affect the trade-off between energy consumption and task performance? Task-level metrics such as energy per
+successful task may therefore be more meaningful than energy per generated token. Future work should also investigate
+energy-aware agents that dynamically decide when additional computation is justified. This raises a third RQ: How can
+agentic systems dynamically select reasoning steps, tools, retrieval actions, and model sizes to minimize energy consumption
+while maintaining task quality? For example, smaller models could handle routing, planning, or verification, while
+larger models are reserved for complex reasoning tasks.
+
+5.3.2 Energy Implications of Multimodal LLMs. Multimodal LLMs introduce additional sustainability challenges because
+they process text, images, audio, and video through modality-specific components, making their inference energy
+characteristics different from text-only models. Future research should examine how factors such as image resolution,
+visual-token count, video duration, frame rate, audio length, and fusion mechanisms influence energy and memory
+requirements. This leads to an important RQ: How do modality-specific input characteristics and fusion mechanisms
+affect the energy, memory, and performance trade-offs of multimodal inference? Another promising direction is adaptive
+modality processing. Systems could reduce energy by selecting only relevant modalities, lowering image resolution,
+sampling fewer video frames, compressing visual tokens, or bypassing unnecessary encoders. This raises a third RQ: How
+can multimodal LLMs dynamically adapt modality selection and processing granularity to reduce energy consumption while
+preserving task performance? Such evaluation should also consider continuous applications such as video understanding,
+voice assistants, embodied AI, robotics, and multimodal agents, where inference occurs repeatedly rather.
+
+5.3.3 Long-Context and Retrieval-Augmented Inference. Long-context and retrieval-augmented inference introduce
+important energy trade-offs. Longer contexts increase prefill computation, memory use, and KV-cache requirements,
+while RAG adds overhead from embedding generation, vector search, reranking, database access, and data transfer. This
+motivates an important RQ: Under what workload and system conditions is retrieval-augmented inference more energy
+efficient than directly processing longer contexts? Future research should also explore context compression, selective
+retrieval, retrieval caching, and adaptive switching between retrieval-based and long-context processing. This leads to a
+second RQ: How can LLM systems dynamically choose between long-context processing, retrieval, and hybrid strategies to
+minimize energy consumption while maintaining task performance?
+
+5.4   Hardware, Serving, and Distributed Inference
+5.4.1 Transferability Across Hardware Platforms. Many energy-efficient inference techniques are evaluated on a limited
+range of hardware, particularly NVIDIA GPUs, making it unclear whether reported savings generalize across CPUs,
+GPUs, NPUs, TPUs, edge accelerators, and emerging platforms. Differences in compute throughput, memory bandwidth,
+cache hierarchy, precision support, kernel implementations, and power management may significantly affect their
+effectiveness. This motivates an important RQ: To what extent do energy-efficient inference techniques generalize across
+heterogeneous hardware platforms, and which techniques require platform-specific adaptation? Future research should also
+investigate hardware-aware inference systems that adapt models, numerical precision, and optimization strategies to
+Manuscript submitted to ACM
+Towards Energy-Efficient Large Language Model Inference: A Systematic Literature Review                                   27
+
+
+accelerator characteristics. This leads to a second RQ: How can LLM inference systems dynamically select energy-efficient
+configurations based on the characteristics of the underlying hardware platform?
+
+5.4.2 Energy-Aware Open-Source Serving Frameworks. Modern open-source serving frameworks such as vLLM, SGLang,
+TensorRT-LLM, and Ollama support mechanisms including continuous batching, KV-cache management, scheduling,
+prefix caching, parallelism, and quantization. While these frameworks primarily optimize throughput, latency, and
+memory utilization, many of these mechanisms could also improve energy efficiency. Future research should therefore
+treat energy as a first-class objective in LLM serving by using workload characteristics and real-time energy mea-
+surements to adapt batching, precision, model selection, decoding, caching, scheduling, and hardware allocation. This
+motivates an important RQ: How can LLM serving frameworks dynamically optimize runtime decisions using workload
+characteristics and energy telemetry to reduce energy consumption while maintaining performance and QoS requirements?
+
+5.4.3 Sustainable Distributed and Disaggregated LLM Inference. Distributed and disaggregated serving architectures
+are increasingly used to support large models and high request volumes. Techniques such as tensor, pipeline, and
+expert parallelism, remote KV-cache storage, and disaggregated prefill and decoding can improve scalability and
+hardware utilization, but they also introduce communication, synchronization, memory-transfer, and coordination
+overhead. These costs make it unclear whether distributed inference reduces total energy consumption or simply shifts
+energy use across system components. This motivates an important RQ: Under what workload and system conditions
+does distributed or disaggregated LLM inference reduce total system-level energy consumption compared with centralized
+inference? Future research should also consider complete system-level energy costs, including accelerators, processors,
+memory, interconnects, and networks. Energy-aware systems could jointly optimize model placement, request routing,
+KV-cache placement, communication, accelerator utilization, and workload consolidation. This leads to a second RQ:
+How can distributed LLM serving systems jointly optimize resource placement, communication, and workload allocation to
+improve energy efficiency while maintaining scalability and quality-of-service requirements?
+
+6     Limitations
+6.1    Construct Validity
+Construct validity concerns whether concepts such as sustainable LLM inference and inference-time energy optimization
+were clearly defined and consistently applied. A key challenge is the lack of standardized terminology, as related work
+uses terms such as energy-efficient inference, green AI, carbon-aware inference, efficient serving, and resource-efficient
+deployment. Consequently, relevant studies may use terminology not captured by the search string. To mitigate this
+threat, we iteratively refined the search strategy using manually identified benchmark papers and additional keywords
+related to energy, deployment, measurement, and environmental impact. We also applied predefined inclusion and
+exclusion criteria and used structured data extraction forms to ensure consistent classification of optimization techniques,
+metrics, measurement approaches, and trade-offs.
+6.2    Internal Validity
+Internal validity concerns whether the conclusions accurately reflect the evidence reported in the selected studies. The
+primary studies vary considerably in model families, datasets, hardware, inference frameworks, metrics, and quality of
+experimental reporting, limiting direct comparisons. To reduce this threat, we followed a predefined review protocol
+and consistently applied the selection criteria. Reviewer agreement during the pilot screening was assessed using
+Fleiss’ Kappa, and disagreements were resolved before full screening. During data extraction, only explicitly reported
+                                                                                                  Manuscript submitted to ACM
+28                                                                                         Sabiya, Syed, Rupinder, Marin, and Arghavan
+
+
+information was recorded; missing details were marked as Not Specified rather than inferred. Given the heterogeneous
+experimental settings, the review emphasizes common trends, challenges, and research directions rather than direct
+quantitative comparisons.
+6.3     External Validity
+External validity concerns the extent to which the selected studies represent the broader literature on sustainable LLM
+inference. Since this is a rapidly evolving field, the review captures only studies available during the defined search
+period. Although four major digital libraries and relevant arXiv preprints were considered, non-English publications
+and grey literature such as technical reports, industrial white papers, blogs, and patents were excluded. Despite these
+limitations, the review follows a systematic and transparent methodology that can be extended as new studies, models,
+hardware platforms, and energy-evaluation methods emerge.
+
+7     Conclusion
+This paper presented the SLR of sustainable LLM inference, providing a comprehensive analysis of optimization
+techniques, their associated trade-offs, and current evaluation practices. We organized the existing literature according
+to four optimization levels, input, model, deployment, and hardware, and further synthesized studies that combine
+multiple optimization levels through cross-layer co-optimization. Based on this taxonomy, we analyzed energy-efficient
+optimization techniques, examined the trade-offs among energy consumption, latency, and accuracy, and reviewed
+the tools, datasets, and evaluation methodologies used to measure inference energy. The review shows that no single
+optimization technique is universally optimal; rather, its effectiveness depends on the optimization level, workload
+characteristics, deployment environment, and hardware platform. Cross-layer analysis further demonstrates that
+coordinating optimization across multiple levels offers the greatest potential for improving energy efficiency, latency,
+and overall system performance while preserving model quality. Finally, based on the identified gaps, we outline open
+research questions and future directions in areas such as standardized evaluation, emerging LLM workloads, adaptive
+optimization, and energy-aware serving. Overall, this review provides a structured foundation and practical insights for
+researchers and practitioners working toward more sustainable and energy-efficient LLM inference.
+
+References
+    [1] Maximilian Abstreiter, Sasu Tarkoma, and Roberto Morabito. 2026. Sometimes Painful but Promising: Feasibility and Trade-Offs of On-Device
+        Language Model Inference. ACM Transactions on Embedded Computing Systems (2026).
+    [2] Amey Agrawal, Nitin Kedia, Ashish Panwar, Jayashree Mohan, Nipun Kwatra, Bhargav S. Gulavani, Alexey Tumanov, and Ramachandran Ramjee.
+        2024. Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve. In 18th USENIX Symposium on Operating Systems Design and
+        Implementation (OSDI 24). USENIX Association, 117–134. https://www.usenix.org/conference/osdi24/presentation/agrawal
+    [3] Aline Ribeiro de Almeida. 2025. Idle Consumer GPUs as a Complement to Enterprise Hardware for LLM Inference: Performance, Cost and Carbon
+        Analysis. In Proceedings of the 2025 6th International Artificial Intelligence and Blockchain Conference. 23–30.
+    [4] Lasse F. Wolff Anthony, Benjamin Kanding, and Raghavendra Selvan. 2020. Carbontracker: Tracking and Predicting the Carbon Footprint of
+        Training Deep Learning Models. arXiv preprint arXiv:2007.03051 (2020).
+    [5] Apple Inc. [n. d.]. powermetrics Manual Page. Apple Inc. macOS system power and hardware activity monitoring utility.
+    [6] R. Appuswamy et al. 2024. Breakthrough Low-Latency, High-Energy-Efficiency LLM Inference Performance Using NorthPole. In 2024 IEEE High
+        Performance Extreme Computing Conference (HPEC). IEEE. https://ieeexplore.ieee.org
+    [7] M. Ardakani, J. Malekar, and R. Zand. 2025. LLMPi: Optimizing LLMs for High-Throughput on Raspberry Pi. In Proceedings of the IEEE/CVF
+        Conference on Computer Vision and Pattern Recognition Workshops (CVPRW). IEEE/CVF. https://openaccess.thecvf.com
+    [8] M. F. Argerich and M. Patiño-Martínez. 2024. Measuring and Improving the Energy Efficiency of Large Language Models Inference. IEEE Access 12
+        (2024). https://ieeexplore.ieee.org
+    [9] Anonymous authors. 2026. GAR: Carbon-Aware Routing for LLM Inference via Constrained Optimization. Manuscript under review. Under review
+        as a conference paper at ICLR 2026.
+Manuscript submitted to ACM
+Towards Energy-Efficient Large Language Model Inference: A Systematic Literature Review                                                              29
+
+
+[10] G Bai, Z Chai, C Ling, S Wang, J Lu, N Zhang, T Shi, Z Yu, M Zhu, Y Zhang, et al. 2024. Beyond efficiency: A systematic survey of resource-efficient
+     large language models. arXiv 2024. arXiv preprint arXiv:2401.00625 (2024).
+[11] Colby Banbury, Vijay Janapa Reddi, Peter Torelli, Jeremy Holleman, Nat Jeffries, Csaba Kiraly, et al. 2021. MLPerf Tiny Benchmark. Proceedings of
+     the Neural Information Processing Systems Track on Datasets and Benchmarks 1 (2021).
+[12] Omar Basit, Yunzhao Liu, Z Jonny Kong, and Y Charlie Hu. 2026. BiScale: Energy-efficient disaggregated LLM serving via phase-aware placement
+     and DVFS. arXiv e-prints (2026), arXiv–2602.
+[13] M. Belkahla and G. Hains. 2025. Measurements and Optimizations of the Energy Consumption of AI Systems. Technical Report. HAL Open Science.
+[14] Guanyu Cai, Ruiming Tian, Lang Yang, Yunzhe Jia, Lingkun Li, and Jiliang Wang. 2026. Efficient Inference for Edge Large Language Models: A
+     Survey. Tsinghua Science and Technology 31, 3 (2026), 1365–1380.
+[15] Tianle Cai, Yuhong Li, Zhengyang Geng, Hongwu Peng, James Demmel Lee, and Tri Dao. 2024. Medusa: Simple LLM Inference Acceleration
+     Framework with Multiple Decoding Heads. arXiv:2401.10774 [cs.LG]
+[16] Francisco Caravaca, Angel Cuevas, and Ruben Cuevas. 2025. From Prompts to Power: Measuring the Energy Footprint of LLM Inference.
+     arXiv:2511.05597 [cs.AI] doi:10.48550/arXiv.2511.05597
+[17] K. Chadli, G. Botterweck, and T. Saber. 2025. PEARL: Performance and Energy Aware Routing for LLMs. Future Generation Computer Systems
+     (2025). https://www.sciencedirect.com/journal/future-generation-computer-systems
+[18] H. Chen, X. Liu, Y. Liu, J. Jiang, B. He, and X. Liu. 2026. The 1/W Law: An Analytical Study of Context-Length Routing Topology and GPU
+     Generation Gains for LLM Inference Energy Efficiency. arXiv preprint arXiv:2603.17280 (2026). https://arxiv.org/abs/2603.17280
+[19] Kangqi Chen and et al. 2025. REIS: A High-Performance and Energy-Efficient Retrieval System with In-Storage Processing. In Proceedings of the
+     52nd Annual International Symposium on Computer Architecture. 1171–1192.
+[20] Lingjiao Chen, Matei Zaharia, and James Zou. 2023. FrugalGPT: How to Use Large Language Models While Reducing Cost and Improving
+     Performance. In NeurIPS Workshop on Efficient Systems for Foundation Models.
+[21] Jian Cheng, Haidong Kang, Yuxin Shao, Nan Li, Pengjun Chen, Rui Wang, Saiqin Long, Xiaochun Yang, and Lianbo Ma. 2025. Survey on Efficient
+     Large Language Models: Principles, Algorithms, Applications, and Open Issues. IEEE Transactions on Neural Networks and Learning Systems (2025).
+[22] Benoit Courty, Victor Schmidt, Sasha Luccioni, Goyal-Kamal, Marion Coutarel, Boris Feld, Jérémy Lecourt, Liam Connell, et al. 2024. CodeCarbon:
+     Estimate and Track Carbon Emissions from Machine Learning Computing. Journal of Open Source Software 9, 96 (2024), 6311. doi:10.21105/joss.06311
+[23] Brian Crafton, Xiaochen Peng, Xiaoyu Sun, Ashwin Lele, Bo Zhang, Win-San Khwa, and Kerem Akarvardar. 2025. Finding the Pareto Frontier of
+     Low-Precision Data Formats and MAC Architecture for LLM Inference. In 2025 62nd ACM/IEEE Design Automation Conference (DAC). IEEE, 1–7.
+[24] Tri Dao, Daniel Y. Fu, Stefano Ermon, Atri Rudra, and Christopher Ré. 2022. FlashAttention: Fast and Memory-Efficient Exact Attention with
+     IO-Awareness. arXiv preprint. arXiv:2205.14135 [cs.LG] doi:10.48550/arXiv.2205.14135
+[25] Howard David, Eugene Gorbatov, Ulf R. Hanebutte, Rahul Khanna, and Christian Le. 2010. RAPL: Memory Power Estimation and Capping. In
+     Proceedings of the International Symposium on Low Power Electronics and Design. 189–194.
+[26] Julien Delavande, Regis Pierrard, and Sasha Luccioni. 2026. Understanding Efficiency: Quantization, Batching, and Serving Strategies in LLM
+     Energy Use. arXiv preprint. arXiv:2601.22362 [cs.LG] https://arxiv.org/abs/2601.22362
+[27] T Ding, T Chen, H Zhu, J Jiang, Y Zhong, J Zhou, and L Liang. 2025. The efficiency spectrum of large language models: an algorithmic survey.
+     arXiv; 2024. arXiv preprint arXiv:2312.00678 (2025).
+[28] Q. Dong and et al. 2022. A Survey for In-Context Learning. arXiv preprint arXiv:2301.00234 (2022).
+[29] C. Du, Q. Wen, Z. Wei, and H. Zhang. 2024. Energy Efficient Spike Transformer Accelerator at the Edge. In Intelligent Marine Technology and
+     Systems. Springer.
+[30] Nicholas John Eliopoulos and et al. 2025. Pruning one more token is enough: Leveraging latency-workload non-linearities for vision transformers
+     on the edge. In Proceedings of the Winter Conference on Applications of Computer Vision. 7153–7162.
+[31] Andrew A. Chien et al. 2023. Reducing the Carbon Impact of Generative AI Inference (today and in 2035). In Proceedings of the 2nd Workshop on
+     Sustainable Computer Systems, HotCarbon 2023, Boston, MA, USA, 9 July 2023. ACM, 11:1–11:7. doi:10.1145/3604930.3605705
+[32] B. Everman, T. Villwock, D. Chen, N. Soto, O. Zhang, and Z. Zong. 2023. Evaluating the Carbon Impact of Large Language Models at the Inference
+     Stage. In 2023 IEEE International Performance, Computing, and Communications Conference (IPCCC). IEEE. https://ieeexplore.ieee.org
+[33] H. Fan, Y. C. Lin, and V. Prasanna. 2025. ELLIE: Energy-Efficient LLM Inference at the Edge Via Prefill-Decode Splitting. In 2025 IEEE 36th
+     International Conference on Application-specific Systems, Architectures and Processors (ASAP). IEEE. https://ieeexplore.ieee.org
+[34] Zehao Fan, Garrett Gagnon, Zhenyu Liu, and Liu Liu. 2025. Sparse Attention Remapping with Clustering for Efficient LLM Decoding on PIM.
+     arXiv preprint arXiv:2505.05772 (2025).
+[35] C. Fang, M. Shi, R. Geens, A. Symons, Z. Wang, and M. Verhelst. 2025. Anda: Unlocking Efficient LLM Inference with a Variable-Length Grouped
+     Activation Data Format. In 2025 IEEE International Symposium on High Performance Computer Architecture (HPCA). IEEE. https://ieeexplore.ieee.org
+[36] X. Feng, H. Yang, Z. Chen, C. Luo, Y. Wang, Z. Zhou, W. Xu, and V. C. M. Leung. 2026. E2 LLM: Structure-Guided Efficient Inference for LLMs in
+     Distributed Edge-IoT Environments. IEEE Transactions on Mobile Computing (2026). https://ieeexplore.ieee.org
+[37] Jared Fernandez and et al. 2025. Energy Considerations of Large Language Model Inference and Efficiency Optimizations. In Proceedings of the 63rd
+     Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers). Association for Computational Linguistics, 32556–32569.
+[38] Joseph L. Fleiss, Bruce Levin, and Myunghee Cho Paik. 1981. Statistical Methods for Rates and Proportions (2 ed.). John Wiley & Sons, New York,
+     USA. 212–236 pages.
+                                                                                                                         Manuscript submitted to ACM
+30                                                                                          Sabiya, Syed, Rupinder, Marin, and Arghavan
+
+
+ [39] Tianyu Fu and et al. 2025. Mixture of Attention Spans: Optimizing LLM Inference Efficiency with Heterogeneous Sliding-Window Lengths. arXiv
+      preprint arXiv:2406.14909 (2025). Published as a conference paper at COLM 2025. arXiv:2406.14909 [cs.LG]
+ [40] Zizhuo Fu and et al. 2025. H 2 EAL: Hybrid-Bonding Architecture with Hybrid Sparse Attention for Efficient Long-Context LLM Inference. In 2025
+      IEEE/ACM International Conference On Computer Aided Design (ICCAD). IEEE, 1–9.
+ [41] Ricardo Gonzalez and Mark Horowitz. 1996. Energy Dissipation in General Purpose Microprocessors. IEEE Journal of Solid-State Circuits 31, 9
+      (1996), 1277–1284. doi:10.1109/4.535411
+ [42] D. Gosmar and D. A. Dahl. 2026. Prompt Injection Mitigation with Agentic AI, Nested Learning, and AI Sustainability via Semantic Caching. arXiv
+      preprint arXiv:2601.13186 (2026). https://arxiv.org/abs/2601.13186
+ [43] Zhinuan (Otto) Guo and et al. 2026. On the Effectiveness of Proposed Techniques to Reduce Energy Consumption in RAG Systems: A Controlled
+      Experiment. In Proceedings of the 2026 IEEE/ACM 48th International Conference on Software Engineering (ICSE-SEIS ’26. ACM, 12 pages.
+ [44] Andy He, Darren Key, Mason Bulling, Andrew Chang, Skyler Shapiro, and Everett Lee. 2024. HLSTransform: Energy-efficient LLaMA 2 inference
+      on FPGAs via high level synthesis. arXiv preprint arXiv:2405.00738 (2024).
+ [45] Xuan He, Zequan Fang, Jinzhao Lian, Danny HK Tsang, Baosen Zhang, and Yize Chen. 2025. FREESH: Fair, Resource-and Energy-Efficient
+      Scheduling for LLM Serving on Heterogeneous GPUs. arXiv preprint arXiv:2511.00807 (2025).
+ [46] Morgan Heisler, Zahra Yousefijamarani, Xinglu Wang, Qian Wang, Ge Shi, Hanieh Sadri, Timothy Yu, Yifei Li, Haley Li, Gursimran Singh, et al.
+      2025. LLM Inference Scheduling: A Survey of Techniques, Frameworks, and Trade-offs. Authorea Preprints (2025).
+ [47] S. Hisaharo, Y. Nishimura, and A. Takahashi. 2024. Optimizing LLM Inference Clusters for Enhanced Performance and Energy Efficiency. Authorea
+      Preprints (2024). https://www.techrxiv.org
+ [48] Coleman Hooper, Charbel Sakr, Ben Keller, Rangharajan Venkatesan, Kurt Keutzer, Sophia Shao, and Brucek Khailany. 2025. FGMP: fine-grained
+      mixed-precision weight and activation quantization for hardware-accelerated LLM inference. arXiv preprint arXiv:2504.14152 (2025).
+ [49] Julian Hoxha, Marsela Thanasi-Boçe, and Tarek Khalifa. 2025. A Deployment-Aware Framework for Carbon-and Water-Efficient LLM Serving.
+      Sustainability 17, 23 (2025), 10473.
+ [50] Pin-Lun Hsu, Yun Dai, Vignesh Kothapalli, Qingquan Song, Shao Tang, Siyu Zhu, Steven Shimizu, Shivam Sahni, Haowen Ning, and Yanning Chen.
+      2024. Liger kernel: Efficient triton kernels for llm training. arXiv preprint arXiv:2410.10989 (2024).
+ [51] Erik Johannes Husom and et al. 2025. Sustainable LLM Inference for Edge AI: Evaluating Quantized LLMs for Energy Efficiency, Output Accuracy,
+      and Inference Latency. arXiv preprint. arXiv:2504.03360 [cs.CY] https://arxiv.org/abs/2504.03360
+ [52] Gadi Hutt, Vibhav Viswanathan, and Adam Nadolski. 2019. Deliver High Performance ML Inference with AWS Inferentia. AWS / talk or slide deck.
+      Accessed online. https://speakerdeck.com/awsdevelopers/deliver-high-performance-ml-inference-with-aws-inferentia
+ [53] International Organization for Standardization. 2018. ISO/IEC 30134-9:2018: Information Technology—Data Centres—Key Performance Indicators—
+      Part 9: Water Usage Effectiveness (WUE).
+ [54] International Organization for Standardization. 2026. ISO/IEC 30134-2:2026: Information Technology—Data Centres Key Performance Indicators—
+      Part 2: Power Usage Effectiveness (PUE).
+ [55] J. Jareño, J. M. Aragón-Jurado, J. C. De La Torre, P. Ruiz, and B. Dorronsoro. 2026. Energy-efficient Large Language Models. Future Generation
+      Computer Systems (2026). https://www.sciencedirect.com/journal/future-generation-computer-systems
+ [56] Rakshith Jayanth and Viktor Prasanna. 2026. FAST-Prefill: FPGA Accelerated Sparse Attention for Long Context LLM Prefill. arXiv preprint
+      arXiv:2602.20515 (2026).
+ [57] Jetperch LLC. 2023. Joulescope JS110 User Guide. Jetperch LLC. Accessed: July 21, 2026. https://www.joulescope.com
+ [58] Gisan Ji, Sanghun Shin, Jangho Baik, Wonbo Shim, and Sungju Ryu. 2026. E-Flash: Energy-Efficient LLM Mapping on NAND Flash-Based In-Storage
+      Inference Computing. IEEE Transactions on Very Large Scale Integration (VLSI) Systems (2026).
+ [59] Peng Jiang, Christian Sonne, Wangliang Li, Fengqi You, and Siming You. 2024. Preventing the Immense Increase in the Life-Cycle Energy and
+      Carbon Footprints of LLM-Powered Intelligent Chatbots. Engineering 40 (Sept. 2024), 202–210. doi:10.1016/j.eng.2024.04.002
+ [60] Y. Jiang, S. Chowdhary, N. Morris, R. Jain, S. Manne, and S. Bayliss. 2026. Power Aware Dynamic Reallocation For Inference. arXiv preprint
+      arXiv:2601.12241 (2026). https://arxiv.org/abs/2601.12241
+ [61] S. Jin, Y. Wu, H. Zheng, Q. Zhang, M. Lentz, Z. M. Mao, A. Prakash, F. Qian, and D. Zhuo. 2024. Adaptive Skeleton Graph Decoding. arXiv preprint
+      arXiv:2402.12280 (2024).
+ [62] Rohan Juneja, Shivam Aggarwal, Safeen Huda, Tulika Mitra, and Li-Shiuan Peh. 2026. HALO: Hardware-aware quantization with low critical-path-
+      delay weights for LLM acceleration. In Proceedings of the AAAI Conference on Artificial Intelligence, Vol. 40. 22472–22481.
+ [63] Andreas Kosmas Kakolyris, Dimosthenis Masouros, Petros Vavaroutsos, Sotirios Xydis, and Dimitrios Soudris. 2025. throttLL’eM: Predictive GPU
+      Throttling for Energy Efficient LLM Inference Serving. In 2025 IEEE International Symposium on High Performance Computer Architecture (HPCA).
+      IEEE, 1363–1378. doi:10.1109/HPCA61900.2025.00103
+ [64] Andreas Kosmas Kakolyris, Dimosthenis Masouros, Sotirios Xydis, and Dimitrios Soudris. 2024. Slo-aware gpu dvfs for energy-efficient llm
+      inference serving. IEEE Computer Architecture Letters 23, 2 (2024), 150–153.
+ [65] Z. Kalzhan, S. Hong, and H. J. Yoo. 2025. An Energy-Efficient Vision Language Model Inference with Importance-aware Token Pruning. In 2025
+      IEEE Asia Pacific Conference on Circuits and Systems (APCCAS). IEEE. https://ieeexplore.ieee.org
+ [66] J. Y. Kang, J. H. Ko, T. Hwang, and K. H. Choi. 2025. Dynamic Offloading Optimization for Multi-PIM LLM Inference. In 2025 IEEE/IEIE International
+      Conference on Consumer Electronics (ICCE). IEEE. https://ieeexplore.ieee.org
+Manuscript submitted to ACM
+Towards Energy-Efficient Large Language Model Inference: A Systematic Literature Review                                                           31
+
+
+[67] Keysight Technologies. 2024. N6715C DC Power Analyzer User Guide. Keysight Technologies. Accessed: July 21, 2026. https://www.keysight.com/
+     gb/en/product/N6715C/dc-power-analyzer-custom-configured-modular-600-w-4-slots.html
+[68] T. Khan, S. Motie, S. A. Kocak, and S. Raza. 2025. Optimizing Large Language Models: Metrics, Energy Efficiency, and Case Study Insights. In 2025
+     IEEE Conference on Artificial Intelligence (CAI). IEEE. https://ieeexplore.ieee.org
+[69] Byeongcheol Kim, Sangjin Kim, Sangwoo Ha, Soyeon Um, Kyomin Sohn, and Hoi-Jun Yoo. 2025. A 4.21 TFLOPS/W Memory-Efficient LLM
+     Inference Accelerator with Bit-Layered Non-Uniform Quantization. In 2025 IEEE International Symposium on Circuits and Systems (ISCAS). IEEE.
+[70] Barbara Kitchenham and Stuart Charters. 2007. Guidelines for Performing Systematic Literature Reviews in Software Engineering. EBSE Technical
+     Report EBSE-2007-01. Keele University and Durham University.
+[71] Barbara A Kitchenham, Shari Lawrence Pfleeger, Lesley M Pickard, Peter W Jones, David C. Hoaglin, Khaled El Emam, and Jarrett Rosenberg. 2002.
+     Preliminary guidelines for empirical research in software engineering. IEEE Transactions on software engineering 28, 8 (2002), 721–734.
+[72] Nikoletta Koilia and Christoforos Kachris. 2024. Hardware Acceleration of LLMs: A Comprehensive Survey and Comparison. arXiv preprint
+     arXiv:2409.03384 (2024). doi:10.48550/arXiv.2409.03384
+[73] W. Kwon, Z. Li, S. Zhuang, Y. Sheng, L. Zheng, C. H. Yu, J. Gonzalez, H. Zhang, and I. Stoica. 2023. Efficient Memory Management for Large
+     Language Model Serving with PagedAttention. In Proceedings of the 29th Symposium on Operating Systems Principles. 611–626.
+[74] Gunjun Lee, Jiwon Kim, Jaiyoung Park, Younjoo Lee, and Jung Ho Ahn. 2025. From Tokens to Layers: Redefining Stall-Free Scheduling for LLM
+     Serving with Layered Prefill. arXiv preprint arXiv:2510.08055 (2025).
+[75] Junghyeok Lee, Jihoon Jang, and Hyun Kim. 2025. PriME: PIM-Aware Efficient Compression for Memory-Bound Embedding Layers in sLLMs. In
+     2025 IEEE 43rd International Conference on Computer Design (ICCD). IEEE, 221–228.
+[76] Yaniv Leviathan, Matan Kalman, and Yossi Matias. 2022. Fast Inference from Transformers via Speculative Decoding. arXiv preprint arXiv:2211.17192
+     (2022). arXiv:2211.17192
+[77] Baolin Li, Yankai Jiang, Vijay Gadepally, and Devesh Tiwari. 2024. Toward Sustainable GenAI Using Generation Directives for Carbon-Friendly
+     Large Language Model Inference. arXiv preprint arXiv:2403.12900 (2024). doi:10.48550/arXiv.2403.12900
+[78] Fang Li. 2025. The Immutable Tensor Architecture: A Pure Dataflow Approach for Secure, Energy-Efficient AI Inference. arXiv preprint
+     arXiv:2511.22889 (2025).
+[79] Jinhao Li and et al. 2024. Large Language Model Inference Acceleration: A Comprehensive Hardware Perspective. arXiv preprint arXiv:2410.04466
+     (2024). doi:10.48550/arXiv.2410.04466
+[80] Jinhao Li, Jiaming Xu, Shan Huang, Yonghua Chen, Wen Li, Jun Liu, Yaoxiu Lian, Jiayi Pan, Li Ding, Hao Zhou, et al. 2024. Large language model
+     inference acceleration: A comprehensive hardware perspective. arXiv preprint arXiv:2410.04466 (2024).
+[81] L. Li and Z. Lu. 2026. EcoThink: A Green Adaptive Inference Framework for Sustainable and Accessible Agents. In Proceedings of the ACM Web
+     Conference 2026. ACM. https://dl.acm.org
+[82] Meng-Syuan Li, Jung-Fang Ke, En-Ming Huang, Zhi-Wei Liu, Yu-Guang Chen, and Chun-Yi Lee. 2025. CIM for Transformer Models: Enhancing
+     Large Language Model Inference Efficiency. In 2025 IEEE Computer Society Annual Symposium on VLSI (ISVLSI), Vol. 1. IEEE, 1–6.
+[83] Y. Li, Z. Hu, E. Choukse, R. Fonseca, G. E. Suh, and U. Gupta. 2025. EcoServe: Designing Carbon-Aware AI Inference Systems. arXiv preprint
+     arXiv:2502.05043 (2025). https://arxiv.org/abs/2502.05043
+[84] Yanbiao Liang, Huihong Shi, Haikuo Shao, and Zhongfeng Wang. 2026. AccLLM: Accelerating long-context LLM inference via algorithm-hardware
+     co-design. IEEE Transactions on Very Large Scale Integration (VLSI) Systems (2026).
+[85] Jia-Rui Lin, Yun-Hong Cai, Xiang-Rui Ni, Shaojie Zhou, and Peng Pan. 2026. Qwen-BIM: developing large language model for BIM-based design
+     with domain-specific benchmark and dataset. arXiv preprint arXiv:2602.20812 (2026).
+[86] Linux Kernel Community. [n. d.]. perf: Performance Analysis Tools for Linux. Linux perf manual, accessed: 2026-07-21.
+[87] M. Liu, A. Zeng, B. Wang, P. Zhang, J. Tang, and Y. Dong. 2024. APAR: LLMs Can Do Auto-Parallel Auto-Regressive Decoding. arXiv preprint
+     arXiv:2401.06761 (2024).
+[88] Qunyou Liu, Darong Huang, Marina Zapater, and David Atienza. 2025. GreenLLM: SLO-Aware Dynamic Frequency Scaling for Energy-Efficient
+     LLM Serving. arXiv:2508.16449 [cs.DC] https://arxiv.org/abs/2508.16449
+[89] Yue Liu, Jiaying Wu, Yufei He, Ruihan Gong, Jun Xia, Liang Li, Hongcheng Gao, Hongyu Chen, Baolong Bi, Jiaheng Zhang, et al. 2026. Efficient
+     inference for large reasoning models: A survey. IEEE Transactions on Pattern Analysis and Machine Intelligence (2026).
+[90] R. Lu and D. Wang. 2025. A Thermal-aware Workload Scheduler for High-performance LLM Inference in Cooling-regulated Datacenters. ACM
+     SIGENERGY Energy Informatics Review (2025). https://dl.acm.org
+[91] Mulei Ma, Chenyu Gong, Liekang Zeng, and Yang Yang. 2025. Multi-tier multi-node scheduling of LLM for collaborative AI computing. In IEEE
+     INFOCOM 2025-IEEE Conference on Computer Communications. IEEE, 1–10.
+[92] MakerHawk. 2023. UM34C USB Power Meter User Manual. MakerHawk. USB voltage/current measurement instrument.
+[93] Paul Joe Maliakel, Shashikant Ilager, and Ivona Brandic. 2025. Characterizing LLM Inference Energy-Performance Tradeoffs across Workloads and
+     GPU Scaling. arXiv preprint arXiv:2501.08219 (2025).
+[94] Ankit Kumar Mandusia and Bhanu Pratap Rana. 2025. Green Transformers: Leveraging Neuromorphic Computing, Sparse Attention, and Adaptive
+     Quantization for Energy-Efficient Inference. Authorea Preprints (2025).
+[95] R Jeffrey Mariaraj and et al. 2025. Smart Meta-Controller: Energy Efficient Dynamic Routing for Large Language Model Inference Systems. In 2025
+     9th International Conference on Computational System and Information Technology for Sustainable Solutions (CSITSS). IEEE, 1–5.
+                                                                                                                       Manuscript submitted to ACM
+32                                                                                          Sabiya, Syed, Rupinder, Marin, and Arghavan
+
+
+ [96] Elio Masciari and et al. 2026. Are LLMs Ready for TOON? Benchmarking Structural Correctness–Sustainability Trade-offs in Novel Structured
+      Output Formats. arXiv preprint arXiv:2601.12014 (2026). arXiv:2601.12014 [cs.AI]
+ [97] Xupeng Miao, Gabriele Oliaro, Zhihao Zhang, Xinhao Cheng, Hongyi Jin, Tianqi Chen, and Zhihao Jia. 2025. Towards efficient generative large
+      language model serving: A survey from algorithms to systems. Comput. Surveys 58, 1 (2025), 1–37.
+ [98] Monsoon Solutions Inc. 2023. High Voltage Power Monitor User Guide. Monsoon Solutions Inc. Accessed: July 21, 2026. https://www.msoon.com/
+      hvpm-product-documentation
+ [99] Monsoon Solutions Inc. 2023. Monsoon High Voltage Power Monitor User Guide. Monsoon Solutions Inc. Available: https://www.msoon.com.
+[100] Thiago Cormie Monteiro and Andrea Guerrieri. 2026. Reducing Energy Footprint of LLM Inference Through FPGA-Based Heterogeneous
+      Computing Platforms. Electronics 15, 5 (2026), 1052. doi:10.3390/electronics15051052
+[101] S. Moon, J. Cha, H. Park, and J. Y. Kim. 2025. Hybe: GPU-NPU Hybrid System for Efficient LLM Inference with Million-Token Context Window. In
+      Proceedings of the 52nd Annual International Symposium on Computer Architecture (ISCA). ACM. https://dl.acm.org
+[102] H. Moore, S. Qi, N. Hogade, D. Milojicic, C. Bash, and S. Pasricha. 2025. Sustainable Carbon-Aware and Water-Efficient LLM Scheduling in
+      Geo-Distributed Cloud Datacenters. In Proceedings of the Great Lakes Symposium on VLSI 2025. ACM. https://dl.acm.org
+[103] Ashkan Moradifirouzabadi and Mingu Kang. 2025. End-to-end acceleration of generative models with runtime regularized kv cache management.
+      IEEE Journal on Emerging and Selected Topics in Circuits and Systems (2025).
+[104] Sophia Nguyen, Beihao Zhou, Yi Ding, and Sihang Liu. 2025. Towards Sustainable Large Language Model Serving. ACM SIGENERGY Energy
+      Informatics Review 4, 5 (2025), 134–140. doi:10.1145/3727200.3727220
+[105] Alireza Nik, Michael A. Riegler, and Pål Halvorsen. 2026. Impact of decoding strategies on GPU energy usage in large language model text
+      generation. Scientific Reports 16 (2026), 2168. doi:10.1038/s41598-025-31896-0
+[106] X. Ning, Z. Lin, Z. Zhou, H. Yang, and Y. Wang. 2023. Skeleton-of-Thought: Large Language Models Can Do Parallel Decoding. arXiv preprint
+      arXiv:2307.15337 (2023).
+[107] Chenxu Niu, Wei Zhang, Suren Byna, and Yong Chen. 2023. PSQS: Parallel Semantic Querying Service for Self-describing File Formats. In 2023
+      IEEE International Conference on Big Data (BigData). IEEE, 536–541. doi:10.1109/BigData59044.2023.10386205
+[108] Chenxu Niu, Wei Zhang, Jie Li, Yongjian Zhao, Tongyang Wang, Xi Wang, and Yong Chen. 2025. TokenPowerBench: Benchmarking the Power
+      Consumption of LLM Inference. arXiv:2512.03024 [cs.LG] doi:10.48550/arXiv.2512.03024
+[109] Chenxu Niu, Wei Zhang, Mert Side, and Yong Chen. 2025. ICEAGE: Intelligent Contextual Exploration and Answer Generation Engine for Scientific
+      Data Discovery. In Proceedings of the 37th International Conference on Scalable Scientific Data Management, SSDBM 2025, New York, NY, USA, July
+      9-11, 2025. ACM, 23:1–23:10. doi:10.1145/3733723.3733731
+[110] NVIDIA Corporation. [n. d.]. NVIDIA Management Library (NVML) API Reference Guide. NVIDIA Corporation. Accessed: 2026-07-21.
+[111] NVIDIA Corporation. 2026. Jetson Linux Developer Guide: Tegrastats Utility. NVIDIA Corporation. Accessed: July 21, 2026. https://docs.nvidia.
+      com/jetson/archives/r36.2/DeveloperGuide/AT/JetsonLinuxDevelopmentTools/TegrastatsUtility.html
+[112] NVIDIA Corporation. 2026. NVIDIA Nsight Systems User Guide. NVIDIA Corporation. Accessed: July 21, 2026. https://docs.nvidia.com/nsight-
+      systems/
+[113] NVIDIA Corporation. [n. d.]. NVIDIA Data Center GPU Manager Documentation. NVIDIA Corporation. Accessed: 2026-07-21.
+[114] NVIDIA Corporation. [n. d.]. NVIDIA System Management Interface. NVIDIA Corporation. Accessed: 2026-07-21.
+[115] Cristobal Ortega, Yann Falevoz, and Renaud Ayrignac. 2024. Pim-ai: A novel architecture for high-efficiency llm inference. arXiv preprint
+      arXiv:2411.17309 (2024).
+[116] Matthew J. Page, Joanne E. McKenzie, Patrick M. Bossuyt, Isabelle Boutron, Tammy C. Hoffmann, Cynthia D. Mulrow, Larissa Shamseer, Jennifer M.
+      Tetzlaff, Elie A. Akl, Sue E. Brennan, et al. 2021. The PRISMA 2020 Statement: An Updated Guideline for Reporting Systematic Reviews. BMJ 372
+      (2021), n71. doi:10.1136/bmj.n71
+[117] James Pan and Guoliang Li. 2025. A survey of llm inference systems. arXiv preprint arXiv:2506.21901 (2025).
+[118] Bowen Pang, Kai Li, and Feifan Wang. 2025. Optimizing LLM inference throughput via memory-aware and SLA-constrained dynamic batching.
+      arXiv preprint arXiv:2503.05248 (2025).
+[119] S. Park, J. Choi, S. Lee, and U. Kang. 2024. A Comprehensive Survey of Compression Algorithms for Language Models. arXiv preprint arXiv:2401.15347
+      (2024).
+[120] Sihyeong Park, Sungryeol Jeon, Chaelyn Lee, Seokhun Jeon, Byung-Soo Kim, and Jemin Lee. 2025. A survey on inference engines for large language
+      models: Perspectives on optimization and efficiency. ACM Transactions on Intelligent Systems and Technology (2025).
+[121] Pratyush Patel, Esha Choukse, Chaojie Zhang, Aashaka Shah, Íñigo Goiri, Saeed Maleki, and Ricardo Bianchini. 2024. Splitwise: Efficient generative
+      llm inference using phase splitting. In 2024 ACM/IEEE 51st Annual International Symposium on Computer Architecture (ISCA). IEEE, 118–132.
+[122] J. Peng, Z. Cao, H. Qu, Z. Zhang, C. Guo, Y. Zhang, Z. Cao, and T. Chen. 2024. Harnessing Your DRAM and SSD for Sustainable and Accessible LLM
+      Inference with Mixed-Precision and Multi-Level Caching. arXiv preprint arXiv:2410.14740 (2024). https://arxiv.org/abs/2410.14740
+[123] Sanjay Podder, Hema Date, and Shankar Murthy. 2026. Green prompt engineering for sustainable generative AI. Environmental Science and
+      Ecotechnology (2026), 100684.
+[124] Nearchos Potatmitis, Lars Klein, Bardia Mohammadi, Chongyang Xu, Attreyee Mukherjee, Laurent Bindschaedler, Niket Tandon, and Akhil
+      Arora. 2025. Cache Saver: A Modular Framework for Efficient, Affordable, and Reproducible LLM Inference. In Findings of the Association for
+      Computational Linguistics: EMNLP 2025. Association for Computational Linguistics, 25703–25724.
+Manuscript submitted to ACM
+Towards Energy-Efficient Large Language Model Inference: A Systematic Literature Review                                                               33
+
+
+[125] Fabian Potkins, Octavian Langton, Valentin Smirnov, Cedric Gallacher, and Roderick Abernathy. 2024. Improve the accuracy and efficiency of large
+      language models via dynamic token compression and adaptive layer pruning. Authorea Preprints (2024).
+[126] Ditto PS, Jithin VG, and Adarsh MS. 2024. Inference acceleration for large language models on CPUs. arXiv preprint arXiv:2406.07553 (2024).
+[127] Y. Qiao, Z. Chen, Y. Zhang, Y. Wang, and S. Huang. 2025. TeLLMe: An Energy-Efficient Ternary LLM Accelerator for Prefilling and Decoding on
+      Edge FPGAs. arXiv preprint arXiv:2504.16266 (2025). https://arxiv.org/abs/2504.16266
+[128] Ye Qiao and et al. 2026. TeLLMe: An Efficient End-to-End Ternary LLM Prefill and Decode Accelerator with Table-Lookup Matmul on Edge FPGAs.
+      In Proceedings of the 2026 ACM/SIGDA International Symposium on Field Programmable Gate Arrays. 247–257.
+[129] Zongyue Qin, Zifan He, Neha Prakriya, Jason Cong, and Yizhou Sun. 2025. Dynamic-width speculative beam decoding for llm inference. In
+      Proceedings of the AAAI Conference on Artificial Intelligence, Vol. 39. 25056–25064.
+[130] Zongyue Qin, Ziniu Hu, Zifan He, Neha Prakriya, Jason Cong, and Yizhou Sun. 2024. Multi-Token Joint Speculative Decoding for Accelerating
+      Large Language Model Inference. arXiv preprint. arXiv:2407.09722 [cs.CL] https://arxiv.org/abs/2407.09722
+[131] A. Raha and et al. 2025. LLM-NPU: Towards Efficient Foundation Model Inference on Low-Power Neural Processing Units. In 2025 IEEE International
+      Conference on Omni-layer Intelligent Systems (COINS).
+[132] Saurabhsingh Rajput and Tushar Sharma. 2024. Benchmarking emerging deep learning quantization methods for energy efficiency. In 2024 IEEE
+      21st International Conference on Software Architecture Companion (ICSA-C). IEEE, 238–242.
+[133] REALiX. [n. d.]. HWiNFO: Hardware Analysis, Monitoring and Reporting. Software documentation, accessed: 2026-07-21.
+[134] Siddharth Samsi, Dan Zhao, Joseph McDonald, Baolin Li, Adam Michaleas, Michael Jones, William Bergeron, Jeremy Kepner, Devesh Tiwari, and
+      Vijay Gadepally. 2023. From Words to Watts: Benchmarking the Energy Costs of Large Language Model Inference. In 2023 IEEE High Performance
+      Extreme Computing Conference (HPEC). IEEE, 1–9. doi:10.1109/HPEC58863.2023.10363447
+[135] M. Scherer, L. Macan, V. J. B. Jung, P. Wiese, L. Bompani, A. Burrello, F. Conti, and L. Benini. 2024. Deeploy: Enabling Energy-Efficient Deployment
+      of Small Language Models on Heterogeneous Microcontrollers. IEEE Transactions on Computer-Aided Design of Integrated Circuits and Systems
+      (2024). https://ieeexplore.ieee.org
+[136] Noam Shazeer. 2019. Fast Transformer Decoding: One Write-Head is All You Need. CoRR abs/1911.02150 (2019). https://arxiv.org/abs/1911.02150
+[137] Tianyao Shi, Yanran Wu, Sihang Liu, and Yi Ding. 2025. Disaggregated Speculative Decoding for Carbon-Efficient LLM Serving. IEEE Computer
+      Architecture Letters 24, 2 (2025), 369–372.
+[138] Yifan Shi and Yufei Ding. 2025. Systematic Characterization of LLM Quantization: A Performance, Energy, and Quality Perspective. arXiv preprint.
+      arXiv:2508.16712 [cs.LG] https://arxiv.org/abs/2508.16712
+[139] E Shriaarthy, S Sangeetha, RS Niranjana, R Rohini, B Sivanesan, and N Vijayalakshmi. 2025. Eco-Transformers: Carbon-Efficient and Accelerated
+      Inference through Self-Pruning and Activation Freezing in Large Language Models. In 2025 International Conference on Next Generation Computing
+      Systems (ICNGCS). IEEE, 1–8.
+[140] Gian Singh and Sarma Vrudhula. 2025. A Scalable and Energy-Efficient Processing-In-Memory Architecture for Gen-AI. IEEE Journal on Emerging
+      and Selected Topics in Circuits and Systems (2025).
+[141] Lola Solovyeva and Fernando Castor. 2026. Towards Green AI: Decoding the Energy of LLM Inference in Software Development. arXiv preprint.
+      arXiv:2602.05712 [cs.SE] doi:10.48550/arXiv.2602.05712
+[142] Jovan Stojkovic, Esha Choukse, Chaojie Zhang, Iñigo Goiri, and Josep Torrellas. 2024. Towards Greener LLMs: Bringing Energy-Efficiency to the
+      Forefront of LLM Inference. arXiv preprint. arXiv:2403.20306 [cs.AI] doi:10.48550/arXiv.2403.20306
+[143] Jovan Stojkovic, Chaojie Zhang, Íñigo Goiri, Josep Torrellas, and Esha Choukse. 2025. DynamoLLM: Designing LLM Inference Clusters for
+      Performance and Energy Efficiency. In IEEE International Symposium on High Performance Computer Architecture (HPCA 2025). IEEE, 1348–1362.
+      doi:10.1109/HPCA61900.2025.00102
+[144] Emma Strubell, Ananya Ganesh, and Andrew McCallum. 2019. Energy and Policy Considerations for Deep Learning in NLP. In Proceedings of the 57th
+      Annual Meeting of the Association for Computational Linguistics (ACL). Association for Computational Linguistics, 3645–3650. doi:10.18653/v1/P19-
+      1355
+[145] K. Tanaka, M. Ito, Y. Nishimura, K. Matsuda, and A. Nakayama. 2026. AE-LLM: Adaptive Efficiency Optimization for Large Language Models.
+      arXiv preprint arXiv:2603.20492 (2026). https://arxiv.org/abs/2603.20492
+[146] Riwanami Tanaka, Hiroto Tsukada, Yusuke Sakurai, Naoki Shigemura, Kenta Hanabusa, Ryota Takeyama, and Shohei Kamimura. 2024. Adaptive
+      neural token streaming: A novel approach for optimizing large language model efficiency and accuracy. Authorea Preprints (2024).
+[147] Y. Tang, Y. Wang, J. Guo, Z. Tu, K. Han, H. Hu, and D. Tao. 2024. A Survey on Transformer Compression. arXiv preprint arXiv:2402.05964 (2024).
+[148] Yuyang Tian, Desen Sun, Yi Ding, and Sihang Liu. 2026. Cache Your Prompt When It’s Green—Carbon-Aware Caching for Large Language Model
+      Serving. Proceedings of the ACM on Measurement and Analysis of Computing Systems 10, 1 (2026), 1–28.
+[149] Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N. Gomez, Łukasz Kaiser, and Illia Polosukhin. 2017. Attention Is
+      All You Need. In Advances in Neural Information Processing Systems (NeurIPS).
+[150] Ashish Verma. 2025. Energy-Aware Prompt Optimization for Large Language Models: Balancing Accuracy, Cost, and Sustainability. Authorea
+      Preprints (2025).
+[151] Tomasz Walkowiak. 2025. Energy Efficiency in Large Language Models: An Empirical Study. In International Conference on Dependability and
+      Complex Systems. Springer, 221–228.
+
+
+                                                                                                                          Manuscript submitted to ACM
+34                                                                                          Sabiya, Syed, Rupinder, Marin, and Arghavan
+
+
+[152] Zhongwei Wan, Xin Wang, Che Liu, Samiul Alam, Yu Zheng, Jiachen Liu, Zhongnan Qu, Shen Yan, Yi Zhu, Quanlu Zhang, Mosharaf Chowdhury,
+      and Mi Zhang. 2024. Efficient Large Language Models: A Survey. Transactions on Machine Learning Research (2024).
+[153] Dan Wang, Boan Liu, Rui Lu, Zhaorui Zhang, and Shuntao Zhu. 2025. Storellm: Energy efficient large language model inference with permanently
+      pre-stored attention matrices. In Proceedings of the 16th ACM International Conference on Future and Sustainable Energy Systems. 398–406.
+[154] H. Wang, Y. Li, H. Xu, Y. Wang, L. Liu, J. Yang, and Y. Han. 2025. LAD: Efficient Accelerator for Generative Inference of LLM with Locality Aware
+      Decoding. In 2025 IEEE International Symposium on High Performance Computer Architecture (HPCA). IEEE. https://ieeexplore.ieee.org
+[155] Huizheng Wang, Zichuan Wang, Zhiheng Yue, Yousheng Long, Taiquan Wei, Jianxun Yang, Yang Wang, Chao Li, Shaojun Wei, Yang Hu, and
+      Shouyi Yin. 2025. MCBP: A Memory-Compute Efficient LLM Inference Accelerator Leveraging Bit-Slice-enabled Sparsity and Repetitiveness. In
+      Proceedings of the 58th IEEE/ACM International Symposium on Microarchitecture (MICRO). ACM, 1592–1608. doi:10.1145/3725843.3756037
+[156] Lei Wang and Qinglai Guo. 2025. Decoupled Analysis of DVFS Effects in Prefill and Decode Stages of Large Language Model Inference. In 2025
+      IEEE 9th Conference on Energy Internet and Energy System Integration (EI2). IEEE, 2556–2561.
+[157] Tianyu Wang, Gourav Rattihalli, Aditya Dhakal, Xulong Tang, and Dejan Milojicic. 2025. WAGES: Workload-Aware GPU Sharing System for
+      Energy-Efficient Serverless LLM Serving. In Proceedings of the SC’25 Workshops of the International Conference for High Performance Computing,
+      Networking, Storage and Analysis. 508–515.
+[158] W. Wang, W. Chen, Y. Luo, Y. Long, Z. Lin, L. Zhang, B. Lin, D. Cai, and X. He. 2024. Model Compression and Efficient Inference for Large Language
+      Models: A Survey. arXiv preprint arXiv:2402.09748 (2024).
+[159] Xinyu Wang, Jieyu Li, Yanan Sun, and Weifeng He. 2026. Harmonia: Algorithm-Hardware Co-Design for Memory-and Compute-Efficient BFP-based
+      LLM Inference. arXiv preprint arXiv:2602.04595 (2026).
+[160] Xinyu Wang, Xiaotian Sun, Wanqian Li, Feng Min, Xiaoyu Zhang, Xinjiang Zhang, Yinhe Han, and Xiaoming Chen. 2025. Low-Latency PIM
+      Accelerator for Edge LLM Inference. IEEE Computer Architecture Letters (2025).
+[161] Xi Wang, Gwok-Waa Wan, Sam-Zaak Wong, Layton Zhang, Tianyang Liu, Qi Tian, and Jianmin Ye. 2024. ChatCPU: An Agile CPU Design and
+      Verification Platform with LLM. In Proceedings of the 61st ACM/IEEE Design Automation Conference, DAC 2024, San Francisco, CA, USA, June 23-27,
+      2024, Vivek De (Ed.). ACM, 212:1–212:6. doi:10.1145/3649329.3658493
+[162] Xinkai Wang, Yiming Zhuansun, Chao Li, Jing Wang, Xiaofeng Hou, Lingyu Sun, Luping Wang, and Minyi Guo. 2025. AsymServe: Demystifying
+      and Optimizing LLM Serving Efficiency on CPU Acceleration Units. In Advanced Parallel Processing Technologies (Lecture Notes in Computer Science,
+      Vol. 16062). Springer, 231–245. doi:10.1007/978-981-96-7300-6_16
+[163] Y. Wang, Y. J. Chong, and X. Fong. 2025. LEAP: LLM Inference on Scalable PIM-NoC Architecture with Balanced Dataflow and Fine-Grained
+      Parallelism. In 2025 IEEE/ACM International Conference on Computer-Aided Design (ICCAD). IEEE/ACM. https://ieeexplore.ieee.org
+[164] Solomon Wheeler, Melissa Torgbi, and Harish Tayyar Madabushi. 2025. Reducing Environmental Costs whilst Maintaining Operational Effectiveness
+      in Large Language Models through Chain Routing. In Proceedings of the 21st Conference on Natural Language Processing (KONVENS 2025): Workshops,
+      Christian Wartena and Ulrich Heid (Eds.). HsH Applied Academics, Hannover, Germany, 250–273. https://aclanthology.org/2025.konvens-2.20/
+[165] Philipp Wiesner, Dennis Grinwald, Philipp Weiß, Patrick Wilhelm, Ramin Khalili, and Odej Kao. 2025. Carbon-aware quality adaptation for
+      energy-intensive services. In Proceedings of the 16th ACM International Conference on Future and Sustainable Energy Systems. 415–422.
+[166] Nan Wu, Shenyu Wang, Huizheng Wang, Peng Wang, Xiao Liu, Zhihua Wang, Yang Hu, and Hanjun Jiang. 2026. CrossKV: Accelerating Large
+      Language Model Inference via Cross-Stage Dynamic Co-Optimization for KV Cache. IEEE Transactions on Circuits and Systems I: Regular Papers
+      (2026).
+[167] Xueying Wu, Baijun Zhou, Zhihui Gao, Yuzhe Fu, Qilin Zheng, Yintao He, and Hai Li. 2025. KLLM: Fast LLM Inference with K-Means Quantization.
+      arXiv preprint arXiv:2507.23035 (2025).
+[168] H. Xia et al. 2024. Unlocking Efficiency in Large Language Model Inference: A Comprehensive Survey of Speculative Decoding. arXiv preprint
+      arXiv:2401.07851 (2024).
+[169] Heming Xia, Zhe Yang, Qingxiu Dong, Peiyi Wang, Yongqi Li, Tao Ge, Tianyu Liu, Wenjie Li, and Zhifang Sui. 2024. Unlocking Efficiency in Large
+      Language Model Inference: A Comprehensive Survey of Speculative Decoding. In Findings of the Association for Computational Linguistics: ACL
+      2024. Association for Computational Linguistics, Bangkok, Thailand, 7655–7671. doi:10.18653/v1/2024.findings-acl.456
+[170] T. Xia and S. Q. Zhang. 2025. Kelle: Co-design KV Caching and eDRAM for Efficient LLM Serving in Edge Computing. In Proceedings of the 58th
+      IEEE/ACM International Symposium on Microarchitecture (MICRO). ACM/IEEE. https://dl.acm.org
+[171] Y. Xie and Q. Fang. 2025. An Energy-Aware Generative AI Edge Inference Framework for Low-Power IoT Devices. Electronics 14 (2025).
+      https://www.mdpi.com/journal/electronics
+[172] D. Xu, H. Zhang, L. Yang, R. Liu, G. Huang, M. Xu, and X. Liu. 2025. Fast On-Device LLM Inference with NPUs. In Proceedings of the 30th ACM
+      International Conference on Architectural Support for Programming Languages and Operating Systems (ASPLOS). ACM. https://dl.acm.org
+[173] H. Xu, Y. Li, and S. Ji. 2024. Llamaf: An Efficient Llama2 Architecture Accelerator on Embedded FPGAs. In 2024 IEEE 10th World Forum on Internet
+      of Things (WF-IoT). IEEE. https://ieeexplore.ieee.org
+[174] H. Xu, L. Peng, S. Song, X. Liu, M. Jun, S. Li, J. Yu, and X. Mao. 2025. Camel: Energy-aware LLM Inference on Resource-Constrained Devices. arXiv
+      preprint arXiv:2508.09173 (2025). https://arxiv.org/abs/2508.09173
+[175] J. Xu, T. Xie, Y. Zhou, J. Li, Y. Lian, Z. Zhu, Y. Wang, and G. Dai. 2026. SpAct-NDP: Efficient LLM Inference via Sparse Activation on NDP-GPU
+      Heterogeneous Architecture. In 2026 31st Asia and South Pacific Design Automation Conference (ASP-DAC). IEEE. https://ieeexplore.ieee.org
+
+
+Manuscript submitted to ACM
+Towards Energy-Efficient Large Language Model Inference: A Systematic Literature Review                                                              35
+
+
+[176] Mengwei Xu, Wangsong Yin, Dongqi Cai, Rongjie Yi, Daliang Xu, Qipeng Wang, Bingyang Wu, Yihao Zhao, Chen Yang, Shihe Wang, et al. 2024. A
+      survey of resource-efficient llm and multimodal foundation models. arXiv preprint arXiv:2401.08092 (2024).
+[177] Weikai Xu, Wenxuan Zeng, Qianqian Huang, Meng Li, and Ru Huang. 2025. UniCAIM: A Unified CAM/CIM Architecture with Static-Dynamic KV
+      Cache Pruning for Efficient Long-Context LLM Inference. In 2025 62nd ACM/IEEE Design Automation Conference (DAC). IEEE, 1–7.
+[178] Yongchao Xu, Mingxuan Li, Ziying Zhuo, Qinzhe Zhi, Tianyu Jia, and Meiqi Wang. 2026. DayPQ: Dynamic Layerwise Pruning and Quantization
+      for LLM Inference Acceleration. IEEE Transactions on Very Large Scale Integration (VLSI) Systems (2026).
+[179] Leyang Xue, Yao Fu, Luo Mai, and Mahesh K. Marina. 2025. HYBRIDSERVE: Efficient Serving of Large AI Models with Confidence-Based Cascade
+      Routing. In Proceedings of the 45th IEEE International Conference on Distributed Computing Systems (ICDCS). IEEE, 1–6. Accepted/In press.
+[180] Ze Yang, Yihong Jin, and Xinhe Xu. 2025. Hades: Hardware accelerated decoding for efficient speculation in large language models. In 2025 6th
+      International Conference on Computer Engineering and Application (ICCEA). IEEE, 01–05.
+[181] Chenyang Yin, Zhenyu Bai, Pranav Venkatram, Shivam Aggarwal, Zhaoying Li, and Tulika Mitra. 2025. Tereffic: Highly efficient ternary llm
+      inference on fpga. arXiv preprint arXiv:2502.16473 (2025).
+[182] Jie You, Jae-Won Chung, and Mosharaf Chowdhury. 2023. Zeus: Understanding and Optimizing GPU Energy Consumption of DNN Training. In
+      Proceedings of the 20th USENIX Symposium on Networked Systems Design and Implementation.
+[183] Gyeong-In Yu, Joo Seong Jeong, Geon-Woo Kim, Soojeong Kim, and Byung-Gon Chun. 2022. ORCA: A Distributed Serving System for Transformer-
+      Based Generative Models. In 16th USENIX Symposium on Operating Systems Design and Implementation (OSDI 22). USENIX Association, 521–538.
+[184] J. Yu, A. Taneja, J. Lin, and M. Zhang. 2025. VoltanaLLM: Feedback-Driven Frequency Control and State-Space Routing for Energy-Efficient LLM
+      Serving. arXiv preprint arXiv:2509.04827 (2025). https://arxiv.org/abs/2509.04827
+[185] Jiayi Yuan, Hao Li, Xinheng Ding, Wenya Xie, Yu-Jhe Li, Wentian Zhao, Kun Wan, Jing Shi, Xia Hu, and Zirui Liu. 2026. Understanding and
+      mitigating numerical sources of nondeterminism in llm inference. Advances in Neural Information Processing Systems 38 (2026), 169819–169851.
+[186] Z. Yuan, Y. Shang, Y. Zhou, Z. Dong, C. Xue, B. Wu, Z. Li, Q. Gu, Y. J. Lee, Y. Yan, et al. 2024. LLM Inference Unveiled: Survey and Roofline Model
+      Insights. arXiv preprint arXiv:2402.16363 (2024).
+[187] Patrick Yubeaton, Tareq Mahmoud, Shehab Naga, Pooria Taheri, Tianhua Xia, Arun George, Yasmein Khalil, Sai Qian Zhang, Siddharth Joshi,
+      Chinmay Hegde, et al. 2025. Huff-llm: End-to-end lossless compression for efficient llm inference. arXiv preprint arXiv:2502.00922 (2025).
+[188] Yuvarani, Akashdeep Singh, Zahra Fathanah, Salsabila Harlen, Syeikha Syafura Al-Zahra binti Zahari, and Hema Subramaniam. 2026. Sustainable
+      LLM Inference using Context-Aware Model Switching. arXiv preprint. arXiv:2602.22261 [cs.LG] doi:10.48550/arXiv.2602.22261
+[189] C. Zhang et al. 2024. Beyond the Speculative Game: A Survey of Speculative Execution in Large Language Models. arXiv preprint arXiv:2404.14897
+      (2024).
+[190] Eddie Zhang, Daniel Wu, and Jeffrey Boman. 2024. Carbon-aware workload shifting for mitigating environmental impact of generative AI models.
+      In 2024 IEEE International Conferences on Internet of Things (iThings) and IEEE Green Computing & Communications (GreenCom) and IEEE Cyber,
+      Physical & Social Computing (CPSCom) and IEEE Smart Data (SmartData) and IEEE Congress on Cybermatics. IEEE, 446–453.
+[191] Yu Zhang, Mingzi Wang, Lancheng Zou, Wulong Liu, Hui-Ling Zhen, Mingxuan Yuan, and Bei Yu. 2024. Mixpe: Quantization and hardware
+      co-design for efficient llm inference. arXiv preprint arXiv:2411.16158 (2024).
+[192] Yiwen Zhang, Yifu Wu, Wenyue Hua, Xiang Lu, and Xuming Hu. 2025. Attention Mechanism for LLM-based Agents Dynamic Diffusion under
+      Information Asymmetry. arXiv preprint arXiv:2502.13160 (2025).
+[193] Yuhao Zhang, Wenqian Zhang, Xiaowen Huang, and Guanglin Zhang. 2025. Energy Efficient GPU Frequency Scaling Policy for Inference Serving
+      using Queue Model. In 2025 International Conference on Sensor-Cloud and Edge Computing System (SCECS). IEEE, 57–62.
+[194] Dan Zhao, Siddharth Samsi, Joseph McDonald, Baolin Li, David Bestor, Michael Jones, Devesh Tiwari, and Vijay Gadepally. 2023. Sustainable
+      supercomputing for AI: GPU power capping at HPC scale. In Proceedings of the 2023 ACM symposium on cloud computing. 588–596.
+[195] L. Zheng, L. Yin, Z. Xie, J. Huang, C. Sun, C. H. Yu, S. Cao, C. Kozyrakis, I. Stoica, J. E. Gonzalez, et al. 2023. Efficiently Programming Large
+      Language Models Using SGLang. arXiv preprint arXiv:2312.07104 (2023).
+[196] Zixuan Zhou, Xuefei Ning, Ke Hong, Tianyu Fu, Jiaming Xu, Shiyao Li, Yuming Lou, Luning Wang, Zhihang Yuan, Xiuhong Li, et al. 2024. A
+      survey on efficient inference for large language models. arXiv preprint arXiv:2404.14294 (2024).
+[197] X. Zhu, J. Li, Y. Liu, C. Ma, and W. Wang. 2023. A Survey on Model Compression for Large Language Models. arXiv preprint arXiv:2308.07633
+      (2023).
+[198] Zhantong Zhu, Hongou Li, Wenjie Ren, Meng Wu, Le Ye, Ru Huang, and Tianyu Jia. 2025. Leveraging compute-in-memory for efficient generative
+      model inference in tpus. In 2025 Design, Automation & Test in Europe Conference (DATE). IEEE, 1–7.
+[199] Thomas Ziller, Shashikant Ilager, Alessandro Tundo, Ezio Bartocci, Leonardo Mariani, and Ivona Brandic. 2026. GreenServ: Energy-Efficient
+      Context-Aware Dynamic Routing for Multi-Model LLM Inference. arXiv:2601.17551 [cs.PF] doi:10.48550/arXiv.2601.17551
+
+
+
+
+                                                                                                                         Manuscript submitted to ACM
+36                                                                                            Sabiya, Syed, Rupinder, Marin, and Arghavan
+
+
+A     Data Extraction
+We present the analysis of data from the final set of 123 primary studies. This section outlines the extracted data,
+providing a structured basis for analysis and enabling comparisons across all studies.
+A.1      Optimization Strategy
+A.1.1 Inference Impact. We categorize the reviewed studies based on the inference stage affected by the reported
+optimization strategy. Table 24 summarizes the stage impact categories considered across the selected studies. It can be
+observed that the majority of studies focus on optimizations affecting both the prefill and decode stages, reflecting
+the growing emphasis on end-to-end inference efficiency in LLM systems. Several studies specifically target decode-
+stage optimization because of its significant contribution to inference latency and energy consumption during token
+generation. In contrast, only a limited number of studies focus exclusively on prefill-stage optimization, which is
+primarily associated with prompt processing and context encoding overheads. Additionally, some of the studies that
+are categorized as “Not Specified” do not explicitly identify whether the proposed optimization affects the prefill stage,
+decode stage, or both.
+
+                                        Table 24. Stage impact categories in the reviewed studies
+
+     Stage            Primary Studies (PS)                                                                                                          Total
+     Prefill Only     [141], [94], [138], [151], [156], [56], [36], [49]                                                                            8
+     Decode Only      [96], [43], [39], [105], [130], [26], [148], [95], [199], [18], [179], [9], [193], [58], [88], [166], [157], [191],           27
+                      [177], [167], [69], [173], [135], [6], [34], [184], [68]
+     Both             [1, 3, 8, 12, 13, 16, 17, 23, 29, 32, 33, 35, 37, 40, 44, 45, 48, 51, 55, 60, 62–66, 74, 75, 77, 78, 81–84, 90, 93, 100–      84
+                      104, 108, 115, 121–129, 131, 132, 134, 137, 139, 140, 142, 143, 145, 146, 150, 153–155, 159, 160, 162–
+                      165, 170–172, 174, 175, 178, 180, 181, 187, 188, 190, 194, 198]
+     Not Specified    [7],[19], [42], [47]                                                                                                          4
+
+
+
+
+A.2      Model
+A.2.1 Model Category. Table 25 presents the model categories considered across the reviewed literature. To enable
+systematic analysis, the models are categorized into small (≤7B), medium (8–30B), and large (>30B) parameter-scale
+groups. Studies that evaluate models across multiple parameter-scale categories are classified as mixed-scale studies to
+accurately reflect the scope of their evaluation. Studies that do not explicitly report model sizes and those based on
+unspecified architectures are categorized as unspecified.
+
+                                      Table 25. Model categories evaluated in the reviewed studies
+
+     Model Category        Primary Studies (PS)                                                                                                     Total
+     Small (≤7B)           [17, 19, 23, 29, 32, 35, 44, 51, 56, 60, 62, 64, 65, 69, 75, 84, 94, 101, 104, 125, 127, 132, 139, 141, 153,             35
+                           159, 167, 171, 172, 174, 175, 177, 180, 188, 190]
+     Medium (8–30B)        [43], [129], [82], [58], [88], [66], [90]                                                                                7
+     Large (>30B)          [121], [124], [142], [78], [194], [45], [12], [49]                                                                       8
+     Mixed-scale Models    [1, 3, 6, 8, 9, 13, 16, 18, 26, 33, 34, 36, 37, 39, 40, 42, 48, 55, 63, 68, 74, 77, 81, 83, 93, 95, 96, 100, 102, 103,   67
+                           105, 108, 115, 122, 123, 126, 128, 130, 131, 134, 135, 137, 138, 140, 143, 145, 148, 151, 155, 157, 160, 162–
+                           166, 170, 173, 178, 179, 181, 184, 187, 191, 193, 198, 199]
+     Unspecified           [150], [146], [7], [156], [154], [47]                                                                                    6
+
+
+Manuscript submitted to ACM
+Towards Energy-Efficient Large Language Model Inference: A Systematic Literature Review                                                    37
+
+
+A.2.2 Model Family. To understand the diversity of models evaluated in the selected studies, Table 26 lists the model
+groups considered across the reviewed literature. The models are categorized according to their architectural family
+or primary design characteristics, as reported by the original authors, to accurately reflect the experimental settings
+used in each work. Studies that do not explicitly report the evaluated models or rely on unspecified architectures are
+categorized as unspecified.
+
+                                   Table 26. Model groups evaluated in the reviewed studies
+
+  Model Group                       Primary Studies                                                                                   Total
+  LLaMA-family                      [1, 8, 9, 12, 18, 35, 37, 49, 77, 82, 88, 95, 101, 104, 105, 115, 121, 125, 126, 130, 131, 135,   35
+                                    141, 142, 150, 155, 159, 165–167, 174, 177, 184, 191, 194]
+  Qwen-family                       [34, 56, 105, 123, 134, 157, 190]                                                                 7
+  Mistral / Mixtral                 [62, 137, 138, 164]                                                                               4
+  Code-specialized LLMs             [48, 64, 94, 163, 188]                                                                            5
+  GPT / OPT / BLOOM / Falcon        [6, 39, 43, 58, 90, 96, 127, 129, 148, 173, 179, 181, 193, 199]                                   14
+  BERT / T5 / Encoder-style         [26, 36, 63, 69, 74, 75, 78, 139, 146, 151, 172]                                                  11
+  Gemma-family                      [29, 93, 145, 170]                                                                                4
+  Phi-family                        [45, 66, 83, 187]                                                                                 4
+  Multimodal / Vision-Language      [51, 124, 132, 154, 156]                                                                          5
+  BitNet / Binary-style             [44, 55, 153, 171]                                                                                4
+  Hardware-specific Transformers    [23, 140, 143]                                                                                    3
+  Generic Transformer               [3, 13, 16, 60, 65, 100, 102, 104, 128, 160, 178, 180]                                            12
+  Unspecified                       [7, 17, 19, 32, 33, 40, 42, 47, 68, 81, 84, 103, 108, 122, 162, 175, 198]                         17
+
+
+A.3   Evaluation
+A.3.1 Energy Metrics. Table 27 summarizes the energy metrics reported across the selected studies. Power consumption
+metrics capture the instantaneous or average power draw, typically reported in watts, GPU power, or power draw.
+Energy consumption metrics quantify the cumulative energy usage using units such as joules, watt-hours, kilowatt-
+hours, or milliwatt-hours. Energy efficiency metrics measure how effectively computational work is performed per
+unit of energy or power, including tokens/J, performance/W, and throughput/W. Token-level metrics capture energy
+consumed per generated or processed token, while query-level metrics report energy per request, prompt, response, or
+inference run.
+  Carbon-related metrics estimate the environmental impact using CO2 emissions or carbon footprint. A smaller
+number of studies consider broader environmental-support metrics such as water usage, Power Usage Effectiveness
+(PUE)[54], and Water Usage Effectiveness (WUE)[53]. Energy-delay product metrics [41] combine energy and latency
+into a single trade-off measure, while battery-level energy is mainly used in device-level evaluation[11]. Simulation-based
+energy estimation is used in studies that rely on analytical models, architectural simulators, or hardware estimation
+tools rather than direct runtime measurement. Overall, power consumption and energy consumption are the most
+frequently reported metrics. In contrast, only one paper [35] reported battery-level energy, while fine-grained metrics
+such as energy per query and energy-delay product were reported less frequently.
+
+A.3.2 Tools/libraries for Measurement. To analyze how energy consumption is measured across the selected studies,
+Table 28 summarizes the software libraries, runtime utilities, and hardware-based monitoring tools. Each tool is listed
+exactly as reported in the original studies and mapped to the corresponding primary studies. It can be observed that
+the majority of studies rely on software-based measurement frameworks, particularly GPU monitoring interfaces
+                                                                                                              Manuscript submitted to ACM
+38                                                                                        Sabiya, Syed, Rupinder, Marin, and Arghavan
+
+                              Table 27. Categorization of energy metrics reported in the selected studies
+
+  Energy Metric                  Primary Studies                                                                                               Total
+  Power Consumption              [1, 6, 12, 13, 18, 23, 29, 33–37, 39, 45, 47, 51, 55, 56, 58, 60, 63, 64, 66, 69, 78, 83, 84, 90, 101, 105,   57
+                                 108, 115, 121, 125–127, 134, 138, 142, 143, 151, 154–156, 160, 162, 163, 166, 167, 174, 177, 180,
+                                 181, 187, 190, 191]
+  Energy Consumption             [1, 3, 7, 12, 13, 16, 33, 37, 39, 43, 45, 60, 62–65, 68, 69, 74, 75, 77, 78, 82, 83, 88, 90, 93, 95,          61
+                                 100, 101, 103, 105, 115, 121, 123, 124, 128–130, 132, 135, 140, 141, 143, 146, 150, 151, 155–
+                                 157, 165, 167, 172, 173, 175, 179, 184, 193, 198, 199]
+  Energy Efficiency              [6, 18, 19, 23, 29, 34–36, 40, 44, 48, 55, 56, 60, 63, 66, 84, 96, 100, 105, 125, 127, 131, 135, 140,         40
+                                 145, 154, 155, 159, 160, 163, 166, 170, 173, 174, 177, 181, 193, 194, 198]
+  Energy per token               [1, 3, 8, 12, 16, 26, 32, 39, 51, 60, 74, 93, 94, 104, 108, 115, 129, 138, 141, 151, 153, 162, 167, 199]      24
+  Energy per request             [16, 17, 26, 47, 49, 51, 58, 65, 81, 95, 104, 108, 115, 162, 171, 175, 179, 188]                              18
+  Carbon / CO2 Metrics           [3, 9, 45, 49, 77, 81, 94–96, 101, 102, 123, 124, 137, 139, 143, 148, 164, 165, 188, 190]                     21
+  Water / PUE / WUE              [42, 47, 49, 94, 102]                                                                                         5
+  Energy-Delay Product           [13, 93, 135, 140, 175, 193]                                                                                  6
+  Battery / Device Energy        [35]                                                                                                          1
+  Simulation-based Estima-       [19, 115, 128, 134, 140, 160, 178, 194]                                                                       8
+  tion
+
+
+                                      Table 28. Tools and libraries used for energy measurement
+
+     Tool / Library                   Primary Studies                                                                                          Total
+     PyNVML [110]                     [8, 12, 13, 16, 26, 37, 39, 43, 74, 83, 88, 90, 93, 101, 104, 108, 137, 138, 141, 145, 148, 150,         28
+                                      167, 170, 179, 184, 188, 193]
+     NVIDIA-SMI [114]                 [8, 44, 45, 64, 77, 78, 82, 93, 105, 130, 143, 151, 162, 163, 166]                                       15
+     CodeCarbon [22]                  [16, 26, 37, 81, 94, 96, 103, 132, 139, 164, 167]                                                        11
+     Intel RAPL [25]                  [8, 26, 43, 83, 108, 148, 150]                                                                           7
+     CarbonTracker [4]                [77, 124]                                                                                                2
+     ZeusMonitor [182]                [199]                                                                                                    1
+     DGCM [113]                       [90, 105, 108, 162]                                                                                      4
+     Linux perf [86]                  [1, 34]                                                                                                  2
+     Monsoon power monitor[99]        [1]                                                                                                      1
+     macOS Powermetrics [5]           [180]                                                                                                    1
+     HWiNFO /HWINFO [133]             [69, 131]                                                                                                2
+     EcoLogits                        [123]                                                                                                    1
+     AMD-SMI                          [66]                                                                                                     1
+     qMeter                           [138]                                                                                                    1
+     EnergyMeter                      [8]                                                                                                      1
+     NVIDIA Nsight [112]              [36]                                                                                                     1
+     Jetson tegrastats [111]          [171]                                                                                                    1
+     I2C monitoring                   [175]                                                                                                    1
+     Not Reported                     Remaining papers                                                                                         63
+
+
+
+such as NVIDIA Management Library (NVML/PyNVML) and command-line utilities such as NVIDIA-SMI. Many
+studies additionally employ CPU-level power interfaces, including Intel RAPL and Linux perf, while carbon-estimation
+frameworks such as CodeCarbon and CarbonTracker are also frequently adopted.
+
+A.3.3 External Hardware for Energy Monitoring. Table 29 summarizes the external hardware devices used for energy
+measurement across the selected studies. Only a small number of studies employ dedicated physical power monitoring
+Manuscript submitted to ACM
+Towards Energy-Efficient Large Language Model Inference: A Systematic Literature Review                                   39
+
+
+devices, such as Monsoon High Voltage Power Monitor, Joulescope JS110 Hardware Power Meter, and Keysight DC
+Power Analyzer, to obtain direct measurements of system-level energy consumption.
+
+                              Table 29. External hardware devices used for energy measurement
+
+                    External Hardware                                          Primary Studies       Total
+                    Monsoon High Voltage Power Monitor[98]                     [1]                   1
+                    MakerHawk UM34C USB Multimeter[92]                         [35]                  1
+                    Keysight N6715C DC Power Analyzer/Supply[67]               [60]                  1
+                    External Hardware Power Meter                              [135]                 1
+                    Q-Meter                                                    [138]                 1
+                    Joulescope JS110 Hardware Power Meter[57]                  [51]                  1
+                    Not Reported                                               Remaining papers      117
+
+
+
+A.3.4    Benchmark Analysis. We categorize the evaluation data based on the type of benchmark or dataset used in the
+selected studies. Table 30 summarizes the dataset groups considered across the reviewed studies. Studies categorized as
+“Unspecified” do not clearly report the dataset, benchmark, or evaluation workload used.
+
+A.4     Trade-off Analysis
+We categorize the studies that primarily investigate the relationship between energy consumption and other performance,
+system, and sustainability objectives. Table 31 lists the trade-off categories identified in the literature. The reviewed
+studies commonly evaluate trade-offs involving accuracy, latency, throughput, hardware complexity, memory overhead,
+and environmental impact. In particular, studies focusing on deployment- and hardware-level optimization frequently
+evaluate the balance between energy efficiency and resource utilization metrics. Notably, the majority of studies focus
+on balancing energy efficiency with inference latency and model accuracy, reflecting the rising focus on achieving
+efficient LLM inference without significantly degrading performance. Among these categories, energy–latency and
+energy–accuracy trade-offs are the most frequently evaluated, whereas comparatively fewer studies investigate trade-offs
+involving throughput, memory and hardware resources, or environmental impact.
+
+
+
+
+                                                                                                  Manuscript submitted to ACM
+40                                                                                    Sabiya, Syed, Rupinder, Marin, and Arghavan
+
+                                    Table 30. Dataset groups used in the reviewed studies
+
+  Dataset Group                                 Primary Studies                                                                             Total
+  QA / Reasoning Benchmarks                     [9, 13, 17, 19, 29, 32, 33, 35, 40, 75, 77, 81, 84, 93, 100, 103, 128, 129, 131, 148,       29
+                                                150, 151, 155, 162, 164, 170, 178, 198, 199]
+  General NLP Benchmarks                        [6, 47, 56, 62, 82, 94, 105, 115, 125, 132, 146, 153, 156, 159, 160, 173, 177, 179,         21
+                                                180, 191, 193]
+  Production Traces / Real-world Logs           [3, 12, 18, 36, 45, 49, 63, 64, 74, 88, 102, 121, 135, 143, 157, 165, 184, 190]             18
+  Code Generation / Programming Datasets        [37, 51, 122, 124, 130, 137, 138, 141, 145, 166, 174]                                       11
+  Custom / Synthetic / Prompt-based Dataset     [8, 16, 26, 42, 90, 101, 123, 127, 139, 188]                                                10
+  Long-context Evaluation Datasets              [48, 66, 83, 108, 172, 181]                                                                 6
+  Vision / Multimodal Datasets                  [171, 194]                                                                                  2
+  Summarization / Text Generation Datasets      [39]                                                                                        1
+  Unspecified                                   [1, 7, 23, 34, 43, 44, 55, 58, 60, 65, 68, 69, 78, 95, 96, 104, 126, 134, 140, 142,         25
+                                                154, 163, 167, 175, 187]
+
+                                    Table 31. Trade-off categories in the reviewed studies
+
+  Trade-off                         Primary Studies (PS)                                                                                    Total
+  Energy vs Accuracy                [1, 8, 9, 13, 17, 19, 23, 29, 32, 33, 35, 39, 40, 43, 44, 47, 48, 51, 62, 65, 68, 75, 77, 81, 84, 93–   65
+                                    96, 100, 101, 103, 105, 123–125, 128, 129, 131, 132, 138, 139, 141, 145, 146, 150, 153–
+                                    156, 159, 164–166, 170–173, 177, 179, 181, 187, 188, 191, 199]
+  Energy vs Latency                 [1, 3, 6–8, 13, 16, 17, 19, 26, 29, 32–37, 40, 42–44, 47, 48, 51, 56, 58, 60, 64, 66, 69, 74,           85
+                                    75, 78, 82, 83, 88, 94, 95, 100, 102–105, 108, 115, 121, 122, 124, 127, 130, 131, 135, 137–
+                                    139, 142, 143, 145, 146, 148, 150, 151, 153, 155, 156, 160, 162, 163, 166, 167, 170–175, 178,
+                                    180, 184, 187, 188, 190, 193, 194]
+  Energy vs Throughput / Perf.      [1, 13, 16, 18, 26, 34, 37, 39, 40, 44, 47, 48, 55, 58, 60, 74, 75, 78, 83, 90, 96, 100, 104, 108,      37
+                                    121, 126, 127, 132, 140, 142, 154, 159, 167, 177, 187, 191, 194]
+  Energy vs Environmental Impact    [3, 9, 42, 45, 49, 68, 77, 83, 94, 96, 101, 102, 104, 108, 122, 124, 137, 139, 143, 148, 154,           24
+                                    164, 165, 190]
+  Energy vs Memory / Hardware       [6–8, 16, 18, 23, 33, 36, 37, 39, 55, 56, 60, 62, 65, 69, 75, 82, 84, 90, 100, 122, 125, 126, 128,      38
+                                    129, 137, 140, 145, 146, 156, 159, 160, 163, 178, 187, 194, 198]
+
+
+
+
+Manuscript submitted to ACM
+

@@ -1,0 +1,1073 @@
+                                               From Inference Engine to Inference Control Plane:
+                                             Connecting vLLM, llm-d, and the Evolution of Efficient
+                                                           Distributed LLM Serving
+                                                                            A Systems Synthesis and Research Agenda
+
+                                                                                            Twinkll Sisodia
+                                                                                           twinklls@bu.edu
+                                                                                            September 2026
+
+
+
+
+arXiv:2609.23130v1 [cs.AI] 19 Sep 2026
+                                         Abstract                                                           1    Introduction
+                                         Large-language-model inference has changed from a prob-            The first generation of large-language-model (LLM) serv-
+                                         lem of making one model process requests efficiently into          ing systems had an apparently local objective: make an
+                                         a problem of coordinating state, phases, accelerators, and         expensive model answer more requests per accelerator
+                                         service-level objectives across a fleet. This paper connects       without violating latency targets. That objective remains
+                                         that transition across systems research, open-source im-           important, but the system boundary around it has ex-
+                                         plementations, and documented production studies. The              panded. A production request may now traverse a gate-
+                                         starting point is the engine layer: iteration-level schedul-       way, a cache-aware router, a prefill pool, a high-speed
+                                         ing in Orca, PagedAttention and continuous batching                KV-transfer fabric, a decode pool, a multi-tier cache, an
+                                         in vLLM, kernel-level attention improvements, chunked              autoscaler, and observability components before the re-
+                                         prefill, quantization, and long-context execution. The             sponse reaches the client. Agentic workloads can return
+                                         optimization boundary then moves outward. Splitwise                repeatedly with hundreds of thousands of reused input
+                                         and DistServe separate prefill from decode; Preble, Moon-          tokens. Vision-language models add encoders whose re-
+                                         cake, and MemServe make reusable KV state a distributed            source profile differs from language prefill and decode.
+                                         scheduling concern; Llumnix treats request state as mov-           Mixture-of-experts (MoE) models introduce another di-
+                                         able; Dynamo and llm-d add routing, cache intelligence,            mension of parallelism and communication. Heterogeneous
+                                         flow control, autoscaling, heterogeneous placement, and            fleets make “one replica equals one unit of capacity” an
+                                         production resilience above model servers.                         increasingly weak abstraction.
+                                            The contribution is synthesis, not a new benchmark.                This evolution is visible in the research record. Orca
+                                         Reported speedups, latency reductions, energy savings,             introduced iteration-level scheduling for autoregressive
+                                         and deployment outcomes remain attributed to their orig-           generation and reported a 36.9× throughput improvement
+                                         inal authors and organizations. The paper develops three           over FasterTransformer at comparable latency for its GPT-
+                                         conclusions from the combined evidence. First, vLLM and            3 175B evaluation [Yu et al., 2022]. vLLM then attacked
+                                         llm-d are best understood as complementary layers: the en-         a different bottleneck: fragmentation and duplication of
+                                         gine optimizes execution while the control plane optimizes         the KV cache. PagedAttention applies operating-system-
+                                         where, when, and under what policy execution occurs.               style paging to attention state, enabling larger effective
+                                         Second, the scarce resource in modern inference is shifting        batches and reporting 2–4× throughput over prior serv-
+                                         from raw FLOPs alone toward managed state, placement,              ing baselines at similar latency [Kwon et al., 2023]. The
+                                         network movement, and decision quality. Third, the next            engine has continued to evolve: vLLM V1 reported up
+                                         scheduler may need to choose an execution plan, not merely         to 1.7× higher throughput than V0 in its project bench-
+                                         an endpoint. We therefore propose an Inference Execution           marks while reducing CPU scheduling overhead [vLLM
+                                         Planner that selects among aggregated, prefill/decode, and         Project, 2025], and the current project supports continu-
+                                         encode/prefill/decode topologies; cache source and tier;           ous batching, chunked prefill, prefix caching, quantization,
+                                         transfer versus recomputation; hardware variants; routing          speculative decoding, multiple parallelism strategies, and
+                                         and admission policies; and slower autoscaling/capacity            disaggregated encode/prefill/decode mechanisms [vLLM
+                                         actions. We close with an evidence-based roadmap for               Project, 2026b].
+                                         reliability, multimodal and agentic serving, cost-aware               At the same time, the research community began
+                                         control, and reproducible evaluation.                              treating inference as a distributed-state and cluster-
+                                         Keywords: LLM inference, vLLM, llm-d, PagedAtten-                  control problem. Sarathi-Serve demonstrated the value
+                                         tion, KV cache, distributed inference, prefill-decode dis-         of chunking long prefills to reduce interference with de-
+                                         aggregation, routing, autoscaling, heterogeneous accelera-         code [Agrawal et al., 2024b]. Splitwise and DistServe
+                                         tors, agentic inference, multimodal serving.                       separated prefill and decode because the two phases stress
+
+
+                                                                                                        1
+hardware differently and have different user-visible latency          2     Scope and Evidence Method
+objectives [Patel et al., 2024, Zhong et al., 2024]. Preble co-
+optimized prefix reuse and distributed load [Srivatsa et al.,         The review prioritizes work from 2022 through September
+2024]; Mooncake and MemServe elevated KV state into a                 13, 2026. Sources are deliberately separated by evidence
+distributed memory hierarchy [Qin et al., 2024, Hu et al.,            type because a peer-reviewed systems paper, an arXiv
+2024]; and Llumnix showed that live request-state migra-              preprint, an open-source release, and a vendor benchmark
+tion can be used to rebalance running work [Sun et al.,               answer different questions.
+2024]. NVIDIA Dynamo and llm-d now expose many of                       The paper does not attempt a PRISMA-style exhaustive
+these ideas as control-plane mechanisms above engines                 systematic review. Selection favors work that changes
+rather than as isolated model-server features [NVIDIA,                at least one of five serving decisions: execution, state
+2026, llm-d Maintainers, 2026b].                                      management, placement, capacity, or reliability. Training-
+   The resulting architectural question is more consequen-            only optimization is outside scope. Sustainability appears
+tial than a comparison of two open-source projects. What              when it changes inference control decisions, but the paper
+should the optimization boundary of an inference system               intentionally does not repeat a sustainability-centered
+be? If a model server can execute a request efficiently               architecture; the primary question here is the evolution of
+but the wrong endpoint is selected, a useful prefix can               the serving-system boundary.
+be recomputed. If prefill and decode are split without                  A second methodological choice concerns benchmark
+accounting for network transfer, TTFT can get worse. If               comparison. Cross-paper speedup curves are often
+an autoscaler reacts to GPU utilization without under-                misleading because inference results depend on model
+standing queueing and cache warmness, adding capacity                 architecture, precision, context length, output length,
+can temporarily reduce locality. If routing chases cache              batch/concurrency, accelerator, interconnect, SLO, cache-
+locality without a saturation escape valve, hot replicas              hit distribution, and baseline tuning. Accordingly, this
+become queueing hotspots. These are system interactions,              paper uses two kinds of quantitative visualization. First, it
+not isolated kernel problems.                                         reports source-local comparisons exactly where the source
+   This paper develops an evidence-grounded view of that              defines the baseline. Second, it uses an “evidence atlas”
+transition. It argues that vLLM and llm-d should not be               that places such ratios next to one another while explicitly
+framed as substitutes. vLLM is an execution engine and                marking them as non-comparable. The atlas is evidence
+serving runtime; llm-d is increasingly an engine-agnostic             that multiple control-plane mechanisms expose meaning-
+inference control plane that composes routing, cache-state            ful headroom; it is not evidence that one mechanism is
+awareness, disaggregation, flow control, autoscaling, and             universally best.
+reliability around engines such as vLLM and SGLang [llm-
+d Maintainers, 2026b,c]. NVIDIA Dynamo independently
+reflects a similar architectural split, strengthening the
+                                                                      3     How the Optimization Boundary
+interpretation that the field is converging on a control                    Expanded
+layer around increasingly capable engines [NVIDIA, 2026].
+                                                                      Figure 1 summarizes the central historical pattern. The
+                                                                      vertical axis is the scope of decision authority, not bench-
+1.1    Claim and attribution boundary
+                                                                      mark quality. The broad movement is from execution
+This is a systems synthesis and research agenda, not a new            inside one replica toward control over pools, state, hetero-
+experimental performance paper. No benchmark result                   geneous capacity, and workload classes.
+reported here is an original measurement. Numerical gains
+belong to the cited systems under their own hardware,                 3.1    Scheduling becomes continuous
+models, request distributions, software versions, and base-
+lines. In particular, the llm-d evidence atlas in Sections 7          Autoregressive generation breaks assumptions inherited
+and 8 reproduces or computes ratios from official project,            from static DNN inference. Requests have different
+cloud-provider, and production reports; those numbers                 lengths, and a request that finishes should not force later
+are not a common benchmark and must not be averaged                   arrivals to wait for the rest of its batch. Orca’s iteration-
+into a single performance score.                                      level scheduling and selective batching moved the schedul-
+   The original contribution is the connection among the              ing granularity from request to generation iteration [Yu
+evidence: (i) a taxonomy of how the optimization bound-               et al., 2022]. The important idea is broader than its 36.9×
+ary has expanded; (ii) the distinction between engine-                reported comparison: the scheduler must observe progress
+local execution and fleet-level inference control; (iii) a            while execution is ongoing.
+bottleneck-migration model centered on state, placement,                 vLLM built on continuous batching but exposed a differ-
+and decision quality; (iv) the proposed Inference Execution           ent limiting resource: KV-cache memory. PagedAttention
+Planner (IEP); and (v) a research and industry roadmap                treats KV pages like virtual-memory pages, reducing frag-
+for evaluating that control loop safely and reproducibly.             mentation and enabling sharing across sequences [Kwon
+                                                                      et al., 2023]. The practical result is not merely memory
+                                                                      savings. Better KV utilization increases the number of
+
+
+                                                                  2
+Table 1: Evidence hierarchy used in this synthesis. The hierarchy describes evidence type, not a universal ranking of scientific
+quality.
+
+ Tier         Evidence                    Representative sources                      How it is used
+ A            Peer-reviewed systems       Orca; PagedAttention/vLLM; Sarathi-         Strongest basis for architectural mecha-
+              research                    Serve; Splitwise; DistServe; Llumnix;       nisms and controlled experimental find-
+                                          FlashAttention-3; RaidServe                 ings.
+ B            Academic preprints / re-    Mooncake; Preble; MemServe; MInfer-         Frontier mechanisms and hypotheses; re-
+              search prototypes           ence; Mnemosyne; M*; energy studies         sults remain conditioned on their evalua-
+                                                                                      tion settings.
+ C            Open-source implemen-       vLLM repository and docs; llm-d releases,   Establishes current capabilities and imple-
+              tation and project evi-     routing/KV/autoscaling/tracing studies;     mentation direction; benchmark results
+              dence                       NVIDIA Dynamo docs                          are project-specific.
+ D            Production / cloud-         Google Vertex routing observations;         Evidence of production feasibility and
+              provider reports            Tesla/Red Hat/KServe report; AWS and        operator constraints; outcomes are
+                                          OCI llm-d studies                           organization-reported, not independent
+                                                                                      causal estimates.
+
+
+
+concurrent sequences the engine can batch, which changes           power in another [Patel et al., 2024]. DistServe reported
+throughput and latency simultaneously. In that sense,              that, across its evaluated settings, disaggregation and
+vLLM made state allocation part of the scheduling prob-            phase-specific parallelism could serve 7.4× more requests
+lem.                                                               or meet 12.6× tighter SLOs while keeping more than 90%
+                                                                   of requests within latency constraints [Zhong et al., 2024].
+3.2     The engine becomes hardware-aware                             A necessary caveat is that disaggregation itself is not a
+                                                                   universal throughput optimization. Current vLLM docu-
+Attention and matrix kernels remain fundamental.                   mentation explicitly notes that disaggregated prefill does
+FlashAttention-3 uses Hopper-specific asynchrony, warp             not inherently improve throughput; its direct value is sep-
+specialization, and low precision, reporting 1.5–2.0×              arate TTFT/ITL control and tail-latency isolation [vLLM
+speedup over FlashAttention-2 on H100, up to 740                   Project, 2026a]. Throughput gains reported by larger dis-
+TFLOP/s in FP16 and near 1.2 PFLOP/s in FP8 [Shah                  tributed stacks arise from the complete configuration–pool
+et al., 2024]. MInference exploits dynamic sparse atten-           sizing, batching, routing, parallelism, networking, cache
+tion for long-context prefill and reports up to 10× prefill        reuse, and workload shape–not from moving prefill and
+acceleration on A100 while maintaining accuracy in its             decode apart by definition. This distinction is important
+evaluated tasks [Jiang et al., 2024]. Mnemosyne combines           for both research claims and operator guidance.
+adaptive chunking and multiple parallelism dimensions to
+support interactive inference at context lengths up to 10
+million tokens under its reported TBT target [Agrawal              4    KV State Becomes a Distributed
+et al., 2024a].                                                         Resource
+   These examples matter to the control-plane thesis be-
+cause the controller can only make useful decisions if end-        The KV cache began as engine-local memory, but repeated
+point capabilities are characterized correctly. “GPU count”        prompts, long sessions, and phase disaggregation push its
+is not a sufficient capacity model when kernels, quantiza-         useful lifetime beyond a single request and often beyond
+tion, parallelism, model architecture, context length, and         a single GPU.
+phase all change service rates.                                       Preble makes this shift explicit. It co-optimizes dis-
+                                                                   tributed prompt sharing and load balance, reporting 1.5–
+3.3     Prefill and decode stop looking like                       14.5× lower average latency and 2–10× lower p99 latency
+        one job                                                    than its compared systems across evaluated workloads
+                                                                   [Srivatsa et al., 2024]. Mooncake goes further by organiz-
+Sarathi-Serve shows that full prefill/decode separation is         ing Kimi serving around a disaggregated KV cache that
+not the only way to reduce phase interference. Its chunked-        uses GPU memory together with otherwise underutilized
+prefill scheduler splits long prefills into smaller chunks         CPU, DRAM, and SSD resources. It reports up to 525%
+so decode batches are not stalled by monolithic prompt             throughput increase in selected simulated long-context
+processing [Agrawal et al., 2024b]. Splitwise and DistServe        scenarios and 75% more requests handled under its real
+instead disaggregate the phases into different resource            workload evaluation [Qin et al., 2024]. MemServe similarly
+pools [Patel et al., 2024, Zhong et al., 2024]. Splitwise          proposes an elastic distributed memory pool and global
+reported 1.4× higher throughput at 20% lower cost in one           prompt-tree scheduling to combine context caching with
+cluster design, or 2.35× throughput at the same cost and           disaggregated inference [Hu et al., 2024].
+
+
+                                                               3
+                                The optimization boundary in LLM serving has expanded outward
+                                                        Representative systems organized by the scope of decisions they optimize
+                                                Conceptual synthesis - not a benchmark ranking or claim of a single historical performance curve
+
+
+
+       1 Engine  /
+         single replica                    2 Replica
+                                             locality
+                                                      pool /                      3 Phase  pools +
+                                                                                    distributed state                     4 Fleet / heterogeneous
+                                                                                                                            control                           5 Workload-aware
+                                                                                                                                                                control plane
+
+        2022-2023                           2024                                   2024-2025                              2025-2026                           2026+
+
+
+        Orca                                Sarathi-Serve / Preble                 Splitwise / DistServe                  Dynamo / DynamoLLM                  llm-d v0.8-v0.9
+        iteration-level                     chunked prefill +                      prefill-decode                         cluster routing +                   engine-agnostic
+        scheduling                          prefix-aware routing                   specialization                         reconfiguration                     control plane
+
+
+        vLLM                                Llumnix                                Mooncake / MemServe                    llm-d                               M* / RaidServe
+        PagedAttention +                    live request-state                     distributed KV                         routing, KV, P/D,                   composite +
+        continuous batching                 migration                              hierarchy                              flow, autoscaling                   resilient serving
+
+
+        tokens +                            replica load +                         phase placement +                      fleet capacity +                    execution graphs +
+        KV memory                           locality                               KV state                               SLOs                                reliability
+
+
+
+
+                      Core trajectory: execution efficiency -> locality -> phase/state specialization -> fleet coordination -> workload-aware planning
+                                       The paper connects these research lines; all mechanisms and measured results remain attributed to the cited systems.
+
+
+
+Figure 1: Representative systems placed by the scope of decisions they optimize. The trajectory is conceptual rather than a
+performance curve. Research at lower layers remains essential even as the optimization boundary expands outward.
+
+
+   The architectural consequence is that routing and state                                              disaggregated prefill connectors, and llm-d depends on
+placement can no longer be treated independently. Sup-                                                  model-server telemetry and capabilities. The difference is
+pose a prefix of size S tokens resides on endpoint i but                                                one of primary optimization scope.
+endpoint j has the lowest queue. The system has at least                                                   As of the September 2026 software snapshot, vLLM’s
+four choices: route to i, wait for i, transfer state from                                               public project describes a broad engine surface: Page-
+i to j, or recompute on j. A simple proposed crossover                                                  dAttention, continuous batching, chunked prefill, pre-
+condition is:                                                                                           fix caching, speculative decoding, multiple quantiza-
+                                                                                                        tion formats, optimized attention and MoE kernels, ten-
+                              Ttransf er (S, i, j) + Tqueue (j)
+                                                                                        (1)             sor/pipeline/data/expert/context parallelism, and disag-
+               < min{Tqueue (i), Trecompute (S, j)}.                                                    gregated prefill/decode/encode support across a growing
+The same inequality can be expressed in cost or energy                                                  set of accelerators [vLLM Project, 2026b]. The latest
+rather than time. The important point is that cache                                                     project release at the time of this review is v0.29.0 [vLLM
+locality is not a binary routing rule. It is one term in                                                Project, 2026c]. These mechanisms are the foundation on
+a dynamic decision whose value depends on queue state,                                                  which higher-level orchestration operates.
+network bandwidth, cache tier, and expected future reuse.                                                  llm-d’s current repository states the complementary
+   Llumnix provides a related lesson: request state can                                                 goal directly: model servers such as vLLM and SGLang
+be migrated while work is running. It reports order-of-                                                 efficiently run models on accelerators, while llm-d provides
+magnitude tail-latency improvements, up to 1.5× accelera-                                               orchestration and optimizations above them for high-scale
+tion for high-priority requests, and up to 36% cost savings                                             real-world traffic [llm-d Maintainers, 2026a]. The v0.8 re-
+at similar tail latency in its evaluated scenarios [Sun et al.,                                         lease made that architectural identity explicit by adopting
+2024]. Once state is movable, “where a request started”                                                 upstream vLLM images for most paths and describing
+need not determine “where it finishes.”                                                                 llm-d as an inference control plane, not a fork of the
+                                                                                                        engine underneath it [llm-d Maintainers, 2026b]. v0.9
+                                                                                                        hardened that control plane with router high availabil-
+5     vLLM and llm-d: Complemen-                                                                        ity, bounded flow-control defaults, a plugin lifecycle, safer
+                                                                                                        rolling updates for disaggregated sets, GPU-utilization-
+      tary, Not Competing Layers                                                                        aware routing, broader multimodal routing, KEDA-based
+Figure 2 captures the distinction used throughout this                                                  autoscaling foundations, and end-to-end tracing [llm-d
+paper. It is intentionally not a strict boundary: mod-                                                  Maintainers, 2026c].
+ern vLLM includes multi-instance mechanisms such as                                                        This separation has two benefits. First, engine innova-
+
+
+                                                                                                    4
+                                   vLLM and llm-d optimize different layers of the same serving path
+                                                                    llm-d: fleet / control-plane layer
+           Request classification & flow control | Endpoint Picker / routing
+           Global KV index, tiered offload, P2P reuse | P/D and E/P/D orchestration
+           Predicted latency & SLO policies           | Autoscaling and heterogeneous variants
+           High availability, tracing, rollout safety | Batch / agentic / multimodal policy
+
+
+
+
+                                                 Control-plane decisions use engine telemetry; engines execute the selected plan.
+
+                              vLLM / model-server engine                                            Other compatible engines / execution backends
+                Continuous batching & scheduling                                                    SGLang / TensorRT-LLM / emerging backends
+                PagedAttention / prefix cache / KV lifecycle                                        Hardware-specific kernels and execution
+                Chunked prefill & speculative decoding                                              Accelerator-native memory / communication
+                Quantization, kernels, CUDA graphs                                                  Engine-local schedulers and model support
+                Tensor / pipeline / data / expert parallelism
+
+
+
+
+                                                                          Infrastructure substrate
+                           GPUs / TPUs / XPUs / CPUs / NPUs      RDMA / NIXL / storage        Kubernetes / Slurm   telemetry
+
+
+
+Figure 2: A practical layering view. vLLM and peer model servers optimize execution mechanisms; llm-d composes routing,
+state, topology, scaling, fairness, and reliability decisions across engines and endpoints. The layers exchange telemetry and
+control.
+
+
+tion can continue independently: a new vLLM scheduler,                                           the project’s three-workload study, the matched config-
+kernel, quantization method, or accelerator backend be-                                          uration sustained 46k versus 16k input tokens/s at the
+comes an improved execution primitive. Second, the con-                                          code-generation knee (2.9×), approximately parity on a
+trol plane can compare endpoints and topologies without                                          decode-bound reasoning workload, and 90k versus 45k
+assuming one engine implementation. The v0.8 release’s                                           input tokens/s on the B2B SaaS workload (2.0×) relative
+addition of first-class SGLang paths and filesystem-based                                        to Kubernetes round-robin at their defined knees [Mitra
+endpoint discovery for non-Kubernetes environments is ev-                                        et al., 2026b]. The fact that reasoning was near parity is
+idence that this abstraction is becoming intentional rather                                      as important as the wins: a routing signal must match
+than incidental [llm-d Maintainers, 2026b].                                                      the workload bottleneck.
+                                                                                                    Predicted-latency routing moves another step away from
+                                                                                                 hand-tuned weights. The llm-d/Google implementation
+6     The Control Plane: Routing,                                                                trains an online model from features such as prompt length,
+      Flow, Scaling, and Evidence                                                                cache hit, running requests, queue depth, and KV utiliza-
+                                                                                                 tion. Its project report states a 43% reduction in P50
+The central operational problem is no longer simply bal-                                         end-to-end latency and 70% TTFT improvement on a rep-
+ancing request counts. Two requests with the same token                                          resentative MaaS benchmark, and up to 40% TTFT/ITL
+length can have different costs depending on cache over-                                         reduction in production Vertex AI clusters [Mitra et al.,
+lap; two endpoints with the same queue depth can have                                            2026a]. This is evidence that routing can become a learned
+different accelerators, batch states, and cache pressure;                                        control problem, though generalization, concept drift, ex-
+two tenants can have different priorities; and two replicas                                      ploration safety, and prediction overhead remain open
+can be in different rollout or failure states.                                                   questions.
+
+6.1    Routing as state-aware prediction                                                         6.2      Flow control and fairness
+A useful progression can be seen inside llm-d itself. Prefix-                                    Routing after saturation is too late if every backend al-
+aware routing uses cache locality to avoid redundant prefill.                                    ready holds a long queue. llm-d’s flow-control layer there-
+Token-aware routing then adds a saturation valve: stay                                           fore queues centrally and admits requests according to fair-
+with the cache-warm endpoint while it remains within a                                           ness and priority policies before they commit to backend
+calibrated load range, otherwise redistribute to prevent                                         work [llm-d Maintainers, 2026b,c]. That turns admission
+affinity from becoming a queue [Mitra et al., 2026b]. In                                         into part of inference scheduling. It also introduces an
+
+
+                                                                                          5
+important separation of concerns: the router chooses a              KServe + llm-d + vLLM. The llm-d project summarizes
+feasible execution destination; flow control decides when           a benchmark from that work as approximately 3× higher
+traffic should enter the serving system and how tenants             output throughput and 2× faster TTFT with prefix-cache-
+share scarcity.                                                     aware routing versus round-robin on Llama 3.1 70B using
+   This matters for SLOs because waiting in a centralized           four AMD MI300X devices [Tang et al., 2026]. Because
+queue can be more controllable than waiting inside a                this is a production/project report rather than an inde-
+model server. It also matters for cache reuse: a request            pendently controlled academic experiment, the correct
+held centrally can still be placed using the most recent            conclusion is not that prefix routing always yields 3×. It
+fleet state rather than being trapped behind earlier work           is that real production traffic can contain enough reusable
+at a single replica.                                                state for load balancing to become a cache-management
+                                                                    problem.
+6.3    Autoscaling     becomes                workload-
+       variant scaling                                              7.2    Peer-to-peer KV: separating place-
+                                                                           ment from reuse
+Traditional horizontal pod autoscaling treats replicas as
+interchangeable. Distributed LLM serving increasingly               The P2P KV work is architecturally important because it
+violates that assumption. A deployment may contain                  removes a false choice. Without P2P, cache reuse often im-
+prefill and decode pools at different tensor-parallel widths,       plies routing back to the cache owner. With peer transfer,
+different accelerator types, or different model variants.           the scheduler can choose a less-loaded endpoint and move
+llm-d’s Workload Variant Autoscaler (WVA) direction                 state instead. In one GLM-5.2 experiment with identical
+and KEDA integration reflect a move toward scaling the              placement, the project reports mean TTFT falling from
+shape of capacity rather than only its replica count [llm-d         7.85 s to 2.56 s and throughput increasing from 3.80 to
+Maintainers, 2026c].                                                10.10 requests/s (2.7×) when P2P reuse is enabled [Guy
+   A controller can therefore ask a richer question: should         et al., 2026]. A separate Llama-3.1-8B pool reports a 22%
+it add one decode replica, two prefill replicas, a cheaper          increase in fleet ceiling and 32% peak token-throughput
+batch pool, a different hardware variant, or no capacity            increase near saturation [Guy et al., 2026]. The same
+at all because the bottleneck is cache or network? That is          report also shows a case where local affinity has better me-
+a planning problem rather than a threshold problem.                 dian TTFT but load-aware placement plus P2P improves
+                                                                    p99 TTFT and throughput. That is exactly the kind of
+6.4    Tracing closes the learning loop                             non-monotonic tradeoff a future planner must represent.
+
+A learned controller is only as good as the evidence it             7.3    Heterogeneous pools: endpoint count
+receives. llm-d’s 2026 tracing work propagates Open-
+Telemetry context across the Gateway, Endpoint Picker,
+                                                                           is not capacity
+KV-cache path, prefill/decode proxy, and model server,              In a 20-pod three-vendor Granite-4.1-8B benchmark, llm-
+adding decision-level spans rather than only aggregate              d reports a 14.2k output-token/s peak versus 9.6k for
+metrics [Liu and Kumar, 2026]. This is significant be-              Kubernetes round-robin, and at the highest tested load
+cause distributed inference failures are often causal-chain         reports 6.8 s TTFT versus 36.4 s with round-robin, with
+failures: a slow request may be caused by a cache miss              91% more throughput at that load [Kannan et al., 2026].
+that changed routing, a transfer that changed TTFT, or              The report also states that the experiment terminated
+a flow-control decision that changed queueing. Aggregate            because the single Endpoint Picker replica became CPU-
+P95 latency cannot reconstruct that history.                        bound, not because the accelerator pool itself saturated.
+                                                                    This is a useful systems result: control-plane compute can
+                                                                    become the new bottleneck after accelerator placement
+7     What the Reported llm-d Evi-                                  improves.
+      dence Actually Shows
+                                                                    7.4    Heterogeneous stages in multimodal
+The current llm-d evidence is unusually useful because
+                                                                           serving
+it spans several mechanisms and hardware environments.
+It must, however, be interpreted as a set of source-local           A 2026 Kimi-VL study separates the vision encoder from
+case studies. Figures 3 and 4 deliberately preserve that            language prefill/decode, placing encoding on four Intel Arc
+limitation.                                                         Pro B60 devices and language execution on one NVIDIA
+                                                                    H200. Relative to the collocated baseline, the report mea-
+7.1    Prefix-aware routing in production in-                       sures 2.4–2.8× higher throughput and roughly 69–80%
+                                                                    lower mean TTFT under load [Zhang et al., 2026]. This
+       frastructure
+                                                                    is not a vendor ranking; the paper itself notes that its
+A Tesla/Red Hat/KServe report describes a production                acquisition-cost sensitivity check excludes host, network-
+journey from a straightforward vLLM StatefulSet toward              ing, power, cooling, software, and utilization. The more
+
+
+                                                                6
+                                      Reported llm-d throughput gains span routing, state reuse, disaggregation and heterogeneity
+          Tesla / KServe prefix-aware routing                                                                                                                                      3.0×
+
+
+        Token-aware routing (code-gen knee)                                                                                                                                 2.9×
+
+
+                P2P KV, identical placement                                                                                                                 2.7×
+
+
+    3-vendor heterogeneous pool @ high load                                                                       1.9×
+
+
+                Kimi-VL heterogeneous E/PD                                                                                                                          2.4-2.8×
+
+
+                    AWS P/D disaggregation                                                            1.7×
+
+
+                OCI P/D mid-band (GPT-OSS)                                     1.1-1.3×
+
+                                                          1.0                         1.5                         2.0                         2.5                           3.0
+                                                                                      Throughput relative to the source-specific baseline (×)
+                       Each bar uses a different model, hardware, workload and baseline from the cited source. This is an evidence atlas, not a cross-system leaderboard.
+
+
+Figure 3: Reported llm-d throughput ratios relative to each source’s own baseline. Models, hardware, workloads, software
+versions, and baseline definitions differ. The figure is an evidence atlas, not a leaderboard or meta-analysis.
+
+
+general conclusion is that stage heterogeneity can be a                                                 provides a striking example: across 219 production Claude
+first-class placement variable.                                                                         Code sessions, the median main-agent request carried 195k
+                                                                                                        input tokens and only 317 output tokens; 96% of main-
+7.5      Cloud-provider P/D studies                                                                     agent turns reused at least 90% of their input, and prefix-
+                                                                                                        aware routing captured roughly 96–97% of available reuse
+AWS reports up to 70% more tokens/s for an llm-d P/D                                                    [Ayoub et al., 2026]. In a separate paused-conversation
+configuration than its standard vLLM baseline on a GPT-                                                 run, cached later turns reached first token 2.8× faster
+OSS 1024-input/1024-output workload on B200 infrastruc-                                                 than uncached first turns [Ayoub et al., 2026].
+ture as concurrency rises to 128 [Gangasani et al., 2026].                                                 The same shift appears in the vLLM-Mooncake integra-
+OCI reports workload-dependent throughput-per-GPU                                                       tion. On the project’s realistic agentic trace evaluation,
+gains from disaggregated serving on MI300X infrastruc-                                                  a distributed KV store raised cache hit rate from 1.7%
+ture and emphasizes the middle ground of enterprise con-                                                to 92.2%, with 3.8× higher throughput, 46× lower P50
+currency and latency consistency rather than maximum                                                    TTFT, and 8.6× lower end-to-end latency in the reported
+single-user speed [Kennetz, 2026]. These cloud reports                                                  12-GB200 setup [Qiao et al., 2026]. Again, these are
+support deployment feasibility, but they should not be                                                  source-local numbers. Their architectural meaning is that
+read as contradicting vLLM’s statement that disaggrega-                                                 session state can dominate execution cost.
+tion alone does not improve throughput. The complete                                                       The controller’s job therefore becomes one of matching
+systems differ in pool ratios, routing, batching, networking,                                           demand to reusable state and capacity while avoiding
+and workload.                                                                                           state-induced hotspots. The most valuable telemetry is no
+                                                                                                        longer only GPU utilization. It includes uncached input
+                                                                                                        tokens in flight, cache residency and tier, expected output
+8      Bottleneck Migration: From                                                                       length, queue age, transfer bandwidth, request priority,
+       FLOPs to State and Decisions                                                                     session identity, rollout revision, and failure state.
+
+Connecting the literature produces a useful model of bottle-
+neck migration. An optimization does not remove scarcity;                                                9         Reliability Becomes an Inference
+it often moves the scarce resource somewhere else.                                                                 Optimization
+   The key implication is that raw FLOPs become a weaker
+predictor of delivered service as the workload becomes                                                  Performance measurements often assume healthy hard-
+more stateful. Consider a repeated 200k-token agent turn.                                               ware. Production clusters cannot. A single failed device
+If 99% of the context can be reused, the fastest endpoint                                               in a tightly coupled tensor-parallel group can stall an
+without that state may be slower than a nominally weaker                                                otherwise healthy request and force expensive KV recom-
+endpoint with the right cache. The llm-d GLM-5.2 study                                                  putation.
+
+
+                                                                                                    7
+                                        Latency improvements are workload-specific but repeatedly expose fleet-level opportunity
+             Tesla prefix-aware routing (TTFT)                                                                                   50%
+
+
+         Predicted latency routing (TTFT p50)                                                                                                                      70%
+
+
+      Predicted latency in Vertex AI (TTFT/ITL)                                                                   40%
+
+
+      P2P KV identical placement (mean TTFT)                                                                                                              67%
+
+
+   3-vendor heterogeneous pool (TTFT @ load)                                                                                                                                   81%
+
+
+     Kimi-VL heterogeneous E/PD (mean TTFT)                                                                                                                                   69-80%
+
+                                                  0            10              20             30             40             50              60                70         80            90
+                                                                                    Reported latency reduction vs source-specific baseline (%)
+                                 Numbers are reproduced or calculated from cited raw values; they are not directly comparable across workloads or hardware.
+
+
+Figure 4: Reported latency reductions from source-specific llm-d studies. The 3-vendor value is calculated from the published
+36.4 s versus 6.8 s TTFT values; all other plotted values are directly reported ranges or reductions. These results are not directly
+comparable across workloads.
+
+
+   RaidServe addresses this explicitly with cyclic KV place-                                         10           Agentic and Multimodal Work-
+ment, hybrid attention, load-aware routing, proactive KV
+backup, and on-demand weight recovery. On an 8×H100
+                                                                                                                  loads Change the Unit of
+DGX system it reports up to 2× higher throughput and                                                              Scheduling
+two orders of magnitude faster recovery than standard
+fault-handling methods under its evaluated failure sce-                                              Text chat encouraged a request-centric abstraction:
+narios [Xu et al., 2026]. llm-d v0.9 addresses a different                                           prompt in, tokens out. New workloads make that ab-
+reliability layer: multiple Endpoint Picker replicas, grace-                                         straction leaky.
+ful drain behavior, production-safe flow-control defaults,
+plugin maturity gates, and revision-aware routing for dis-                                           10.1           Agent programs are sessions, not iso-
+aggregated rolling updates [llm-d Maintainers, 2026c].                                                              lated prompts
+   The connection is that reliability policy consumes the
+same resources as performance policy. Replicated KV                                                  Agentic workflows alternate model calls with tool execu-
+state uses memory and network bandwidth; conservative                                                tion, retrieval, compilers, terminals, and other external
+rollout gating may reduce instantaneous capacity; standby                                            actions. A session may pause for seconds or minutes and
+routers and redundant components cost CPU. Therefore                                                 then return with nearly the same long prefix plus new
+reliability should enter the same planning objective as                                              observations. The llm-d GLM-5.2 trace analysis shows a
+latency and cost rather than being treated as a post-                                                workload where input accounts for 98.6% of served tokens
+deployment checklist.                                                                                and reusable prefix state dominates deployment design
+   One simple proposed metric is availability-adjusted good-                                         [Ayoub et al., 2026]. The vLLM-Mooncake results sim-
+put:                                                                                                 ilarly show that distributed KV persistence can change
+                                                                                                     performance by orders of magnitude for such trace shapes
+          NSLO-satisf ied requests                                                                   [Qiao et al., 2026].
+Gavail =                           (1 − Pservice interruption ),
+                     T                                                                                  This suggests that the scheduling entity should some-
+                                                            (2)                                      times be a session or agent program, with policy for state
+where the interruption probability is measured under a                                               retention during tool-call pauses, rather than a sequence
+declared failure model. The formula is intentionally simple;                                         of independent HTTP requests. The control plane needs
+its purpose is to prevent a system that is very fast when                                            to decide whether to pin a session, offload it, transfer it,
+healthy but fragile under expected failures from appearing                                           or evict it based on reuse probability and pause duration.
+unambiguously superior.
+
+
+
+
+                                                                                                 8
+Table 2: Selected quantitative evidence used in this synthesis. Every row retains its source-specific model, hardware, workload,
+and baseline; values are not a common benchmark.
+
+ System / mechanism                Evaluation setting (abridged)          Reported result                             Interpretation used here
+ vLLM / PagedAttention             SOSP 2023 serving evaluation vs        2–4× throughput at similar latency in       Efficient KV memory changes
+ [Kwon et al., 2023]               FasterTransformer/Orca                 evaluated settings                          achievable batching and engine
+                                                                                                                      goodput.
+ Splitwise   [Patel   et    al.,   Phase-split cluster designs            1.4× throughput at 20% lower cost in        Prefill and decode can justify
+ 2024]                                                                    one design; 2.35× throughput at same        different hardware and resource
+                                                                          cost/power in another                       policies.
+ DistServe [Zhong et al.,          Phase-specific SLO-constrained serv-   Up to 7.4× more requests or 12.6×           Goodput under phase-specific
+ 2024]                             ing                                    tighter SLOs while >90% meet con-           SLOs is more useful than raw
+                                                                          straints                                    throughput alone.
+ Prefix-aware llm-d routing        Llama 3.1 70B, 4 AMD MI300X,           3× higher output throughput and 2×          Real traffic can make locality-
+ [Tang et al., 2026, llm-d         project/production report              faster TTFT vs round-robin                  aware placement materially dif-
+ Maintainers, 2026a]                                                                                                  ferent from request-count bal-
+                                                                                                                      ancing.
+ Predicted-latency routing         Representative MaaS benchmark plus     43% lower P50 E2E and 70% TTFT              Online predictors can out-
+ [Mitra et al., 2026a]             production Vertex AI observations      improvement in benchmark; up to 40%         perform      fixed    heuristic
+                                                                          TTFT/ITL reduction in Vertex                weights when features reflect
+                                                                                                                      queue/cache state.
+ P2P KV sharing            [Guy    GLM-5.2, identical placement com-      Mean TTFT 7.85 s → 2.56 s; 3.80 →           State movement can decouple
+ et al., 2026]                     parison                                10.10 req/s                                 the best execution endpoint
+                                                                                                                      from the cache owner.
+ Heterogeneous llm-d pool          20-pod, three-vendor Granite-4.1-8B    Peak 14.2k vs 9.6k output tok/s; at high-   Heterogeneous capacity needs
+ [Kannan et al., 2026]             pool                                   est load TTFT 6.8 s vs 36.4 s               capability-aware        routing;
+                                                                                                                      control-plane CPU can become
+                                                                                                                      a bottleneck.
+ AWS P/D study [Gan-               GPT-OSS, NVIDIA B200, 1024 in-         Up to 70% more tokens/s than the            End-to-end       disaggregated
+ gasani et al., 2026]              put/1024 output                        study’s standard vLLM baseline              configurations      can      im-
+                                                                                                                      prove throughput for some
+                                                                                                                      load/topology regimes.
+ vLLM x Mooncake [Qiao             Agentic traces on 12 GB200 GPUs        Cache hit 1.7% → 92.2%; 3.8× through-       Long-lived reusable state can
+ et al., 2026]                                                            put; 46× lower P50 TTFT                     dominate agentic inference eco-
+                                                                                                                      nomics and latency.
+ RaidServe [Xu et al., 2026]       8×H100 fault scenarios                 Up to 2× throughput and two orders of       Reliability is part of serving
+                                                                          magnitude faster recovery vs compared       efficiency, not only an opera-
+                                                                          fault-handling methods                      tional afterthought.
+
+
+
+
+10.2      Multimodal models are graphs, not                                    11      Independent Convergence:
+          just longer prompts                                                          NVIDIA Dynamo and Cluster
+Multimodal serving adds a different kind of heterogeneity.                             Control
+llm-d’s multimodal analysis notes that image/video con-
+tent changes request size, cache identity, stage structure,                    NVIDIA Dynamo provides useful external confirmation of
+and token-cost estimation; text-tuned routing assumptions                      the engine/control-plane split. Its current documentation
+can remain syntactically valid while becoming semanti-                         describes an open-source inference framework that works
+cally wrong [Yu et al., 2026]. The Kimi-VL heterogeneous                       with vLLM, SGLang, and TensorRT-LLM; it provides
+E/PD results show one practical stage split [Zhang et al.,                     disaggregated serving, KV-aware routing, cache manage-
+2026].                                                                         ment, and autoscaling around model engines [NVIDIA,
+   Stanford/UW/CMU’s M* generalizes this idea. It repre-                       2026]. Its KV-aware router explicitly combines reusable
+sents composite models as dataflow “Walk Graphs” whose                         KV state with projected active load, and its disaggre-
+components can be placed and optimized independently.                          gated path separates worker selection from KV transfer
+On Qwen3-Omni TTS, M* reports up to 2.7× higher                                [NVIDIA, 2026].
+throughput than vLLM-Omni and 4× higher throughput                                This architectural convergence matters because it re-
+than SGLang-Omni in the project-reported configuration;                        duces the risk that the inference-control-plane idea is a
+on BAGEL text-to-image it reports 20% lower average                            project-specific abstraction. Different communities are ar-
+end-to-end latency than vLLM-Omni [Jha et al., 2026].                          riving at similar primitives: engine interoperability, cache-
+The conceptual implication is larger than those numbers:                       aware selection, independent phase pools, topology-aware
+prefill/decode may be the first useful instance of a more                      transfer, autoscaling, and policy layers. The research op-
+general inference-graph scheduling problem.                                    portunity is therefore not to argue over which project owns
+                                                                               the abstraction. It is to formalize the decision problem
+                                                                               and develop reproducible ways to compare policies across
+                                                                               engines and hardware.
+                                                                                  DynamoLLM provides a parallel research signal from
+                                                                               Microsoft. It dynamically reconfigures the number of in-
+                                                                               stances, model parallelism, and GPU frequency to meet
+
+
+
+                                                                           9
+Table 3: Bottleneck migration across the modern inference stack. The table connects prior work; it is not a claim that each
+transition is historically exclusive.
+
+ Bottleneck             Representative       mecha-      What improves                                 What may become limiting next
+                        nisms
+ Autoregressive         Orca; continuous batching        GPU occupancy; request interleaving           KV memory and batch-state overhead
+ scheduling
+ KV memory              PagedAttention;       prefix     effective batch size; reuse                   distributed locality and cache ownership
+                        caching
+ Prefill interference   chunked prefill; P/D separa-     TTFT/ITL isolation                            transfer bandwidth; pool ratio; queue coor-
+                        tion                                                                           dination
+ Distributed locality   Preble; Mooncake; MemServe       avoided recomputation; long-context reuse     hot-cache queues; transfer decision; storage
+                                                                                                       tiers
+ Endpoint selection     cache/load-aware routing; pre-   fleet goodput and tail latency                router CPU; stale telemetry; prediction
+                        dicted latency                                                                 drift
+ Hardware diversity     stage/variant-aware    place-    capacity use; phase fit                       capability modeling; cross-vendor transfer
+                        ment
+ Reliability            HA routing; RaidServe; trac-     failure tolerance; diagnosis                  redundant state cost; recovery policy
+                        ing
+ Composite     work-    E/P/D; M* dataflow graphs        workload-specific placement                   general graph scheduling and cross-stage
+ loads                                                                                                 SLOs
+
+
+
+
+performance SLOs while optimizing energy and cost, re-                       offline simulation over minutes to hours. This timescale
+porting 53% energy, 38% operational-carbon, and 61%                          decomposition avoids building one monolithic controller
+customer-cost reductions in its evaluated service-level sce-                 with impossible latency and observability requirements.
+narios [Stojkovic et al., 2025]. CMU’s inference-energy
+study reaches a related conclusion from a different di-                      12.2        Constraint-first selection
+rection: optimization effectiveness is highly sensitive to
+workload geometry, software stack, hardware, decoding                        A practical planner should reject infeasible plans before
+strategy, and parallelism, with properly selected optimiza-                  applying a weighted objective. Let Pr be the candidate
+tions reducing energy by up to 73% versus its unoptimized                    plans and Fr those satisfying hard constraints:
+baseline [Fernandez et al., 2025]. Together they argue
+for workload-aware planning rather than a static “green”                                Fr = {p ∈ Pr : T\
+                                                                                                        T F T r,p ≤ ST T F T ,                    (4)
+configuration.                                                                                          TP
+                                                                                                        \  OT r,p ≤ ST P OT ,                     (5)
+                                                                                                        Qr,p ≥ Qmin , Ap ≥ Amin ,                 (6)
+12       Proposed Architecture: The In-                                                                 P olicy(r, p) = 1}.                       (7)
+         ference Execution Planner                                           Among feasible plans, an operator could optimize a policy-
+                                                                             specific score:
+The preceding evidence suggests that selecting an endpoint
+is becoming too narrow a formulation. A request may need                                       h                                  i
+a plan that includes topology, state movement, hardware,                          p∗ = arg min αL b r,p + β C
+                                                                                                            br,p + γ E
+                                                                                                                     br,p + δ R
+                                                                                                                              br,p , (8)
+                                                                                              p∈Fr
+admission, and future capacity implications. Figure 5
+presents a proposed Inference Execution Planner (IEP).                       where L is latency, C monetary serving cost, E energy,
+                                                                             and R reliability/risk cost. The terms are not assumed
+                                                                             commensurate; in practice a lexicographic or Pareto policy
+12.1      Plan space
+                                                                             may be safer than one opaque scalar. The point is that the
+For request or session r, let a candidate execution plan p                   control plane can optimize multiple operational dimensions
+specify:                                                                     while preserving declared SLO and quality guardrails.
+                  p = (m, h, g, k, x, a, s),           (3)
+where m is the model/model variant, h the hardware place-                    12.3        State action is part of the plan
+ment, g the execution graph (aggregated, P/D, E/P/D, or                      The IEP should expose state actions explicitly: local
+a general stage graph), k the KV-state source/tier/action,                   hit, owner routing, peer transfer, tier restore, recompute,
+x the transfer and network path, a the admission/routing                     retain, or evict. Current P2P work demonstrates why
+policy, and s the scaling/replica context. Not every re-                     this matters: the best execution endpoint and the cache
+quest can choose every dimension at millisecond latency;                     owner need not be the same [Guy et al., 2026]. For agentic
+the planner is intentionally hierarchical.                                   sessions, expected future reuse can justify keeping state
+  The fast path chooses among currently available plans.                     in a cheaper tier even when it is not needed immediately.
+The medium loop changes the pool ratios and replicas                         For multimodal graphs, different stages can have different
+over seconds to minutes. The slow loop handles capacity                      cache identities and lifetimes.
+placement, model/hardware variants, budget policy, and
+
+
+                                                                        10
+                             Proposed Inference Execution Planner: choose a plan, not only an endpoint
+
+           Request / workload                                             Fast path: per-request plan                                              Execution
+                                                             aggregated vs P/D vs E/P/D
+          tokens + modality                                  endpoint + cache source                                                        model server
+          session / prefix                                   transfer vs wait vs recompute                                                  KV transfer
+          SLO + priority                                     routing policy + admission                                                     stream output
+          quality / cost policy                                                                                                             trace evidence
+
+
+                                          Different decisions operate at different time scales; one monolithic scheduler is not required.
+
+
+                             Medium loop: seconds to minutes                                                   Slow loop: minutes to hours
+                        pool ratios and replicas                                                       capacity placement
+                        autoscaling / flow control                                                     cost / energy budgets
+                        model / hardware variants                                                      hardware / topology choice
+                        cache tier pressure                                                            policy calibration / simulation
+
+
+
+
+                                                                              Closed-loop evidence
+                          TTFT / TPOT / E2E latency / success rate
+                          KV locality + transfer bytes + queue depth + GPU utilization
+                          cost, energy, failures, rollout state, tenant fairness
+                          traces feed predictors; BLIS / offline evaluation tests candidate policies
+
+
+
+
+Figure 5: Proposed Inference Execution Planner. Fast decisions choose a per-request execution plan; medium and slow loops
+reshape the feasible plan set by changing pool ratios, replicas, hardware variants, cache tiers, and capacity. Telemetry and
+simulation close the loop. This architecture is a proposal, not a current llm-d feature claim.
+
+
+12.4     Simulation before accelerator exper-                                                     13.1       RQ1: When should a request be
+         iments                                                                                              aggregated, P/D, E/P/D, or graph-
+Searching this plan space entirely on production GPUs                                                        scheduled?
+is costly. BLIS, an IBM/llm-d discrete-event simulator,                                           The choice should depend on input/output geometry,
+reports median 7–9% error on end-to-end and inter-token                                           modality, model architecture, network transfer, queue
+latency across 36 validation experiments and approxi-                                             state, hardware characteristics, and SLO. The vLLM
+mately 200× faster evaluation than equivalent cluster                                             caveat that disaggregated prefill does not automatically
+runs [Toslali et al., 2026]. Its admission-control case study                                     increase throughput is a useful baseline [vLLM Project,
+reports a simulator-guided policy that reduced critical-tier                                      2026a]. A future controller should predict the crossover,
+TTFT p90 by up to 97% and end-to-end latency by up                                                not encode one topology as universally superior.
+to 50%, followed by real-cluster validation [Toslali et al.,
+2026]. Simulation does not replace measurement, but it
+                                                                                                  13.2       RQ2: When should state move, work
+can be the inner loop for pruning poor plans before scarce
+accelerator time is used.                                                                                    move, or neither?
+                                                                                                  P2P KV, Llumnix request migration, tiered caches, and
+                                                                                                  distributed stores all trade data movement against recom-
+13     Research Questions for the                                                                 putation and queueing [Guy et al., 2026, Sun et al., 2024,
+       Next Generation of Inference                                                               Qin et al., 2024]. A unified policy should model network
+                                                                                                  contention and the future value of retained state, not just
+The IEP proposal is useful only if it creates testable ques-                                      immediate TTFT.
+tions. The following research agenda follows directly from
+gaps exposed by the literature and current project evi-
+                                                                                                  13.3       RQ3: Can latency prediction be-
+dence.
+                                                                                                             come execution-plan prediction?
+                                                                                                  Predicted-latency routing shows that live traffic can train
+                                                                                                  useful endpoint-level models [Mitra et al., 2026a]. The
+
+
+
+                                                                                             11
+next step is predicting a vector: TTFT, TPOT, cost,                 13.9     RQ9: What should a reproducible
+energy, transfer time, and failure risk for a plan. Research                 control-plane benchmark look like?
+is needed on online calibration, uncertainty bounds, cold-
+start behavior, and safe fallback when the predictor drifts.        A useful benchmark suite must vary prompt/output geom-
+                                                                    etry, prefix sharing, session pauses, modality, SLO, load
+                                                                    regime, failure events, hardware mix, and network topol-
+13.4     RQ4: How should routing and au-                            ogy. It should report both raw throughput and goodput:
+         toscaling be co-designed?                                  work completed within declared SLOs. It should also
+Routing changes cache locality and queue distribution;              publish the routing and cache-hit traces needed to explain
+autoscaling changes the candidate set and initially creates         why one policy wins.
+cold caches. Treating them as independent loops can
+create oscillation. A joint controller should reason about
+warm-up, cache replication, draining, and the value of
+                                                                    14     An Evaluation Framework for
+preserving state before adding or removing replicas.                       Industry and Research
+                                                                    A central weakness in inference comparisons is that “tokens
+13.5     RQ5: What is the correct abstrac-                          per second” often collapses several distinct questions. A
+         tion for heterogeneous capacity?                           production-oriented evaluation should report at least five
+The three-vendor and Kimi-VL experiments show that                  dimensions.
+nominal replica counts hide capability differences [Kannan            For workload W , define SLO-goodput as:
+et al., 2026, Zhang et al., 2026]. A capacity unit may need                              Nsuccessful and SLO−satisfied (W )
+to be workload-specific: tokens/s at a declared SLO for                    GSLO (W ) =                                      .   (9)
+                                                                                                         T
+a particular phase and model. That implies capability
+discovery APIs and continuous calibration rather than               The metric can be expressed in completed requests or
+static accelerator labels.                                          useful output tokens. For cost-aware comparison, report
+                                                                    SLO-goodput per dollar and accelerator-hours per SLO-
+13.6     RQ6: How should reliability enter                          satisfied request. For stateful workloads, publish cache
+                                                                    hit and reusable-token distributions alongside throughput,
+         the planner?
+                                                                    because a cache-friendly trace can make a routing policy
+RaidServe and llm-d v0.9 demonstrate two levels of fault            appear universally superior when it is not.
+tolerance [Xu et al., 2026, llm-d Maintainers, 2026c]. Open            The experimental matrix should include: short chat,
+questions include how much KV redundancy is worth stor-             long-context/RAG, code/agentic sessions, reasoning-heavy
+ing, when to proactively replicate state, how to route              decode, offline batch, multimodal workloads, and at least
+around degraded tensor-parallel groups, and how to in-              one failure/rollout scenario. Each workload should sweep
+clude rollout/failure state in learned policies without mak-        offered load from underutilization through the saturation
+ing the model brittle.                                              knee. If a system uses learned routing, the evaluation
+                                                                    should include warm-up and drift periods rather than
+13.7     RQ7: Does P/D become general                               training and testing on a stationary trace only.
+         graph scheduling?
+M* and multimodal E/P/D serving suggest a move from                 15     Practical Guidance for Plat-
+two phases to arbitrary component graphs [Jha et al.,                      form Teams
+2026, Yu et al., 2026]. A future planner may need to
+map graph stages onto hardware, fuse or split stages                The research can be translated into several conservative
+dynamically, and optimize end-to-end SLOs rather than               engineering rules.
+per-stage throughput.                                               1. Optimize the engine first, then the fleet. Control-
+                                                                       plane sophistication cannot compensate for an inef-
+13.8     RQ8: How should agent sessions be                             ficient model server. Use modern batching, memory
+         priced and scheduled?                                         management, kernels, quantization, and parallelism
+                                                                       before attributing every problem to routing.
+Agentic traces make input reuse and pause time central
+[Ayoub et al., 2026, Qiao et al., 2026]. Research should            2. Measure the workload geometry. Input/output
+evaluate session-aware state retention, cache tenancy, fair-           distributions, prefix reuse, session pauses, modality, and
+ness across long-lived agents, and admission policies that             concurrency determine which optimization matters. A
+prevent a few massive sessions from monopolizing reusable-             routing policy tuned for long shared prefixes can be
+state capacity.                                                        irrelevant for decode-bound reasoning traffic [Mitra
+                                                                       et al., 2026b].
+
+
+
+                                                               12
+                     Table 4: Recommended evaluation dimensions for a distributed inference control plane.
+
+  Dimension              Core metrics                                              Why it matters
+  User latency           TTFT, TPOT/ITL, E2E P50/P95/P99, dead-                    Separates startup delay, streaming quality, and tail
+                         line/SLO hit rate                                         behavior.
+  Useful capacity        successful req/s, input/output tok/s, SLO-                Avoids rewarding work that violates the service
+                         goodput, batch completion rate                            contract.
+  State efficiency       prefix hit rate, reusable-token ratio, transfer bytes,    Explains whether capacity comes from execution
+                         tier hit rate, recompute avoided                          or state reuse.
+  Resource        eco-   accelerator-hours,      cost/request,      cost/SLO-      Connects performance to deployability and sustain-
+  nomics                 goodput, energy/request, network/storage cost             ability.
+  Reliability / opera-   failover time, interruption probability, rollback suc-    Measures behavior under faults, saturation, and
+  tions                  cess, queue age, fairness, control-plane CPU              day-two operations.
+
+
+
+ 3. Treat KV as state with an economic value. Track                    16         What the Future Likely Looks
+    residency, bytes transferred, recomputation avoided,
+    and cache pressure. “Cache hit rate” without the
+                                                                                  Like
+    size/value of the hit can be misleading.                           The evidence supports a direction, not a precise calendar.
+ 4. Do not disaggregate by ideology. Compare aggre-                    Three trends appear robust.
+    gated, chunked-prefill, and P/D configurations under                  First, engines will continue to become more capa-
+    the same SLO and workload. Include the network trans-              ble and more heterogeneous. vLLM’s current feature
+    fer path in TTFT. vLLM’s own documentation is a                    surface already includes execution paths for dense, MoE,
+    useful reminder that the split alone is not a throughput           hybrid, multimodal, embedding, and other model classes
+    guarantee [vLLM Project, 2026a].                                   across many accelerators [vLLM Project, 2026b]. The
+                                                                       control plane therefore needs capability discovery rather
+ 5. Route on the bottleneck signal. Prefix affinity,
+                                                                       than hard-coded assumptions about a “GPU replica.”
+    token load, active requests, predicted latency, and GPU
+                                                                          Second, inference state will become increasingly
+    utilization are not interchangeable. The matched signal
+                                                                       portable. Distributed KV stores, peer transfer, offload
+    should correspond to the limiting resource.
+                                                                       tiers, and request migration all weaken the coupling be-
+ 6. Keep admission outside saturated backends.                         tween a request and one device [Qin et al., 2024, Hu et al.,
+    Central flow control can protect fairness and SLOs                 2024, Guy et al., 2026, Sun et al., 2024]. The limiting
+    better than allowing every endpoint to build an opaque             question becomes how much state should move, when, and
+    queue.                                                             at what cost.
+ 7. Scale variants, not only replicas. If prefill, decode,                Third, the request path will become a policy-
+    multimodal encoders, or hardware classes differ, au-               driven graph. Agentic sessions add persistent state; mul-
+    toscaling should reason about which type of capacity               timodal models add component graphs; P/D and E/P/D
+    is missing.                                                        expose phase placement; reliability adds replicas and re-
+                                                                       covery; budget policies add cost constraints. In that
+ 8. Make the control plane observable. Request-level                   environment, the output of the scheduler is naturally an
+    traces should capture routing scores, cache decisions,             execution plan.
+    queueing, transfers, phase boundaries, and the final                  This future is not synonymous with one project. llm-
+    engine response [Liu and Kumar, 2026].                             d, NVIDIA Dynamo, vLLM’s distributed mechanisms,
+ 9. Test failure and rollout paths as performance                      SGLang, cloud-provider systems, and academic proto-
+    scenarios. A fast system that loses every in-flight                types will continue to overlap and compete. The durable
+    session on one GPU or router failure is not production-            contribution for the research community is to make the
+    efficient.                                                         decision problem explicit and develop common interfaces,
+                                                                       traces, and benchmarks that let different implementations
+10. Use simulation and small-scale experiments be-                     be compared honestly.
+    fore fleet-wide policy search. Tools such as BLIS
+    illustrate how an offline inner loop can reduce expensive
+    GPU experiments [Toslali et al., 2026].                            17         Limitations and Responsible In-
+                                                                                  terpretation
+                                                                       This paper has several limitations. First, it combines
+                                                                       peer-reviewed papers with preprints, open-source project
+                                                                       reports, and vendor/cloud benchmarks. The evidence hier-
+
+
+                                                                  13
+          Table 5: Capability horizon derived from the evidence. These are maturity bands, not calendar promises.
+
+ Horizon         State of practice           Representative capabilities                  Research / engineering frontier
+ H0              Engine efficiency is es-    Continuous batching, PagedAttention,         Better per-engine capability discovery
+                 tablished                   optimized kernels, quantization, prefix      and workload-specific performance mod-
+                                             caching, TP/PP/EP, speculative decod-        els.
+                                             ing
+ H1              Fleet intelligence is de-   Cache/load-aware routing, global KV          Joint routing/scaling stability, warm-
+                 ployable today              indexing, P/D orchestration, flow con-       cache-aware rollout, multi-tenant fair-
+                                             trol, autoscaling, tracing, heterogeneous    ness, control-plane scalability.
+                                             variants
+ H2              Execution-plan control is   P2P state movement, learned latency          Predict topology + state action + hard-
+                 emerging                    routing, E/P/D, agent-session retention,     ware + admission as one constrained
+                                             simulator-guided policy search               plan with uncertainty bounds.
+ H3              General workload-aware      Composite multimodal graphs, resilient       Common plan interfaces, graph schedul-
+                 planning is open            state, multi-region/cluster choices,         ing, failure-aware optimization, trust-
+                                             policy-driven cost/energy/reliability        worthy online learning, reproducible
+                                                                                          cross-engine benchmarks.
+
+
+
+archy in Table 1 is intended to keep those categories visible,           Orca made autoregressive progress visible to the sched-
+but it does not eliminate publication or reporting bias.              uler. vLLM made KV memory manageable enough to sus-
+Project blogs naturally highlight successful configurations.          tain larger continuous batches. Kernel and long-context
+   Second, the benchmark atlas is intentionally heteroge-             work improved the execution substrate. Sarathi-Serve,
+neous. Ratios from Tesla, Google, Intel/IBM/Red Hat,                  Splitwise, and DistServe exposed phase asymmetry. Pre-
+AWS, OCI, and llm-d project studies should not be com-                ble, Mooncake, MemServe, and Llumnix turned state
+pared as if they were generated from the same harness.                locality and mobility into distributed decisions. vLLM
+Hardware, model, quantization, network, request distri-               has continued to absorb stronger execution mechanisms,
+bution, concurrency, SLO, and baseline tuning all differ.             while llm-d has increasingly organized routing, cache in-
+The figures show that fleet-level choices can matter; they            telligence, phase orchestration, flow control, autoscaling,
+do not establish a universal expected speedup.                        heterogeneous placement, and reliability above engines.
+   Third, the current software landscape changes quickly.             NVIDIA Dynamo’s similar architecture suggests that this
+This review uses a snapshot through September 13, 2026.               control-plane direction is broader than one community.
+llm-d v0.9 and vLLM v0.29 are current reference points,                  The most useful connecting insight is that modern infer-
+not stable endpoints. APIs and project maturity labels                ence is increasingly constrained by managed state, place-
+may change after publication.                                         ment, and decisions, not raw FLOPs alone. A request can
+   Fourth, the IEP is a research proposal. It is not claimed          be expensive because its prefix is cold, because its warm
+to exist as one component in llm-d, vLLM, NVIDIA Dy-                  endpoint is saturated, because the KV transfer path is
+namo, or any other cited project. Many of its primitives              slow, because it was sent to the wrong hardware class,
+already exist separately, which is precisely why a unifying           because prefill and decode interfere, or because a failure
+plan abstraction is worth testing. Whether one planner                forces recomputation. Improving the engine remains neces-
+can outperform carefully composed specialized policies                sary, but efficient production serving requires coordinating
+without adding excessive complexity remains an empirical              those choices across a fleet.
+question.                                                                That motivates the central research proposition of this
+   Finally, optimization should not be confused with max-             paper: the next-generation scheduler should be evalu-
+imizing machine utilization. The objective must remain                ated as an Inference Execution Planner. It should choose
+tied to useful, reliable service. A system that drives ac-            among feasible execution plans, not merely endpoints,
+celerator utilization to 100% while violating user SLOs,              while preserving latency, quality, reliability, fairness, and
+starving tenants, increasing failure blast radius, or spend-          budget constraints. The immediate research task is not to
+ing more to recompute discarded work is not efficient in              make that planner maximally autonomous. It is to make
+the operational sense.                                                its decisions observable, reproducible, failure-aware, and
+                                                                      grounded in measurements that can be compared across
+                                                                      engines and hardware.
+18      Conclusion                                                       If the field succeeds, the benefit is practical: fewer
+                                                                      wasted accelerators, lower latency, more predictable cost,
+The trajectory of LLM inference is not a story in which
+                                                                      more resilient services, and a serving layer capable of
+one scheduler replaces another. It is a story in which the
+                                                                      supporting long-context, agentic, multimodal, and future
+boundary of what the system is allowed to optimize keeps
+                                                                      composite models without rebuilding the infrastructure
+moving outward.
+
+
+                                                                 14
+for every new workload. That is a useful direction for              Nili Guy, Liran Schour, and Maroon Ayoub. Pull, don’t
+both research and industry because it turns inference                 recompute: Peer-to-peer kv cache sharing in llm-d, Au-
+optimization from a collection of isolated tricks into a              gust 2026. URL https://llm-d.ai/blog/p2p-kv-c
+measurable systems discipline.                                        ache-sharing-llm-d. llm-d project benchmark report.
+                                                                    Cunchen Hu, Heyang Huang, Junhao Hu, Jiang Xu,
+Acknowledgments and Research In-                                     Xusheng Chen, Tao Xie, Chenxi Wang, Sa Wang, Yun-
+                                                                     gang Bao, Ninghui Sun, and Yizhou Shan. Memserve:
+tegrity Note                                                         Context caching for disaggregated llm serving with elas-
+This manuscript is an independent systems synthesis. No              tic memory pool. arXiv preprint arXiv:2406.17565,
+new benchmark measurement, vendor result, or open-                   2024. URL https://arxiv.org/abs/2406.17565.
+source capability is claimed as original experimental evi-          Atindra Jha, Naomi Sagan, Keisuke Kamahori, Irmak
+dence. Numerical findings and system capabilities remain              Sivgin, Rohan Sanda, Steven Gao, Mark Horowitz,
+attributed to their cited authors, projects, or organiza-             Luke Zettlemoyer, Olivia Hsu, Jure Leskovec, Baris
+tions. The optimization-boundary taxonomy, bottleneck-                Kasikci, and Stephanie Wang. M*: A modular, ex-
+migration interpretation, Inference Execution Planner pro-            tensible, serving system for multimodal models. arXiv
+posal, evaluation framework, and research questions are               preprint arXiv:2606.12688, 2026. URL https://arxi
+the author’s synthesis of those sources.                              v.org/abs/2606.12688.
+
+                                                                    Huiqiang Jiang, Yucheng Li, Chengruidong Zhang, Qian-
+References                                                           hui Wu, Xufang Luo, Surin Ahn, Zhenhua Han, Amir H.
+                                                                     Abdi, Dongsheng Li, Chin-Yew Lin, Yuqing Yang, and
+Amey Agrawal, Junda Chen, Inigo Goiri, Ramachandran                  Lili Qiu. Minference 1.0: Accelerating pre-filling for long-
+ Ramjee, Chaojie Zhang, Alexey Tumanov, and Esha                     context llms via dynamic sparse attention. In Advances
+ Choukse. Mnemosyne: Parallelization strategies for                  in Neural Information Processing Systems (NeurIPS),
+ efficiently serving multi-million context length llm infer-         2024. URL https://arxiv.org/abs/2407.02490.
+ ence requests without approximations. arXiv preprint
+ arXiv:2409.17264, 2024a. URL https://arxiv.org/                    Pravein Govindan Kannan, Praveen Jayachandran, Jaikr-
+ abs/2409.17264.                                                      ishnan Hari, Varun Raste, Prasad Mukhedkar, Vinod
+                                                                      Pathangay, Jayanth Babu Reddy, and Abhisyant Anas-
+Amey Agrawal, Nitin Kedia, Ashish Panwar, Jayashree                   apurapu. Heterogeneous inference serving across three
+ Mohan, Nipun Kwatra, Bhargav Gulavani, Alexey                        gpu vendors with llm-d, June 2026. URL https:
+ Tumanov, and Ramachandran Ramjee.           Taming                   //llm-d.ai/blog/heterogeneous-inference-3-v
+ throughput-latency tradeoff in llm inference with                    endor-sovereign-cluster. llm-d project benchmark
+ sarathi-serve. In 18th USENIX Symposium on Operating                 report.
+ Systems Design and Implementation (OSDI 24), 2024b.
+ URL https://www.microsoft.com/en-us/research                       Dennis Kennetz. From demo to production: Rethinking
+ /publication/taming-throughput-latency-trade                        optimized llm inference at scale with llm-d on oci, May
+ off-in-llm-inference-with-sarathi-serve/.                           2026. URL https://blogs.oracle.com/ai-and-d
+                                                                     atascience/llm-inference-at-scale-with-llm
+Maroon Ayoub, Yuchen Fama, Elvir Crncevic, Tyler                     -d-on-oci. Oracle Cloud production guidance and
+ Smith, Raj Joshi, and Carlos Costa. Serving glm-                    benchmark report.
+ 5.2 for agentic workloads on llm-d, July 2026. URL
+ https://llm-d.ai/blog/serving-glm-5-2-agent                        Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng,
+ ic-workloads-on-llm-d. llm-d project workload and                   Lianmin Zheng, Cody Hao Yu, Joseph E. Gonzalez, Hao
+ benchmark study.                                                    Zhang, and Ion Stoica. Efficient memory management
+                                                                     for large language model serving with pagedattention.
+Jared Fernandez, Clara Na, Vashisth Tiwari, Yonatan                  In Proceedings of the 29th Symposium on Operating
+  Bisk, Sasha Luccioni, and Emma Strubell. Energy                    Systems Principles (SOSP), 2023. doi: 10.1145/3600006.
+  considerations of large language model inference and ef-           3613165. URL https://arxiv.org/abs/2309.06180.
+  ficiency optimizations. arXiv preprint arXiv:2504.17674,
+  2025. URL https://arxiv.org/abs/2504.17674.                       Guangya Liu and Prateek Kumar. Seeing through the
+                                                                     stack: End-to-end and fine-grained tracing in llm-d,
+Vivek Gangasani, Andrew Smith, and Goutham Annem.                    August 2026. URL https://llm-d.ai/blog/end-t
+  Introducing disaggregated inference on aws powered by              o-end-and-fine-grained-tracing-in-llm-d. llm-d
+  llm-d, March 2026. URL https://aws.amazon.com                      project blog.
+  /blogs/machine-learning/introducing-disaggreg
+  ated-inference-on-aws-powered-by-llm-d/. AWS                      llm-d Maintainers. llm-d: Distributed inference serving
+  benchmark report.                                                    stack, 2026a. URL https://github.com/llm-d/l
+
+
+                                                               15
+  lm-d. GitHub repository, software snapshot accessed              Jovan Stojkovic, Chaojie Zhang, Inigo Goiri, Josep Torrel-
+  September 13, 2026.                                                las, and Esha Choukse. Dynamollm: Designing llm in-
+                                                                     ference clusters for performance and energy efficiency. In
+llm-d Maintainers. llm-d v0.8: From platform to control              IEEE International Symposium on High-Performance
+   plane, June 2026b. URL https://llm-d.ai/blog/llm                  Computer Architecture (HPCA), 2025. URL https:
+  -d-v0.8-from-platform-to-control-plane. Official                   //www.microsoft.com/en-us/research/publicati
+   project release blog.                                             on/dynamollm-designing-llm-inference-cluster
+llm-d Maintainers. llm-d v0.9: Hardened for scale, August            s-for-performance-and-energy-efficiency/.
+   2026c. URL https://llm-d.ai/blog/llm-d-v0.9-h                   Biao Sun, Ziming Huang, Hanyu Zhao, Wencong Xiao,
+   ardened-for-scale. Official project release blog.                 Xinyi Zhang, Yong Li, and Wei Lin. Llumnix: Dynamic
+Kaushik Mitra, Benjamin Braun, Abdullah Gharaibeh,                   scheduling for large language model serving. In 18th
+ and Clayton Coleman. Predicted-latency based schedul-              USENIX Symposium on Operating Systems Design and
+ ing for llms, March 2026a. URL https://llm-d.ai/                    Implementation (OSDI 24), pages 173–191. USENIX
+ blog/predicted-latency-based-scheduling-for                         Association, 2024. URL https://www.usenix.org/c
+ -llms. llm-d project blog; includes Google production               onference/osdi24/presentation/sun-biao.
+ observations.                                                     Yuan Tang, Scott Cabrinha, Robert Shaw, and Sai Kr-
+Kaushik Mitra, Abdullah Gharaibeh, Cheng-Hsiang Chiu,                ishna. Production-grade llm inference at scale with
+ and Brent Stephens. Sticky until saturated: Token-                  kserve, llm-d, and vllm, April 2026. URL https:
+ aware routing in llm-d, August 2026b. URL https:                   //llm-d.ai/blog/production-grade-llm-infer
+ //llm-d.ai/blog/sticky-until-saturated-token                        ence-at-scale-kserve-llm-d-vllm. llm-d / Tesla /
+ -aware-routing. llm-d project benchmark report.                     Red Hat production report.
+
+NVIDIA. Dynamo: Open source inference framework for                Mert Toslali, Dipanwita Guhathakurta, Srinivasan
+ serving generative ai, 2026. URL https://docs.nvi                  Parthasarathy, Jing Chen, Nick Masluk, Vishakha Ra-
+ dia.com/dynamo/. Project documentation accessed                    mani, Michael Kalantar, Asser Tantawi, Fabio Oliveira,
+ September 13, 2026.                                                and Carlos Costa. Blis: Evolving llm-d at simulation
+                                                                    speed, June 2026. URL https://llm-d.ai/blog/b
+Pratyush Patel, Esha Choukse, Chaojie Zhang, Aashaka                lis-evolving-llm-d-at-simulation-speed. llm-d
+  Shah, Inigo Goiri, Saeed Maleki, and Ricardo Bianchini.           project blog.
+  Splitwise: Efficient generative llm inference using phase
+  splitting. In 2024 ACM/IEEE 51st Annual International            vLLM Project. vllm v1: A major upgrade to vllm’s core
+  Symposium on Computer Architecture (ISCA), 2024.                   architecture, January 2025. URL https://vllm.ai/
+  doi: 10.1109/ISCA59077.2024.00019. URL https:                      blog/2025-01-27-v1-alpha-release. Project blog.
+  //www.cs.cmu.edu/~18742/papers/Patel2024.pdf.                    vLLM Project. Disaggregated prefilling, 2026a. URL ht
+Yifan Qiao, Trong Dao Le, Ao Shen, Zhewen Li, and                    tps://github.com/vllm-project/vllm/blob/main/
+  Bowen Wang. Serving agentic workloads at scale with                docs/features/disagg_prefill.md. Documentation
+  vllm x mooncake, May 2026. URL https://vllm.a                      accessed September 13, 2026.
+  i/blog/2026-05-06-mooncake-store. vLLM project                   vLLM Project. vllm: Easy, fast, and cheap llm serving for
+  blog.                                                              everyone, 2026b. URL https://github.com/vllm-p
+Ruoyu Qin, Zheming Li, Weiran He, Mingxing Zhang,                    roject/vllm. GitHub repository, software snapshot
+ Yongwei Wu, Weimin Zheng, and Xinran Xu. Mooncake:                  accessed September 13, 2026.
+ A kvcache-centric disaggregated architecture for llm              vLLM Project. vllm v0.29.0 release, September 2026c.
+ serving. arXiv preprint arXiv:2407.00079, 2024. URL                 URL https://github.com/vllm- project/vllm/
+ https://arxiv.org/abs/2407.00079.                                   releases/tag/v0.29.0. GitHub release published
+Jay Shah, Ganesh Bikshandi, Ying Zhang, Vijay Thakkar,               September 9, 2026.
+  Pradeep Ramani, and Tri Dao. Flashattention-3:                   Ziyi Xu, Zhiqiang Xie, Swapnil Gandhi, and Christos
+  Fast and accurate attention with asynchrony and low-               Kozyrakis. Raidserve: High-performance resilient serv-
+  precision. arXiv preprint arXiv:2407.08608, 2024. URL              ing. In Proceedings of Machine Learning and Systems
+  https://arxiv.org/abs/2407.08608.                                  (MLSys), volume 8, 2026. URL https://proceeding
+Vikranth Srivatsa, Zijian He, Reyna Abhyankar, Dong-                 s.mlsys.org/paper_files/paper/2026/hash/507b
+  ming Li, and Yiying Zhang. Preble: Efficient distributed           4aacefe5325908e24f042617b741-Abstract-Confere
+  prompt scheduling for llm serving. arXiv preprint                  nce.html.
+  arXiv:2407.00023, 2024. URL https://arxiv.org/ab                 Gyeong-In Yu, Joo Seong Jeong, Geon-Woo Kim, Soo-
+  s/2407.00023.                                                     jeong Kim, and Byung-Gon Chun. Orca: A distributed
+
+
+                                                              16
+  serving system for transformer-based generative mod-
+  els. In 16th USENIX Symposium on Operating Systems
+  Design and Implementation (OSDI 22), pages 521–538.
+  USENIX Association, 2022. URL https://www.usen
+  ix.org/conference/osdi22/presentation/yu.
+Xiyue Yu, Alexey Roytman, Guy Girmonsky, Revital Eres,
+  Kaushik Mitra, and Rahul Gurnani. Serving multimodal
+  at scale in llm-d, August 2026. URL https://llm-d.a
+  i/blog/serving-multimodal-at-scale-in-llm-d.
+  llm-d project blog.
+Xiaojun Zhang, Weifeng Yao, Fan Zhao, Yuan Wu, Jianan
+  Gu, Carlos Costa, and Alex Nails. Scaling vision-heavy
+  kimi-vl with heterogeneous e/pd on llm-d and sglang,
+  August 2026. URL https://llm-d.ai/blog/scaling
+ -vision-heavy-kimi-vl-with-heterogeneous-epd.
+  llm-d project benchmark report.
+Yinmin Zhong, Shengyu Liu, Junda Chen, Jianbo Hu,
+  Yibo Zhu, Xuanzhe Liu, Xin Jin, and Hao Zhang.
+  Distserve: Disaggregating prefill and decoding for
+  goodput-optimized large language model serving. In
+ 18th USENIX Symposium on Operating Systems De-
+  sign and Implementation (OSDI 24), 2024. URL
+  https://www.usenix.org/conference/osdi24/p
+  resentation/zhong-yinmin.
+
+
+
+
+                                                           17
+

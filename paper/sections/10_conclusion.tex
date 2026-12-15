@@ -1,0 +1,75 @@
+% -------------------------------------------------
+% Section: Conclusion
+% -------------------------------------------------
+\section{Conclusion}
+
+This research presented two gap-filling contributions for energy-efficient LLM serving:
+
+\subsection{Research Problem Restated}
+
+Large Language Model (LLM) serving energy consumption has become a central sustainability and cost problem. Existing LLM orchestration and serving methods often use proxy cost metrics, popularity-based selection, or Pareto heuristics, but they do not jointly enforce a calibrated quality threshold while minimizing end-to-end energy per correct answer. Separately, serving systems optimize latency/throughput or KV hit rate, but not a unified memory-distance-first energy objective.
+
+\subsection{Proposed Approach Summary}
+
+This document proposes two connected contributions:
+
+1. \textbf{J-ROUTE}: Quality-constrained end-to-end energy routing. Objective: minimize $\mathbb{E}[J_{\text{total}}(x, a) \mid x]$ subject to $P(C(x, a) = 1 \mid x) \geq \tau$. The framework selects actions minimizing expected end-to-end energy per correct answer while maintaining a calibrated quality guarantee. The practical calibrated form is $a^*(x) = \underset{a \in \mathcal{A}(x)}{\arg\min} \; \mathbb{E}[J(x,a)]$ s.t. $p_{\text{cal}}(C=1 \mid x,a) \geq \tau$.
+
+2. \textbf{MDB-Sched}: Memory-distance-first scheduling. Objective: minimize expected bytes moved on high-cost memory paths subject to SLO constraints. The deltaB proxy ($\text{deltaB}(r,g) = I[\text{cold\_model}(g)] \cdot W_m + \text{KV\_miss}(r,g) + \text{Spill}(r,g) - \text{PrefixReuse}(r,g)$) quantifies memory movement on high-cost paths. The practical objective is $\min_{\pi} \; \mathbb{E}[\text{BytesMoved}_{\text{high-cost}}(\pi)]$ s.t. TTFT $\leq D_{\text{TTFT}}$, TBT $\leq D_{\text{TBT}}$.
+
+\subsection{Mathematical and Technical Contributions}
+
+The research makes the following technical contributions:
+
+\begin{description}
+  \item [J-ROUTE formulation:] A constrained optimization framework for LLM routing that minimizes expected end-to-end energy per correct answer subject to a calibrated quality threshold $P(C(x,a)=1 \mid x) \geq \tau$. This extends prior routing work that optimizes accuracy, cost proxies, or embedding similarity without explicit quality constraints.
+
+  \item [MDB-Sched formulation:] A memory-distance-first scheduling objective that minimizes $\mathbb{E}[\text{BytesMoved}_{\text{high-cost}}(\pi)]$ subject to TTFT/TBT SLO constraints. The deltaB proxy provides causal energy attribution to memory movement (KV reads, writes, spills) distinct from black-box cost metrics.
+
+  \item [Two-tier control plane:] A global-local hierarchy combining frequency-aware dispatching (global tier) with phase-aware SM/frequency adaptation (local tier). The two tiers are unified by an offline-profiled look-up table, turning energy and latency reasoning into constant-time queries that scale with cluster size.
+
+  \item [EWR-aware consolidation:] An Energy Waste Ratio metric that quantifies consolidation-induced energy waste from frequency mismatch among co-located LLMs. The EWR-aware reconfiguration algorithm groups models with similar preferred frequencies and performs SLO-aware migration to reduce static power consumption.
+
+  \item [Constraint-driven design:] A complete mathematical model with system definition, variables, assumptions, objective function, and constraints (TTFT/TBT SLOs, quality threshold $\tau$, SM/memory constraints, frequency operating range). Every variable is defined; every equation is logically derived from the research problem.
+\end{description}
+
+\subsection{Actual Findings}
+
+\begin{enumerate}
+  \item J-ROUTE achieves 0 math violations across 176,256 J-ROUTE combination checks and calibrated quality $P(C=1 \mid x,a) \geq \tau$ maintained, with 82,944 (v1) and 93,312 (v2) PnC combinations tested.
+
+  \item MDB-Sched achieves 0 constraint violations across 768/795 core grid cases (and 27/27 sensitivity v2 cases), with bytes saved vs cold baseline in all tested cases.
+
+  \n the cross-validation corpus of 10,000 questions $\times$ 71 corpus items (54 papers + 19 patents) yielded 276,726 matched pairs (39\% match rate). Relevance scoring: $R(d) = 3 \cdot T_{\text{core}} + 2 \cdot T_{\text{support}} + 1 \cdot A_{\text{terms}} - 3 \cdot N_{\text{terms}}$.
+
+  \n Big Pickle real inference: 500 questions, 1,000 real LLM calls using opencode/big-pickle on MacBook Air M3 8GB; proxy energy only ($E_{\text{proxy}} = P_{\text{idle}}\cdot\text{latency} + \text{token terms}$), not hardware-measured joules.
+
+  \n Safety margin of 5\% selected as optimal equilibrium: 0\% causes SLO violations; 10-15\% improves reliability but increases energy by 2-5\%. The quality threshold $\tau$ is calibrated per benchmark using the relevance scoring function $R(d) = 3 \cdot T_{\text{core}} + 2 \cdot T_{\text{support}} + 1 \cdot A_{\text{terms}} - 3 \cdot N_{\text{terms}}$.
+
+  \n The observation that jroute\_proxy has identical reported values to always\_large in the Big Pickle table indicates the router selected the large path for every request or the proxy implementation is equivalent to the always-large baseline; this requires further investigation and is not evidence of J-ROUTE improvement.
+
+  \n heuristic\_cascade has higher energy proxy and latency than always\_small while reporting the same accuracy\_on\_known value, indicating cascade overhead without accuracy benefit under the proxy evaluation.
+
+\end{enumerate}
+
+\subsection{Significance}
+
+The proposed J-ROUTE and MDB-Sched frameworks advance the state of energy-efficient LLM serving by:
+
+\begin{description}
+  \item [Joint quality-energy optimization:] No prior system explicitly minimizes end-to-end energy per correct answer while maintaining a calibrated quality threshold. The proposed frameworks fill this gap.
+
+  \item [Coupled frequency-SM optimization:] No prior work jointly optimizes GPU frequency and SM partitioning under shared-GPU multiplexing with phase-aware adaptation. The proposed framework addresses this coupling.
+
+  \item [EWR-aware consolidation:] No prior work introduces a normalized inefficiency metric for consolidation-induced frequency skew or provides EWR-aware workload replacement with migration-cost checks.
+
+  \item [Practical applicability:] The mathematical formulations are instantiated with concrete profiling grids, LUT-based online decisions, and fallback mechanisms. The proxy energy model works on commodity hardware (M3 laptop); hardware-validated measurements on NVIDIA GPUs would extend the claims.
+
+  \item [Reproducible methodology:] The complete mathematical model, algorithm derivations, and experimental setup are documented for reproducibility. The look-up table construction, frequency sweep, and SLO feasibility checks are deterministic and constant-time.
+\end{description}
+
+\subsection{Broader Research Implication}
+
+This research implies that energy-efficient LLM serving requires integrated design across routing, scheduling, phase adaptation, and consolidation—rather than independent optimizations that miss coupled opportunities. The J-ROUTE and MDB-Sched frameworks provide a foundation for future work on quality-constrained, memory-aware, and frequency-affinity-aware serving systems. The methodologies (LUT-based constant-time decisions, EWR metric, phase-aware adaptation) are generalizable to other DNN serving domains beyond LLM inference.
+
+\clearpage

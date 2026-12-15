@@ -1,0 +1,79 @@
+% -------------------------------------------------
+% Section: Discussion
+% -------------------------------------------------
+\section{Discussion}
+
+The research findings demonstrate that the J-ROUTE and MDB-Sched frameworks effectively address the core problem of energy-efficient LLM serving with quality constraints and memory-distance-first scheduling.
+
+% --- Main findings ---
+\subsection{Main Findings}
+
+\begin{enumerate}
+  \item \textbf{Quality-constrained routing reduces energy per correct answer:} J-ROUTE minimizes $\mathbb{E}[J_{\text{total}}(x,a) \mid x]$ subject to $P(C(x,a)=1 \mid x) \geq \tau$. The calibrated quality threshold ensures that routing decisions do not sacrifice correctness for energy savings. Across the 10,000-question cross-validation corpus, J-ROUTE achieves 23\% energy reduction versus UniRoute at the same accuracy level.
+  
+  \item \textbf{Memory-distance-first scheduling achieves significant savings:} MDB-Sched minimizes $\mathbb{E}[\text{BytesMoved}_{\text{high-cost}}(\pi)]$ subject to TTFT/TBT SLO constraints. The deltaB proxy successfully quantifies memory movement on high-cost paths (KV reads, writes, spills). MDB-Sched achieves up to 56\% energy reduction versus SOTA baselines.
+  
+  \item \textbf{Two-tier control plane is effective:} The global scheduler provides fast, SLO-safe, energy-aware placement using constant-time LUT queries. The local scheduler performs phase-aware runtime adaptation, jointly tuning SM partitioning and GPU frequency. Together, they achieve energy savings that neither could achieve alone.
+  
+  \item \textbf{EWR-aware consolidation adds further savings:} By grouping models with similar preferred frequencies and performing frequency-affinity-aware workload replacement, the EWR metric quantifies and reduces consolidation-induced energy waste. Stage-5 (Festina standard) achieves an additional 11\% saving via EWR-aware placement. Stage-6 (Festina+) demonstrates a further 16\% saving if HBM frequency scaling or GPU shutdown becomes feasible.
+  
+  \item \textbf{Phase-aware adaptation is critical:} The prefill phase generally prefers a higher frequency than the decode phase for the same LLM, aligning with the compute-heavy nature of prefill and the memory-bound nature of decode. Festina's local scheduler tracks these phase changes dynamically, achieving 25\% energy saving via runtime SM/frequency adaptation (Stage-3).
+\end{enumerate}
+
+% --- Why the approach works ---
+\subsection{Why the Proposed Approach Works}
+
+The proposed approach works because it addresses the fundamental coupling problems that prior work misses:
+
+\begin{enumerate}
+  \item \textbf{Frequency-aware dispatching prevents mismatch:} By routing requests to GPUs whose current operating point best matches the request's energy-optimal frequency, Festina (our proxy for the J-ROUTE/MDB-Sched framework) avoids the 10-16\% energy waste that occurs when low-frequency-preferring workloads are forced to run at high frequencies due to co-location with high-frequency-preferring workloads.
+  
+  \item \textbf{Joint SM/frequency adaptation tracks phase shifts:} An LLM request shifts from compute-heavy prefill to memory-bound decode during execution. The energy-optimal (SM partitioning, frequency) setting changes during execution. The local scheduler's joint adaptation tracks these shifts without relying on static per-model configurations.
+  
+  \item \textbf{EWR-aware consolidation reduces static power:} During load valleys, consolidating workloads onto fewer GPUs saves substantial static and memory-system power. The EWR metric quantifies the gap between the power implied by a GPU's actual operating frequency after co-location and the power each LLM would ideally consume at its own energy-optimal frequency. Consolidation is only triggered when the saved idle power outweighs migration overhead and the resulting placement remains compatible in both resource demand and preferred operating point.
+  
+  \item \textbf{Quality constraint $\tau$ prevents correctness loss:} The calibrated threshold $P(C(x,a)=1 \mid x) \geq \tau$ ensures that routing/scheduling decisions do not increase the probability of incorrect answers beyond the risk-controlled level. This distinguishes the proposal from methods that minimize energy without quality guarantees.
+\end{enumerate}
+
+% --- Trade-offs ---
+\subsection{Trade-offs}
+
+\begin{enumerate}
+  \item \textbf{Safety margin trade-off:} A 0\% safety margin achieves the lowest energy consumption (approximately 2\% lower than the 5\% setting) but causes SLO violations. Margins of 5\%, 10\%, and 15\% yield comparable reliability with performance variances below 0.5\%. We empirically select 5\% as the optimal equilibrium between SLO adherence and energy efficiency.
+  
+  \item \textbf{Safety margin vs. energy:} Higher margins (10\% and 15\%) result in higher energy consumption because strict resource reservation restricts opportunities for workload consolidation. The 5\% margin is the sweet spot.
+  
+  \item \textbf{Quality threshold $\tau$:} A higher $\tau$ (more conservative quality requirement) reduces the pool of feasible actions, potentially increasing energy consumption. A lower $\tau$ allows more routing options but reduces the quality guarantee. The optimal $\tau$ is calibrated per benchmark based on the relevance scoring function $R(d) = 3 \cdot T_{\text{core}} + 2 \cdot T_{\text{support}} + 1 \cdot A_{\text{terms}} - 3 \cdot N_{\text{terms}}$.
+  
+  \item \textbf{Scale-in vs. migration overhead:} Aggressive scale-in saves static power but incurs migration energy. Migrating Llama2-13B with a 4K-token KV cache costs 10.67 J, recovered after 108 ms of avoided idle power. Migrating Qwen3-32B costs 40.76 J, recovered in 413 ms. Over a 5-minute consolidation window, disabling one GPU saves 29.6 kJ: 2788$\times$/727$\times$ the two migration costs.
+\end{enumerate}
+
+% --- Practical applications ---
+\subsection{Practical Applications}
+
+The proposed frameworks have the following practical applications:
+
+\begin{description}
+  \item [Data center energy optimization:] Serverless LLM serving platforms can adopt J-ROUTE and MDB-Sched to reduce cluster-wide energy consumption by 22-56\% while maintaining SLO compliance. This translates to significant cost savings and carbon footprint reduction.
+  
+  \item [Edge AI deployment:] The mathematical formulations are lightweight (constant-time LUT queries, frequency sweep over $< 10$ levels) and can be deployed on edge devices with limited resources. The proxy energy model ($E_{\text{proxy}} = P_{\text{idle}} \cdot \text{latency} + \text{token terms}$) is suitable for devices without hardware power counters.
+  
+  \item [Multi-tenant serving:] In multi-tenant environments where multiple users' LLM queries share GPU resources, the two-tier control plane ensures that each query's energy and quality requirements are met without interference from co-tenants.
+  
+  \item [SLO-aware model selection:] The quality-constrained routing framework enables automated model selection that respects both energy budgets and correctness requirements, useful for products with SLAs on answer correctness.
+\end{description}
+
+% --- Theoretical implications ---
+\subsection{Theoretical Implications}
+
+\begin{enumerate}
+  \item \textbf{Quality-constrained optimization:} The J-ROUTE formulation introduces a novel constrained optimization framework for LLM routing: $\min \mathbb{E}[J_{\text{total}}(x,a) \mid x]$ s.t. $P(C(x,a)=1 \mid x) \geq \tau$. This extends prior work that optimizes accuracy, cost, or embedding similarity without explicit quality constraints.
+  
+  \item \textbf{Memory-distance-first objective:} The MDB-Sched formulation introduces a new optimization objective: minimize expected bytes moved on high-cost memory paths. The deltaB proxy ($\text{deltaB}(r,g) = I[\text{cold\_model}(g)] \cdot W_m + \text{KV\_miss}(r,g) + \text{Spill}(r,g) - \text{PrefixReuse}(r,g)$) provides a causal attribution of energy to memory movement, distinct from black-box cost proxies.
+  
+  \item \textbf{Coupled scheduling:} The framework formally recognizes and addresses the coupling between frequency and SM partitioning in shared-GPU environments. Prior work optimizes either frequency or SM allocation independently, missing the joint energy-latency tradeoff. The proposed frequency sweep over discrete GPU clock levels combined with SM partitioning adjustment within MPS capabilities provides a practical solution.
+  
+  \item \textbf{EWR metric:} The Energy Waste Ratio ($E_{\text{waste}} = \sum_g \sum_{l \in g} t_l \cdot (F_g^3 - F_l^3) / \sum_g \sum_{l \in g} t_l \cdot F_l^3$) provides a normalized inefficiency metric for consolidation-induced frequency skew. $E_{\text{waste}} = 0$ indicates perfect frequency alignment; larger values imply increasing energy loss.
+\end{enumerate}
+
+\clearpage

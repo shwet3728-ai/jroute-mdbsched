@@ -1,0 +1,1043 @@
+                                                      Vesta: Queueing-Aware LLM Scheduling for
+                                                                Real-World Workloads
+                                                       Lancheng Zou                                   Bowen Li                                    Wei Mao
+                                             The Chinese Univeristy of Hong Kong                        Tencent                                    Tencent
+                                                          Tencent                                        China                                      China
+                                                           China
+
+                                                         Wenbin Ye                                   Lecheng Li                                    Kai Liu
+                                                            Tencent                                     Tencent                                    Tencent
+                                                             China                                       China                                      China
+
+
+
+
+arXiv:2610.14686v1 [cs.DC] 10 Oct 2026
+                                                         Chao Deng                                 Jianchen Zhu                                     Bei Yu
+                                                            Tencent                                     Tencent                     The Chinese Univeristy of Hong Kong
+                                                             China                                       China                                    China
+                                         Abstract                                                                shared prefix and avoid most prefill work, making it essential
+                                         Agentic applications generate multi-turn sequences of LLM               to efficient agentic serving [6, 7, 37].
+                                         requests, with each new turn extending the context accumu-                 Our production trace shown in Section 3.1 confirms that
+                                         lated from prior interactions and tool calls. Prefix caching            this reuse is both prevalent and persistent: 80.6% of requests
+                                         reuses the KV cache of earlier turns and avoids redundant               reuse at least 90% of their prompt. At the same time, the num-
+                                         prefill, but routing every turn to its cache-affine instance            ber of active sessions changes substantially over the course
+                                         can create severe local queues while capacity remains idle              of a day, so a serving cluster alternates between periods
+                                         elsewhere. Remote KV cache access relaxes this tension, yet             with abundant idle capacity and periods close to saturation.
+                                         migrating execution adds transfer work and is harmful when              These two properties make request placement stateful. The
+                                         the cluster is already congested. Thus, deciding where to exe-          instance selected for a session determines where its accu-
+                                         cute a request requires reasoning jointly about cache locality,         mulated KV cache can be reused on later turns, while the
+                                         queueing, and the current operating point of the cluster.               instantaneous system state determines whether that instance
+                                            We present Vesta, a queueing-aware scheduler for dis-                can serve the next turn promptly.
+                                         tributed agentic LLM serving. Vesta assigns each session a                 Together, these two properties put cache affinity and load
+                                         stable holder for its authoritative KV cache while indepen-             in conflict. Routing a session to the instance that holds its
+                                         dently selecting an executor for every request. Grounded in             KV cache minimizes computation, but many active turns
+                                         classical queueing theory, its objective accounts for backlog,          can accumulate at the same cache-affine instance. Other in-
+                                         reusable prefixes, KV cache transfer, and the queueing exter-           stances may then be idle while requests wait, wasting cluster
+                                         nality of additional service demand; it migrates execution to           capacity. Routing to a less loaded instance instead pools that
+                                         recover idle capacity when beneficial and favors placements             capacity, and a hierarchical KV cache can preserve reuse
+                                         that add the least prefill and transfer work as congestion rises.       by fetching the prefix remotely. However, remote execution
+                                         Vesta also migrates reusable prefixes across length buckets             incurs KV cache transfer work. It can reduce a request’s im-
+                                         to avoid cold starts. On real-world agentic workloads, Vesta            mediate wait while increasing the cluster’s service demand
+                                         improves throughput by 14.0% and reduces mean TTFT by                   and thus delaying later requests. The appropriate decision
+                                         57.8% over the state-of-the-art scheduler in a PD-colocated             therefore depends not only on cache locality and the holder’s
+                                         deployment. In PD-disaggregated deployments, it reduces                 queue, but also on the cluster’s congestion state.
+                                         mean TTFT by up to 18.1% and P99 TTFT by up to 29.0% at                    Queueing theory makes this trade-off explicit. A cache-
+                                         matched throughput.                                                     affine instance is a queue whose utilization is determined
+                                                                                                                 by the work routed to it. Waiting time grows sharply near
+                                                                                                                 saturation, so moving work away from a locally busy holder
+                                         1    Introduction                                                       can have a large benefit when other instances have slack. In
+                                         Large language models (LLMs) increasingly serve as the                  contrast, when all instances are busy, the capacity-pooling
+                                         reasoning engine of autonomous agents [2, 20, 21, 27]. Rather           opportunity largely vanishes and extra KV cache transfer
+                                         than issuing isolated prompts, an agent solves a task through           work only pushes the cluster closer to saturation. Thus, the
+                                         a session: it asks the model for a next step, invokes tools,            same execution migration should be aggressive under local
+                                         appends their outputs to the context, and issues the next               congestion in an otherwise underloaded cluster, but con-
+                                         request. Consequently, later turns usually extend the context           servative under global congestion. The system objective is
+                                         of earlier ones. Prefix caching can reuse the KV cache of the
+                                                                                                             1
+                                                                                                                            Zou et al.
+
+
+consequently not only to minimize the latency of a single             idle capacity, enabling execution migration to relieve a busy
+request, but also to maximize the throughput the cluster can          holder; it rises with congestion, favoring placements that
+sustain.                                                              avoid additional transfer and prefill work.
+   Recent LLM scheduling systems explore different points                We implement Vesta on vLLM [28] and Dynamo [19], and
+in this design space. LMetric [36] combines cache-locality            evaluate it with real-world agentic traces. On a 32-instance
+and load indicators into a hyperparameter-free scheduling             prefill/decode (PD)-colocated deployment, Vesta improves
+score. SMetric [29] adopts a session-centric policy that load-        throughput by 14.0% over the state-of-the-art scheduler while
+balances the first turn of each session while favoring cache          reducing mean TTFT by 57.8%. On PD-disaggregated deploy-
+affinity for later turns unless the assigned instance becomes         ments for Qwen [32] and Hy3 [26], it reduces mean TTFT
+overloaded. DualMap [35] routes each request to two can-              by 18.1% and 14.5%, respectively, while retaining comparable
+didate instances and selects between them according to the            KV cache reuse and throughput. Vesta also lowers tail TTFT,
+current system state. Another line of work leverages analyti-         improves prefill load balance, and reduces P95 and P99 TTFT
+cal performance models to estimate candidate-instance be-             by 35.6% and 32.6% when migrating a reusable prefix across
+havior and guide placement [3, 19, 23, 40]. These approaches          length buckets.
+make decisions based on the current system state, taking into            In summary, this paper makes the following contributions:
+account cache locality, instance load, and predicted latency.               • We characterize real-world agentic workloads, includ-
+However, they do not explicitly account for the downstream                    ing their KV cache reuse patterns and time-varying
+effects of these decisions. Each decision has two such effects:               request arrivals.
+first, the KV cache replicas it creates reduce the cluster’s                • We adopt holder–executor disaggregation, which pre-
+effective cache capacity, thereby lowering the overall hit ra-                serves stable session KV cache ownership while allow-
+tio and degrading serving performance; second, the placed                     ing each request to execute on a different, less loaded
+request delays subsequently arriving requests.                                instance to enable a flexible scheduling strategy.
+   To account for both effects, we present Vesta, a queueing-               • We design Vesta with a queueing-aware objective that
+aware scheduler for distributed agentic LLM serving. Vesta                    balances backlog reduction against the queueing ex-
+separates two placement decisions that operate at different                   ternality on later requests, and with cross-bucket KV
+timescales. It assigns every session a stable holder, chosen                  cache migration that preserves cache reuse as sessions
+by hashing the session within its current length bucket, that                 lengthen in the bucket-based deployment.
+retains the session’s authoritative KV cache and thereby                    • We evaluate Vesta on production agentic traces in both
+keeps long-term cache ownership balanced across the clus-                     serving architectures, demonstrating lower mean and
+ter. For each request, it independently selects an executor. If               tail TTFT with higher or comparable throughput.
+the executor differs from the holder, it fetches the reusable
+prefix from the holder, executes the request, and writes the          2     Background
+newly generated KV cache back to the holder. This holder–
+                                                                      2.1    LLM Inference
+executor disaggregation addresses the cache-capacity effect:
+Vesta can use spare capacity without scattering a session’s           Autoregressive LLM inference comprises a prefill phase fol-
+KV cache over the local caches of many instances. Vesta fur-          lowed by an iterative decode phase. Given a sequence of 𝐿
+ther targets bucket-based deployments, in which instances             tokens, a transformer layer first projects the hidden states
+are grouped into size-homogeneous length buckets so that              into queries, keys, and values 𝑄, 𝐾, 𝑉 ∈ R𝐿×𝑑 . Self-attention
+batches contain requests of comparable length [38]. Since             is then computed as
+agentic sessions grow monotonically across turns, a session                                                    
+                                                                                                                 𝑄𝐾 T
+                                                                                                                      
+eventually outgrows its bucket and is rehashed to a holder in                   Attention(𝑄, 𝐾, 𝑉 ) = softmax √         𝑉,        (1)
+a larger one. Vesta then transfers the longest reusable prefix                                                    𝑑
+to that new holder, avoiding a cache cold start at the bucket         where 𝑑 is the attention-head dimension. During prefill, the
+boundary.                                                             engine processes all prompt tokens and generates the KV
+   Vesta then addresses the delay effect when selecting an            cache for each transformer layer. The attention-score com-
+executor, by pricing the queueing externality [8] of a place-         putation has 𝑂 (𝐿 2𝑑) time complexity, which is quadratic in
+ment, i.e., the additional delay it imposes on later requests.        the prompt length 𝐿. Thus, long prompts substantially in-
+For every candidate, it estimates the unfinished backlog, the         crease prefill latency. In contrast, during decode, the engine
+prefill work remaining after local or remote KV cache reuse,          generates one token at a time. With the keys and values of
+and the KV cache transfer cost. Taking the demand of the              the preceding 𝐿 tokens retained, each decoding step attends
+cheapest candidate as a baseline, it charges only the service         a single query over the existing context in 𝑂 (𝐿𝑑) time.
+demand that a placement adds on top of that baseline, us-                The KV cache also makes a processed prefix reusable
+ing a bounded function of cluster utilization and the M/M/𝑐           across requests. If a new request shares a prefix of length 𝐿𝑝
+waiting probability. The price is small when the cluster has          with a previous request, the engine can reuse the prefix’s KV
+                                                                  2
+Vesta: Queueing-Aware LLM Scheduling for Real-World Workloads
+
+
+                            Instance 1
+                                                                                   Req 1         Req 2                     Req 1
+            Prompt Tokens      GPU          Prefill Tokens
+
+
+                               GPU
+                                                                      Instance 1                 Instance 2   Instance 1           Instance 2
+      (a)                                      Decode Tokens
+                                                                         GPU                        GPU          GPU                  GPU
+      (b)
+                            Instance 1
+            Prompt Tokens      GPU          Prefill Tokens
+
+
+                               GPU
+
+                                              KV Transfer
+                                                                                           (a)                             (b)
+                            Instance 2
+
+                               GPU
+                                                                      Figure 2. Two paths for loading reusable KV cache into a
+                                         Decode Tokens
+                               GPU                                    GPU’s HBM. A request can read its prefix from local host
+                                                                      memory (a) or fetch it from a remote node’s host memory
+                                                                      (b). In (a), the orange arrow indicates that the KV cache is
+Figure 1. Illustration of two LLM serving system architec-
+                                                                      offloaded to local host memory.
+tures: (a) PD-colocation and (b) PD-disaggregation.
+
+cache and prefill only the unmatched suffix. This eliminates
+the redundant computation for the shared prefix, thereby
+substantially reducing TTFT for long-context and multi-turn           heterogeneous in sequence length and memory footprint.
+workloads. Modern serving engines usually treat the KV                Under such mixed batches, padding to the longest sequence
+cache management as a first-class concern of the serving              wastes computation and GPU memory, and short requests
+system and increasingly support prefix caching to reuse KV            are stalled behind long ones, which inflates latency and can
+cache across requests [13, 37].                                       trigger SLO violations. Bucket-based dynamic batching miti-
+                                                                      gates this by grouping requests into size-homogeneous buck-
+2.2   LLM Serving Systems                                             ets according to their sequence length and forming batches
+At scale, an LLM service comprises a front-end scheduler and          within a bucket [38], which reduces padding overhead and
+a collection of GPU instances, each of which hosts a model            yields more efficient GPU memory usage. In such a bucket-
+replica. The scheduler routes every arriving request to one of        based deployment, each bucket is served by its own pool of
+these instances for execution. Serving systems organize the           instances. Bucketing is thus complementary to cluster-level
+two inference phases in one of two ways, as shown in Fig-             scheduling: it determines how requests of similar length are
+ure 1. PD-colocated serving assigns both prefill and decode           batched, whereas a scheduler still decides which instance
+to the same serving instance throughout a request’s execu-            within a bucket serves each request.
+tion. Consequently, the request’s KV cache remains local                 Sustaining cross-request reuse requires retaining the KV
+to that instance, avoiding inter-instance KV-cache transfers.         cache of finished requests, but GPU memory alone is far
+However, the compute-intensive prefill phase and latency-             from sufficient: a single 64K-token request already consumes
+sensitive decoding share the instance’s GPU resources, which          10GB of KV cache on the Hy3 model [26]. Production sys-
+can lead to resource contention. PD-disaggregated serving             tems therefore organize the KV cache into a memory hier-
+assigns prefill and decode to distinct instance pools [22, 39].       archy [4, 23]. The L1 cache consists of an instance’s device
+After prefill finishes, its KV cache is transferred to a decode       (GPU) memory, offering faster access but lower capacity. The
+instance via RDMA, so the two pools can be independently              L2 cache consists of host (CPU) memory across the cluster,
+sized and tuned. Regardless of the serving architecture, reuse        offering slower access but greater capacity. As illustrated in
+on a subsequent request requires that its KV cache remain             Figure 2, an instance can load a reusable prefix from its own
+local or be fetched from a remote cache tier.                         host memory over PCIe, or fetch it from the host memory
+   Within each instance, requests are usually executed under          of remote nodes over RDMA. Cache blocks are therefore
+the optimization technique called continuous batching [34]:           effectively shared cluster-wide instead of being confined to
+instead of running a fixed batch to completion, the engine            the instance that produced them. Consequently, load balanc-
+dynamically incorporates newly arrived requests without               ing need not come at the expense of cache reuse: a request
+waiting for the batch to drain. Compared with static batching,        routed to a less-loaded instance can still reuse its prefix from
+where a batch slot stays occupied until the longest sequence          the remote L2 cache, incurring a transfer cost rather than
+in the batch terminates, this greatly improves GPU utilization        a recomputation cost. In this paper, we build our system
+under variable prompt and output lengths. Continuous batch-           design on this two-tier memory hierarchy, where a GPU can
+ing, however, batches requests as they arrive and leaves them         read the KV cache from both local and remote host memory.
+                                                                  3
+                                                                                                                                                              Zou et al.
+
+
+                                                                                                     2.4   A Queueing-Theoretic View of LLM Scheduling
+
+
+
+
+  Fraction of Requests (%)
+                                                                                       69.7%
+                                                                                                     The components of a serving system map naturally onto a
+                             60
+                                                                                                     queueing model [8, 9]. The requests arriving at the cluster
+                             40                                                                      form the arrival process, whose rate we denote by 𝜆. Each
+                             20 8.3%
+                                                                                                     serving instance acts as a server that completes requests at
+                                                                                                     rate 𝜇, determined by the model, the hardware, and how
+                              0                                                                      much of each request’s prefill can be skipped through KV
+                                  0    10   20   30 40 50 60 70              80   90     100         cache reuse. The requests that an instance has received but
+                                                 KV Cache Hit Rate (%)                               not yet completed constitute its queue, and the scheduler is
+                                                                                                     the routing policy that decides which queue a request joins on
+Figure 3. Distribution of request-level KV cache hit rates.                                          arrival. Consider first a single instance in isolation. Writing
+Most requests (80.6%) reuse at least 90% of their prompt                                             𝜆 for the rate at which the scheduler feeds it, its utilization is
+cache, whereas 8.3% have a low cache reuse rate (< 5% ).
+                                                                                                                                    𝜆
+                                                                                                                                  𝜌= ,                              (3)
+                                                                                                                                    𝜇
+2.3                          Agentic Workloads
+                                                                                                     the fraction of time the instance is busy, and its queue is
+Requests in agentic workloads are organized into sessions. A                                         stable only while 𝜌 < 1.
+session 𝑠 is the sequence of requests 𝑟 1, . . . , 𝑟𝑛 that an agent                                     Utilization is central because queueing delay depends on it
+application submits to the serving system while working on                                           non-linearly. Under the classical M/M/1 model [8], the mean
+a single task, and its state is entirely captured by a context                                       queueing delay before service is
+that the agent maintains on the client side. The context starts
+as a system prompt plus the user’s initial task description.                                                                        1   𝜌
+                                                                                                                             𝑊𝑞 =     ·   ,                         (4)
+Thereafter, the agent extends it in place: after receiving reply                                                                    𝜇 1−𝜌
+𝑦𝑖 to request 𝑟𝑖 , it executes the actions requested therein,
+typically tool calls, and appends both 𝑦𝑖 and the resulting                                          which is convex in 𝜌 and diverges as 𝜌 → 1. Adding the
+tool outputs 𝑜𝑖 to the context before issuing 𝑟𝑖+1 . The user                                        same amount of work to a lightly loaded instance is therefore
+may also intervene between turns, for instance to refine                                             almost free, whereas adding it to a nearly saturated one is
+the task or to approve an action, in which case the new                                              very expensive.
+instruction 𝑢𝑖 is appended as well. The typical context of                                              Thus, scheduling affects the queueing time through two
+successive requests therefore satisfies                                                              mechanisms. It determines how the aggregate arrival stream
+                                                                                                     is divided across instances, thereby controlling each instance’s
+                                        ctx(𝑟𝑖+1 ) = ctx(𝑟𝑖 ) ⊕ 𝑦𝑖 ⊕ 𝑜𝑖 ⊕ 𝑢𝑖 ,             (2)       𝜆 and 𝜌. It also affects the request’s service demand: placing
+where ⊕ denotes concatenation. Two consequences follow:                                              a request on an instance without a reusable KV cache incurs
+First, the model is stateless across requests, so the growing                                        additional prefill computation, increasing service time and
+context must be resent in full on every turn, and prompt                                             reducing the effective service rate 𝜇. Thus, from a queueing-
+length increases monotonically within a session. Second,                                             theoretic standpoint, scheduling is central to LLM serving
+and more importantly for the serving system, ctx(𝑟𝑖 ) is by                                          performance because each placement decision jointly shapes
+construction a prefix of ctx(𝑟𝑖+1 ), regardless of whether the                                       load, service demand, and ultimately queueing delay.
+turn was driven by a tool or by the user. Prefix reuse in
+agentic serving is thus not an empirical regularity that a                                           3     Motivations
+workload happens to exhibit, but a structural invariant of                                           3.1   Workload Characterization
+the interaction with the model.                                                                      We analyze traces collected from real-world agentic work-
+   The arrival process of such real-world workloads is highly                                        loads to characterize their key properties.
+non-stationary: the number of concurrently active sessions
+can vary substantially over the course of a day, often reflect-                                         High KV Cache Reuse. As shown in Figure 3, 80.6% of
+ing the working hours of the users who drive the agents. As                                          requests reuse at least 90% of their prompt, while 8.3% have
+a result, a serving cluster operates across a broad spectrum                                         a hit rate below 5%. Thus, the payoff from cache locality
+of load conditions: during off-peak periods, much of its ca-                                         is close to all-or-nothing rather than a quantity that varies
+pacity may remain idle, whereas during peak periods, most                                            smoothly with placement: a scheduler commonly faces either
+instances can become saturated. Since deployments must                                               a nearly complete KV cache reuse opportunity or none at all.
+be provisioned for peak demand, the primary constraint un-                                           Preserving cache affinity is therefore particularly valuable for
+der these conditions shifts from the latency of individual                                           the former group, whose prefill work can be almost entirely
+requests to the aggregate request rate that the cluster can                                          avoided, while the latter group provides substantially more
+sustain.                                                                                             placement flexibility.
+                                                                                                 4
+Vesta: Queueing-Aware LLM Scheduling for Real-World Workloads
+
+
+                                    100                                                                                                                                Queueing        Computation
+                                     80
+
+                         CDF (%)
+                                                                                                                                                   6,000                                                5456.99
+                                     60                                                                                                                    Trace 1                      Trace 2
+
+
+
+                                                                                                                                       TTFT (ms)
+                                     40                                                                                                            4,500                                                 50.6%
+                                                                                                                                                                                          3328.95
+                                     20                   P50: 20.8 s   P90: 120.6 s P99: 594.1 s                                                                        2819.14
+                                      0                                                                                                            3,000    2059.86
+                                                                                                                                                                                          68.8%
+                                      100               101            102              103                                                        1,500                  75.2%
+                                                                                                                                                             87.3%
+                                                     Intra-session request interval (s)
+                                                                                                                                                      0
+                                                                                                                                                           SMetric    Cache Affinity     SMetric     Cache Affinity
+Figure 4. CDF of intra-session request arrival intervals. Ver-
+tical dashed lines mark the P50, P90, and P99 intervals. The                                                                          Figure 6. TTFT decomposition on two traces. Queueing de-
+logarithmic x-axis exposes the distribution’s long tail while                                                                         lay is represented by the dark segment, and the computation
+retaining resolution for short intervals.                                                                                             share is shown inside the light segment.
+
+
+
+                                                                                                                                      3.2           Queueing Effects of Cache-Aware Scheduling
+
+
+
+
+                                                                                                       Normalized request count
+ KV-cache hit rate (%)
+                                        KV Cache Hit Rate         Normalized Request Count                                            To quantify how cache-aware routing affects queueing, we
+                                   94                                                           1                                     replay two one-hour traces—Trace 1 with 2,779 requests
+                                   93
+                                   92
+                                                                                                0.75                                  and Trace 2 with 4,036 requests—on Qwen2.5-7B-Instruct-
+                                   91                                                           0.5                                   1M [32], based on their original request timestamps. The two
+                                   90                                                           0.25                                  traces represent different load regimes, allowing us to exam-
+                                   89                                                           0
+                                   06:00     08:00   10:00    12:00     14:00     16:00     18:00                                     ine queueing effects under different levels of load pressure.
+                                                         Time of day                                                                  The serving cluster comprises four prefill and four decode
+                                                                                                                                      instances (4P4D), each equipped with one H20 GPU and
+Figure 5. Request-count and KV-cache-hit-rate trends from                                                                             128 GB of host DRAM. We compare two scheduling policies.
+06:00 to 18:00. Request counts are normalized.                                                                                        Cache Affinity pins all requests in a session to the instance
+                                                                                                                                      that serves its first request, maximizing local KV cache reuse.
+                                                                                                                                      SMetric [29] is a session-centric policy that load-balances a
+                                                                                                                                      session’s first request and routes follow-up requests to the
+                                                                                                                                      same instance for cache affinity; it migrates a session’s pre-
+   Request Arrival Pattern. Figure 4 first shows the CDF                                                                              fill to another instance only after its cache-affine instance
+of intervals between consecutive requests within the same                                                                             becomes overloaded.
+session. Most turns arrive in quick succession: the median                                                                                Figure 6 decomposes TTFT under the two policies into
+interval is only 20.8 s and 90% of intervals are below 120.6 s.                                                                       queueing and computation time. At the lower average clus-
+These short inter-arrival times help explain the high KV                                                                              ter utilization of 29% in Trace 1, SMetric reduces average
+cache hit rates above, since a session’s recently produced                                                                            TTFT from 2,819.14 to 2,059.86 ms (26.9%). More importantly,
+KV cache is likely to remain available when its next turn                                                                             queueing falls from 699.76 ms (24.8% of TTFT) under Cache
+arrives. The distribution nevertheless has a long tail: the 99th                                                                      Affinity to 261.52 ms (12.7%) under SMetric. At the higher
+percentile reaches 594.1 s, owing to agent actions or user                                                                            45% utilization of Trace 2, this gap widens: SMetric reduces
+interaction. A hierarchical memory system can retain such                                                                             TTFT from 5,456.99 to 3,328.95 ms (39.0%) and queueing from
+inactive session KV caches in higher-capacity tiers, reducing                                                                         2,697.80 ms (49.4% of TTFT) to 1,038.00 ms (31.2%). Hence, as
+capacity-driven evictions as the number of sessions increases                                                                         utilization rises, queueing becomes the dominant source of
+while keeping their prefixes available for later reuse.                                                                               Cache Affinity’s TTFT inflation. Although SMetric alleviates
+   Figure 5 further shows pronounced diurnal variation in                                                                             this effect, its reactive, overload-triggered migration leaves
+request volume, with a low-load period followed by sharp                                                                              substantial queueing delay, particularly in Trace 2.
+ramp-ups and a sustained high-load window. During some                                                                                    To understand the remaining opportunity, consider 𝑐 ho-
+rapid increases in request volume (e.g., from 06:30 to 08:00),                                                                        mogeneous prefill instances with aggregate arrival rate 𝜆 and
+the KV cache hit rate drops as new or cold sessions comprise                                                                          per-instance service rate 𝜇. Strict Cache Affinity partitions
+a larger share of arriving requests. Such requests cannot                                                                             the cluster into 𝑐 logical queues: each session is pinned to one
+benefit from high KV cache reuse and must perform more                                                                                instance, so the system is approximated by 𝑐 independent
+prefill computation, inflating per-request service demand and                                                                         M/M/1 queues. Under balanced average assignment, each
+thus lowering the effective service rate 𝜇 exactly when the                                                                           queue receives 𝜆/𝑐 requests per unit time and has utilization
+arrival rate 𝜆 is rising. By Equation (3), utilization climbs on
+both counts, and the resulting queueing pressure makes these                                                                                                                  𝜆
+                                                                                                                                                                        𝜌=      < 1,                              (5)
+transition periods particularly important for scheduling.                                                                                                                    𝑐𝜇
+                                                                                                                                  5
+                                                                                                                                                                   Zou et al.
+
+
+                                                                                                             4     Vesta: Queueing-Aware Scheduling
+              Global Router                                            Global Router                         4.1   Holder-Executor Disaggregation
+Holder: Instance 1     Executor: Instance 1              Holder: Instance 1     Executor: Instance 2
+                                                                                                             Before presenting the scheduling algorithm, we describe
+Instance 1                  Instance 2                   Instance 1                   Instance 2             Vesta’s serving architecture. Our workload characterization
+    GPU                         GPU                          GPU                           GPU               exposes a fundamental tension between cache affinity and
+                                                                           1. fetch                          load balance. Strong intra-session KV cache reuse eliminates
+                 oﬄoad                                                                                       most prefill computation for follow-up requests, reducing
+                                                                           2. write back                     server utilization and increasing the effective service rate.
+                                                                                                             Cache-affine routing exploits this benefit by directing a ses-
+                     (a)                                                      (b)                            sion’s requests to the instance that holds its KV cache. How-
+                                                                                                             ever, it can create severe local queueing when that instance is
+Figure 7. Illustration of the Holder/Executor-disaggregated                                                  busy, even if other instances have spare capacity. The global
+architecture. (a) The holder and executor are assigned to the                                                L2 cache hierarchy provides a way to resolve this tension:
+same instance. (b) The holder and executor are assigned to                                                   another instance can fetch and reuse the prefix remotely,
+different instances. The orange blocks represent the matched                                                 paying a transfer cost rather than recomputing it.
+prefix cache, while the blue blocks indicate the newly gener-                                                    Vesta exploits this capability by decoupling KV cache own-
+ated KV cache.                                                                                               ership from request execution. As shown in Figure 7, each
+                                                                                                             session 𝑠 is associated with a holder ℎ(𝑠), whose role is to
+                                                                                                             maintain the authoritative KV cache of 𝑠 across turns. For
+which yields the mean queueing delay                                                                         each request, Vesta selects an executor 𝑒 from the serving in-
+                                                      𝜌                                                      stances to perform the computation. The executor can be the
+                                     𝑊𝑞aff =                .                                      (6)       holder itself: when 𝑒 = ℎ(𝑠) (Figure 7a), it reads the reusable
+                                                  𝜇 (1 − 𝜌)
+                                                                                                             KV cache locally and executes without a network transfer.
+Although the average assignment is balanced, the per-session                                                 Alternatively, when the holder is busy and another instance
+pinning prevents an idle instance from serving work queued                                                   offers lower queueing pressure, Vesta can choose 𝑒 ≠ ℎ(𝑠)
+at a busy cache holder. The cluster therefore forgoes the                                                    (Figure 7b). The remote executor fetches the reusable prefix
+pooling gain that a shared queue would provide.                                                              from the holder’s L2 cache into its HBM, performs the pre-
+   The fully pooled M/M/𝑐 queue provides an idealized ref-                                                   fill computation, and writes the newly generated suffix KV
+erence point for the opportunity missed by SMetric. Let                                                      cache back to the holder.
+𝑎 = 𝜆/𝜇 = 𝑐𝜌 denote the offered load. In this model, the                                                         Notably, the remote executor does not offload either the
+Erlang-C formula [8] gives the probability that an arriving                                                  fetched prefix KV cache or the newly generated suffix KV
+request must wait:                                                                                           cache to its local L2 cache. Such replicas would occupy L2
+                                                  𝑎𝑐 1                                                       cache that could instead hold the KV cache of the sessions
+                                                  𝑐! 1 − 𝜌                                                   this instance holds, thereby reducing the cluster’s effective
+                           𝑃 wait = 𝑐 −1                               .                           (7)       cache capacity. Instead, these KV caches remain in HBM and
+                                    ∑︁ 𝑎𝑛         𝑎𝑐 1
+                                                +                                                            can be reused if a subsequent request from the same session
+                                          𝑛=0
+                                              𝑛! 𝑐! 1 − 𝜌                                                    is again assigned to this executor. The executor then fetches
+                                                                                                             only the newly missing suffix from the holder, substantially
+Its mean queueing delay is therefore                                                                         reducing the remote-transfer cost of subsequent execution
+                              pool         𝑃 wait   𝑃 wait                                                   migration when the holder is busy and this remote executor
+                           𝑊𝑞         =           =         ,                                      (8)       remains lightly loaded. Because L2 cache capacity is much
+                                          𝑐𝜇 − 𝜆 𝑐𝜇 (1 − 𝜌)
+                                                                                                             larger than HBM capacity, retaining execution-side copies
+and the resulting relative delay is                                                                          in HBM does not reduce the L2 capacity available for the
+                                           pool                                                              instance to serve as a holder for other sessions.
+                                      𝑊𝑞              𝑃 wait
+                                                  =          .                                     (9)           This write-back protocol preserves the holder as the owner
+                                         𝑊𝑞aff         𝑐𝜌                                                    of the longest KV cache accumulated for its session despite
+                                                                                                             dynamic execution placement. Subsequent turns can there-
+For four homogeneous prefill instances at the same average
+                                                                                                             fore always locate the session’s complete KV cache at ℎ(𝑠),
+per-instance utilization, the ideal pooled M/M/4 model pre-
+                                                                                                             while Vesta remains free to migrate the current turn to a
+dicts mean queueing delays only 2.9% and 7.1% of those under
+                                                                                                             less-loaded executor. Holder-executor disaggregation thus
+Cache Affinity at 29% and 45% utilization, respectively. SMet-
+                                                                                                             retains the long-term cache locality required by agentic ses-
+ric’s overload-triggered migration can capture only part of
+                                                                                                             sions while recovering the short-term capacity-pooling op-
+this benefit, because it retains session pinning until a queue
+                                                                                                             portunity needed to reduce queueing. The scheduler must
+has already become overloaded.
+                                                                                                         6
+Vesta: Queueing-Aware LLM Scheduling for Real-World Workloads
+
+
+then decide when the queueing reduction from execution                     Algorithm 1 Queueing-aware executor selection
+migration exceeds its remote KV-cache transfer cost; we                    Require: Request 𝑟 of session 𝑠 with 𝑁 prompt tokens,
+describe this decision next.                                                   holder set H , executor set E
+                                                                            1: ℎ(𝑠) ← ℎ Hash(𝑠 ) mod | H |          ⊲ assign on the first turn;
+4.2   Session-Balanced Holder Assignment
+                                                                               recompute thereafter
+Holder-executor disaggregation separates placement into                     2: (𝐻, {𝐺𝑖 , 𝐵𝑖 }𝑖 ∈ E , 𝜌) ← CollectState(𝑟 )
+two timescales: a holder binding that persists for the lifetime             3: for all 𝑖 ∈ E do
+of a session, and an executor choice made anew for each of                  4:      𝑅𝑖 ← max{𝐺𝑖 , 𝐻 }; 𝐷𝑖 ← 𝑅𝑖 − 𝐺𝑖
+its requests. Because the executor can adapt to instantaneous               5:      𝑆𝑖 ← 𝑇prefill (𝑅𝑖 , 𝑁 − 𝑅𝑖 ) + 𝛼𝑖 𝐷𝑖
+queueing conditions without changing KV cache ownership,                    6: end for
+holder assignment can instead prioritize the long-term distri-              7: 𝑆 min ← min𝑖 ∈ E 𝑆𝑖 ;      𝜋 ← CongestionPrice(𝜌)
+bution of sessions. Vesta assigns each session to a holder by               8: 𝑒 ← arg min𝑖 ∈ E {𝐵𝑖 + 𝑆𝑖 + 𝜋 (𝑆𝑖 − 𝑆 min )}
+hashing its session ID. Specifically, given an ordered holder               9: return (ℎ(𝑠), 𝑒) ⊲ write the suffix KV cache back to ℎ(𝑠)
+set H = (ℎ 0, . . . , ℎ𝑐 −1 ), Vesta defines
+                      ℎ(𝑠) = ℎ Hash(𝑠 ) mod 𝑐 ,                 (10)
+where Hash is a uniform hash function and 𝑐 = |H |. This                   source holder to the two-tier cache of the target-bucket
+mapping makes the holder of a session deterministic and                    holder. The target holder then retains the newly generated
+independent of request arrival order or transient load condi-              suffix KV cache for subsequent requests in that bucket. In this
+tions.                                                                     way, it preserves the session cache accumulated before the
+   To characterize its long-term balancing property, consider              bucket transition instead of recomputing the entire context.
+𝑁 sessions assigned over a sufficiently long period and let
+                                                                           4.3 Queueing-Aware Executor Selection
+𝑐 = |H | be the number of holders. Under a uniform hash,
+the number of sessions assigned to any holder 𝑖, denoted by                After fixing a session’s holder, Vesta selects an executor for
+𝑋𝑖 , follows                                                               each request by jointly considering its predicted completion
+                                                                         time and the additional service demand introduced by its
+                               1               𝑁
+           𝑋𝑖 ∼ Binomial 𝑁 , ,         E[𝑋𝑖 ] = .        (11)              placement. This distinction is essential. Routing a request
+                               𝑐                𝑐                          away from a busy holder can reduce its immediate queueing
+Moreover, for any 0 < 𝜖 ≤ 1, a Chernoff bound [18] gives                   delay, but it may also require extra KV-cache movement and
+             
+                   𝑁      𝑁
+                                      2 
+                                         𝜖 𝑁                               prefill work. The latter increases cluster utilization and, as
+          Pr 𝑋𝑖 −      ≥𝜖      ≤ 2 exp −      .       (12)                 Equations (4) and (8) show, can sharply increase queueing
+                    𝑐      𝑐              3𝑐
+                                                                           delay as the system approaches saturation.
+Thus, as the number of assigned sessions grows, each holder’s                 For a request with 𝑁 prompt tokens, let 𝐺𝑖 denote the
+session count concentrates around 𝑁 /𝑐. This long-term guar-               longest reusable prefix already resident in candidate execu-
+antee concerns session count, not instantaneous request load,              tor 𝑖’s HBM, and let 𝐻 denote the longest reusable prefix
+which is handled separately by executor selection.                         available anywhere in the cluster’s L2 cache, located through
+   Hash-based assignment also eliminates the need for a                    the KV cache indexer. Once the holder has served a turn
+centralized session-to-holder mapping: given a session ID                  of the session, the write-back protocol makes its copy the
+and a consistent ordered holder set, any scheduler can inde-               longest, so 𝐻 resides at ℎ(𝑠). Two cases depart from this. On
+pendently compute ℎ(𝑠). This stateless property simplifies                 a session’s first turn the holder has cached nothing for it, so
+scheduler recovery and supports decentralized routing, fa-                 𝐻 is at best a prefix shared across sessions, such as a common
+cilitating large-scale deployment.                                         system prompt, which some other instance may hold; the ex-
+   Cross-Bucket KV Cache Migration. Agentic sessions                       ecutor’s own HBM may likewise already hold such a prefix,
+lengthen monotonically across turns as model responses and                 making 𝐺𝑖 the larger of the two. The holder may also have
+tool outputs are appended to the context. Consequently, a                  evicted part of the session’s KV cache. Vesta therefore takes
+session may move to a larger size-homogeneous bucket over                  the longer of the two as the prefix that executor 𝑖 reuses:
+time, e.g., from a 64K-token bucket to a 256K-token bucket.                             𝑅𝑖 = max{𝐺𝑖 , 𝐻 },        𝐷𝑖 = 𝑅𝑖 − 𝐺𝑖 ,          (13)
+When a request is new to its target bucket, Vesta queries the
+session’s bucket-level metadata. If the session has a holder in            where 𝐷𝑖 ≥ 0 is the number of KV-cache tokens that must
+a smaller bucket, Vesta identifies the holder with the longest             be loaded into 𝑖’s HBM. Pulling from an instance other than
+available KV cache prefix and uses it as the migration source.             ℎ(𝑠) does not affect ownership: the executor writes back
+   Vesta also assigns the session a holder in the target bucket            whatever portion of the context the holder does not already
+through session hashing. To avoid cold-starting the target                 hold, so ℎ(𝑠) again covers the session in full and remains
+bucket, Vesta transfers the reusable prefix cache from the                 its single accumulation point. Vesta estimates the service
+                                                                       7
+                                                                                                                                   Zou et al.
+
+
+demand of placing the request at 𝑖 as                                         By avoiding additional KV-cache transfer work, these place-
+                 𝑆𝑖 = 𝑇prefill (𝑅𝑖 , 𝑁 − 𝑅𝑖 ) + 𝛼𝑖 𝐷𝑖 .           (14)        ments limit the incremental service demand and help prevent
+                                                                              further increases in 𝜌.
+Here, 𝑇prefill (𝑅𝑖 , 𝑁 − 𝑅𝑖 ) is an offline-calibrated prefill-latency           Vesta more closely approaches the capacity pooling of an
+model for a request with 𝑅𝑖 cached and 𝑁 − 𝑅𝑖 uncached                        M/M/𝑐 queue than SMetric. SMetric preserves cache affinity
+tokens, and 𝛼𝑖 is the per-token cost of loading KV cache into                 until the holder becomes overloaded, so requests can remain
+𝑖’s HBM, which is lower when 𝑖 reads from its own host                        queued at a busy holder while other executors have capac-
+memory than when it fetches from another instance over                        ity. In contrast, Vesta evaluates every executor for every
+the network. Thus, 𝑆𝑖 captures both the computation saved                     request: the backlog term 𝐵𝑖 exposes idle capacity beyond
+by KV cache reuse and the transfer work required to make a                    the holder, while the congestion-priced service term triggers
+reusable prefix available at the executor.                                    execution migration only when its queueing benefit justifies
+   Let 𝐵𝑖 be the predicted unfinished prefill work at executor 𝑖.             the additional KV-cache transfer demand. Vesta can there-
+Let 𝑆 min denote the minimum service cost across candidates.                  fore exploit capacity-pooling opportunities before a holder
+The end-to-end procedure is summarized in Algorithm 1.                        becomes overloaded without blindly increasing 𝜌, bringing
+Vesta selects the executor that minimizes a congestion-priced                 its queueing behavior closer to the pooled M/M/𝑐 model.
+completion-time objective:
+                𝑒 ∗ = arg min 𝐵𝑖 + 𝑆𝑖
+                                 
+                            𝑖∈E
+                                                                  (15)
+                                   + 𝜋 (𝜌) 𝑆𝑖 − 𝑆 min .
+Here, 𝐵𝑖 + 𝑆𝑖 estimates the request’s completion time at                      5     Evaluation
+𝑖. Minimizing this term alone is insufficient: it optimizes                   5.1   Experimental Setup
+the current request but ignores the queueing externality
+of placing extra service demand on a shared cluster. In an                    Implementation. Our cluster comprises 12 GPU servers
+M/M/1 queue, for example, the sensitivity of mean queueing                    totally, each equipped with 8 NVIDIA H20 GPUs (96 GB
+delay to utilization is                                                       HBM each), 96 CPU cores, and 1,024 GB of DRAM. The
+                                                                              servers are interconnected via 200 Gb/s RDMA NICs. The in-
+                       𝜕𝑊𝑞        1                                           stances in the cluster are running the same vLLM engine [28].
+                           =             ,             (16)
+                        𝜕𝜌   𝜇 (1 − 𝜌) 2                                      Dynamo [19] serves as the KV cache indexer, tracking the
+which diverges as 𝜌 → 1. The same convexity arises in                         locations of KV cache blocks across instances to support
+M/M/𝑐: an incremental increase in service demand has little                   cache lookup and prefill latency estimation. Empirically, we
+system-wide effect at low utilization, but delays many sub-                   set the congestion-price exponent 𝛾 = 0.5 and cap 𝜋max = 2
+sequent requests when the cluster is congested. The final                     for Vesta in all experiments.
+term in Equation (15) prices this externality. It penalizes only              Models. We evaluate Qwen2.5-7B-Instruct-1M [32] and Hy3-
+𝑆𝑖 − 𝑆 min , i.e., the service demand that placing the request                FP8 [26], two models at different scales that both support
+at 𝑖 adds over the least-demanding candidate, while leaving                   long contexts. Each Qwen2.5-7B-Instruct-1M instance uses
+the unavoidable cost 𝑆 min unpriced.                                          one GPU, whereas each Hy3-FP8 instance uses eight GPUs.
+   Vesta uses a bounded, queueing-theory-inspired surrogate                   Real-World Agentic Workloads. We collect Trace Agent,
+for this price. It is derived from the cluster-level forward-                 a one-hour trace of peak-time real-world agentic workloads
+time utilization 𝜌 and the M/M/𝑐 waiting probability in Equa-                 (36K requests in total, mean input length: 83K, P90 input
+tion (7):                                                                     length: 133K), from an online serving system. In all exper-
+                                               𝛾                           iments, we replay the trace according to its original times-
+                                   𝜌  (𝑐 )
+              𝜋 (𝜌) = min 𝜋max,        𝑃 (𝜌)         .       (17)             tamps to preserve the observed request-arrival pattern, while
+                                 1 − 𝜌 wait
+                                                                              serializing requests within each session to prevent concur-
+The factor 𝜌/(1−𝜌) captures the rapidly increasing marginal                   rent processing of dependent turns. Following prior work [29,
+                                        (𝑐 )
+queueing cost near saturation, while 𝑃wait   (𝜌) suppresses the               36], we force each evaluated model to generate exactly the
+price when an arriving request is unlikely to wait in the                     number of tokens recorded in the trace.
+pooled cluster. 𝛾 controls how sharply this waiting prob-                     Baselines. We compare Vesta with the state-of-the-art LLM
+ability affects the price, and 𝜋max bounds the influence of                   scheduling strategies including LMetric [36] and SMetric [29].
+measurement and modeling error. Thus, at low cluster uti-                     LMetric uses the product of the number of uncached to-
+lization, 𝜋 (𝜌) is near zero and Vesta can migrate requests                   kens and batch size as its scheduling score. SMetric adopts a
+aggressively to recover idle capacity from other executors.                   session-centric policy that load-balances first-turn requests
+As utilization and queue pressure rise, the price increasingly                and routes follow-up requests to the same instance for cache
+favors placements with smaller 𝑆𝑖 , such as the holder itself                 affinity, unless that instance is overloaded or the session’s
+or other instances with relatively long KV cache prefixes.                    KV cache has been evicted.
+                                                                          8
+Vesta: Queueing-Aware LLM Scheduling for Real-World Workloads
+
+
+                                             LMetric       SMetric                         Vesta                                                                                  LMetric       SMetric                                    Vesta
+
+
+
+
+                                                                                                                                                                                                    KV cache hit rate (%)
+                        6                                                             60                                 53.4                                                                                                      100
+
+
+
+
+                                                                                                                                         Mean latency (s)
+                                                                                                                                                            40                                                                                               83.09     83.73
+
+
+
+
+     Mean latency (s)
+                                                                                                            46.9
+
+
+
+
+                                                               TPS (tokens/s)
+                                                                                      45      38.2                                                          30                                                                      75
+                        4                                                                                                                                    4
+                                                                                                                                                             3                                                                      50        36.54
+                                                                                      30
+                                                                                                                                                             2
+                        2                                                                                                                                                                                                           25
+                                                                                      15                                                                     1
+                                                                                                                                                             0                                                                       0
+                        0                                                              0                                                                                TTFT       Queueing                                                  LMetric     SMetric       Vesta
+                                   TTFT       Queueing                                      LMetric    SMetric           Vesta        (a) Mean TTFT and queueing delay.                                                                  (b) KV cache hit rate.
+ (a) Mean TTFT and queueing delay.                                                   (b) Tokens per second (TPS).
+
+
+
+
+                                                                                                                                                                                                             Queueing delay (s)
+                                                                                                                                                                                                                                    75
+                                                                                                                                                            100
+                        45                                                            30                                                                     60                                                                     60
+
+
+                                                                                                                                      TTFT (s)
+
+
+
+                                                               Queueing delay (s)
+                                                                                                                                                             20                                                                     45
+                                                                                                                                                             15
+
+
+  TTFT (s)
+                        30                                                            20                                                                                                                                            30
+                                                                                                                                                             10
+                                                                                                                                                              5                                                                     15
+                        15                                                            10                                                                      0                                                                      0
+                                                                                                                                                                      P50   P90    P95    P99                                                P50       P90       P95    P99
+                         0                                                             0                                                                          (c) TTFT percentiles.                                           (d) Queueing-delay percentiles.
+                                 P50   P90    P95    P99                                     P50      P90          P95     P99
+                             (c) TTFT percentiles.                                  (d) Queueing-delay percentiles.                  Figure 9. Serving performance on Qwen2.5-7B-Instruct-1M
+                                                                                                                                     with 24P8D.
+Figure 8. Serving performance on Qwen2.5-7B-Instruct-1M
+with 32 PD-colocated instances.
+                                                                                                                                     and P95 TTFT by 68.5% and 58.9%, respectively. At P99,
+                                                                                                                                     LMetric is the stronger baseline, despite its higher mean
+5.2                      Serving Performance in PD-Colocated                                                                         TTFT: it reaches 32,713.80 ms versus 40,366.72 ms under
+                         Architecture                                                                                                SMetric. Vesta lowers P99 TTFT to 20,457.44 ms, 37.5% be-
+We evaluate Qwen2.5-7B-Instruct-1M with 32 instances on                                                                              low LMetric and 49.3% below SMetric. Figure 8d shows zero
+Trace Agent, each colocating prefill and decode execution.                                                                           queueing delay for Vesta at all four reported percentiles,
+   Figure 8 compares the serving performance of LMetric,                                                                             whereas P99 queueing reaches 8,065.00 ms under LMetric
+SMetric, and Vesta in the PD-colocated setting. Vesta achieves                                                                       and 28,143.52 ms under SMetric. These zero percentiles do
+both the highest tokens per second (TPS) and the lowest                                                                              not imply that every request avoids queueing, as Vesta’s
+mean TTFT. Figure 8b shows that Vesta reaches 53.4 tokens/s,                                                                         mean queueing delay remains nonzero. Together, the results
+13.9% higher than SMetric (46.9 tokens/s), the stronger base-                                                                        show that Vesta improves TPS while reducing both mean
+line for TPS, and 39.8% higher than LMetric (38.2 tokens/s).                                                                         TTFT and the measured latency tail in this PD-colocated
+This improvement does not come at the cost of a longer                                                                               experiment.
+wait for the first token: Figure 8a shows that Vesta reduces                                                                            Despite its higher TPS and lower mean TTFT, SMetric
+mean TTFT to 1,685.63 ms, compared with 3,993.89 ms under                                                                            has 23.4% higher P99 TTFT and 3.49× the P99 queueing de-
+SMetric (57.8% lower) and 5,568.87 ms under LMetric (69.7%                                                                           lay of LMetric. This reversal highlights that improvements
+lower).                                                                                                                              in throughput and mean latency do not necessarily trans-
+   Figure 8a also reports the queueing delay, which accounts                                                                         late into better tail performance. This observation aligns
+for much of this TTFT gap. Although SMetric has lower                                                                                with Vesta’s motivation to jointly model KV cache transfer
+mean TTFT than LMetric, its mean queueing delay is higher:                                                                           costs and their queueing externality: the additional service
+1,463.64 versus 296.04 ms. Vesta lowers this delay to 63.91 ms,                                                                      demand induced by migration can amplify waiting near sat-
+a reduction of 95.6% relative to SMetric and 78.4% relative                                                                          uration, even when migration benefits the current request.
+to LMetric. Consequently, the fraction of mean TTFT spent
+waiting falls from 36.6% under SMetric to 3.8% under Vesta. It                                                                       5.3                      Serving Performance in PD-Disaggregated
+is consistent with Vesta’s queueing-aware executor selection:                                                                                                 Architecture
+rather than preserving affinity until an overload condition                                                                          Qwen2.5-7B-Instruct-1M. We first evaluate Qwen2.5-7B-
+triggers migration, Vesta weighs each candidate’s backlog                                                                            Instruct-1M on a 24P8D deployment with 2552 sessions (33K
+against its service cost for every request. Its congestion-                                                                          requests) sampled from Trace Agent.
+priced objective in Equation (15) is designed to exploit capac-                                                                        Figure 9 compares the serving performance of LMetric,
+ity beyond a busy holder while accounting for the additional                                                                         SMetric, and Vesta in the 24P8D PD-disaggregated setting.
+service demand of migration.                                                                                                         Vesta achieves the lowest mean TTFT and queueing delay
+   The latency percentiles further distinguish the schedulers.                                                                       among the three schedulers. Its mean TTFT is 2,778.05 ms,
+Figure 8c shows that Vesta has the lowest TTFT at every re-                                                                          18.1% lower than SMetric (3,391.52 ms), the stronger baseline,
+ported percentile. Relative to SMetric, Vesta reduces P90                                                                            and 93.2% lower than LMetric (41,040.53 ms).
+                                                                                                                                 9
+                                                                                                                                                                                                                                                               Zou et al.
+
+
+                                                                                                                  LMetric          SMetric                              Vesta
+                                                                    6                                             100
+
+
+
+ TTFT (s)                                                                          TTFT (s)                                                                                              TTFT (s)
+                                                                                                                                                                         20                                             100
+
+
+
+                                                                        TTFT (s)                                                                                              TTFT (s)                                                                                                     TTFT (s)
+                                 30                                 5                                                                                                                                                                                                    50
+                                 10                                 4                                              30                                                    15                                              50                                              40
+                                                                    3                                              10                                                    10                                                                                              30
+                                   3                                2                                               3                                                    5                                               20                                              20
+                                   1                                1
+                                 0.5                                0                                               1                                                    0                                               10                                              10
+                                       15 18 21 24 27 30 33 36                                                          15 18 21 24 27 30 33 36                                                                                15 18 21 24 27 30 33 36
+                                            Requests (×103 )                                                                 Requests (×103 )                                                                                         Requests (×103 )
+
+                                            (a) Mean TTFT.                                                                   (b) P90 TTFT.                                                                                            (c) P99 TTFT.
+
+
+
+
+            Mean queueing (ms)                                                                P90 queueing (ms)                                                                                     P99 queueing (ms)
+                                                                                                                   100,000                                                                                               100,000
+                                   10,000                                                                           10,000                                                                                                10,000
+                                    1,000                                                                            1,000                                                                                                 1,000
+                                                                                                                       100                                                                                                   100
+                                      100                                                                               10                                                                                                    10
+                                       10                                                                                0                                                                                                     0
+                                            15 18 21 24 27 30 33 36                                                          15 18 21 24 27 30 33 36                                                                                  15 18 21 24 27 30 33 36
+                                                 Requests (×103 )                                                                Requests (×103 )                                                                                           Requests (×103 )
+
+                                       (d) Mean queueing delay.                                                         (e) P90 queueing delay.                                                                                (f) P99 queueing delay.
+
+Figure 10. Latency under varying workload sizes on Qwen2.5-7B-Instruct-1M with 24 prefill and 8 decode vLLM instances
+(24P8D). (a)–(c) show TTFT and (d)–(f) the corresponding queueing delay; queueing uses log10 (1 + 𝑞) to retain zero values.
+In (a)–(c), LMetric is substantially slower than the other methods at every load and is therefore shown against the orange
+logarithmic left axis; SMetric and Vesta use the right linear axis.
+
+   More importantly, Vesta lowers queueing delay while pre-                                                                                                              Vesta                                                              Smetric
+                                                                                                                                                           1                                                                   1                                     300k
+serving KV cache reuse. Figure 9a shows that mean queueing
+
+
+                                                                                                                                       P instance (rank)
+                                                                                                                                                           5                                                                   5
+
+
+
+                                                                                                                                                                                                                                                                              token load
+delay falls from 651.20 ms under SMetric to 268.14 ms under                                                                                                9                                                                   9
+                                                                                                                                                           13                                                                  13
+Vesta (58.8%), reducing its share of mean TTFT from 19.2%                                                                                                  17                                                                  17
+to 9.7%. Meanwhile, Figure 9b shows that their KV cache                                                                                                    21                                                                  21
+                                                                                                                                                           24                                                                  24                                    0
+                                                                                                                                                             0%   20%   40%   60%        80%                            100%     0%   20%   40%   60%   80%   100%
+hit rates remain comparable: 83.73% for Vesta versus 83.09%                                                                                                             Time (%)                                                            Time (%)
+for SMetric. Relative to LMetric, Vesta improves both met-
+rics: its hit rate increases from 36.54% to 83.73%, while mean
+queueing delay decreases from 29,369.56 to 268.14 ms (99.1%).                                                                          Figure 11. Prefill token load on Qwen2.5-7B-Instruct-1M
+Hence, the improvement over SMetric is accompanied by                                                                                  (24P8D). Each cell reports the time-weighted mean inflight
+substantially less waiting, rather than a large increase in                                                                            input tokens; instances are ranked by peak load.
+cache hit rate.
+   These results are consistent with Vesta’s holder–executor
+separation: it uses capacity beyond a busy holder while pre-                                                                              Vesta weakens the load hotspots that SMetric exhibits
+serving cache reuse through write-back. The benefit extends                                                                            during the high-load period. The maximum instance-bin
+to the tail: relative to SMetric, Vesta reduces P90, P95, and                                                                          load falls from 287.3k to 176.4k tokens (38.6%), and the P99
+P99 TTFT by 20.5%, 11.6%, and 15.6%, respectively, while                                                                               load across observed instance-bin cells falls from 189.7k to
+lowering P99 queueing delay by 54.5% (from 16,252.34 to                                                                                131.9k tokens (30.5%). These are load statistics, not latency
+7,397.11 ms).                                                                                                                          percentiles. On the 44 corresponding bins with complete
+Prefill load balance. Figure 11 examines how the lower la-                                                                             observations for both policies, the mean max-to-mean ratio
+tency relates to load distribution across prefill instances. We                                                                        decreases from 3.045× to 2.987× (1.9%). Thus, the reduction
+count a request’s input tokens from its logged P Process event                                                                         in absolute hotspot intensity is more pronounced than the
+until completion or cancellation, then take a time-weighted                                                                            improvement in relative balance. Together with the compa-
+mean within each bin. Following the max-to-mean compari-                                                                               rable cache hit rates, these profiles are consistent with Vesta
+son used by SMetric, we divide the maximum instance load                                                                               using capacity beyond a busy holder without abandoning
+by the mean instance load in each bin and average these                                                                                cache reuse.
+ratios over fully observed bins with positive total load. A                                                                            Performance under varying load. We evaluate the three
+ratio closer to one indicates more even load distribution.                                                                             schedulers on Qwen2.5-7B-Instruct-1M in the 24P8D deploy-
+                                                                                                                                       ment at eight workload sizes from 15k to 36k requests from
+                                                                                                                                  10
+Vesta: Queueing-Aware LLM Scheduling for Real-World Workloads
+
+
+
+
+                                                                                                                                                                                                    TPS (tokens/s)                                   TPS (tokens/s)
+                                                                   LMetric             SMetric                                                Vesta                                                                            19.6          19.4                                67.2           67.2
+                                                                                                                                                                                                                     24                                               80
+                                                                                                                                                                                                                     18                                               60
+
+
+
+
+                                                                                            KV cache hit rate (%)
+                                                                                                                                     100                          91.67               91.13                          12                                               40
+
+
+
+
+ Mean latency (s)
+                     65                                                                                                                                                                                               6                                               20
+                     50                                                                                                               75                                                                              0                                                0
+                                                                                                                                                   61.18
+                                                                                                                                                                                                                             SMetric         Vesta                             SMetric      Vesta
+                    1.2                                                                                                               50
+                                                                                                                                                                                                                          (a) Qwen, 24P8D.                                 (b) Hy3-FP8, 6P6D.
+                    0.6                                                                                                               25
+                      0                                                                                                                0                                                           Figure 14. TPS under PD disaggregation: (a) Qwen2.5-7B-
+                                                      TTFT          Queueing                                                                     LMetric      SMetric                 Vesta
+                                                                                                                                                                                                   Instruct-1M, 24P8D; (b) Hy3-FP8, 6P6D.
+   (a) Mean TTFT and queueing delay.                                                                                                        (b) KV cache hit rate.
+
+
+
+
+                                                                                                               Queueing delay (s)
+                    120                                                                                                             120
+                     90                                                                                                              90
+                     60                                                                                                              60
+
+
+      TTFT (s)
+                     20
+                                                                                                                                                                                                   to 147.39 ms, which accounts for 94.9% of the mean TTFT
+                     15                                                                                                               8                                                            reduction. The improvement grows toward the tail: median
+                     10
+                      5
+                                                                                                                                      4                                                            TTFT is unchanged at 0.40 s, while P90, P95, and P99 TTFT
+                      0                                                                                                               0                                                            fall by 7.5%, 16.2%, and 29.0%. This mirrors where the two
+                                                P50      P90       P95      P99                                                                  P50       P90        P95              P99
+                                                                                                                                                                                                   systems queue at all: neither waits at P50 or P90, and the gap
+                          (c) TTFT percentiles.                                                                                     (d) Queueing-delay percentiles.
+                                                                                                                                                                                                   widens from 1.10 s at P95 to 6.38 s at P99.
+                                                                                                                                                                                                   Prefill load balance. Figure 13 compares the prefill token
+ Figure 12. Serving performance on Hy3-FP8 with 6P6D.
+                                                                                                                                                                                                   load of SMetric and Vesta on Hy3-FP8. Vesta again weakens
+                                                                                                                                                                                                   SMetric’s hotspots, lowering the maximum instance-bin load
+                                                               Vesta                                                                  SMetric                                                      from 190.0k to 140.1k tokens (26.3%). Over all 12 fully ob-
+                                                                                                                                                                  200k
+                                                1                                      1
+
+
+
+
+                            P instance (rank)
+                                                2                                      2                                                                                                           served bins, the mean max-to-mean ratio falls from 1.521×
+                                                                                                                                                                         token load
+                                                3                                      3
+                                                4                                      4                                                                                                           to 1.289× (15.2%). Unlike on Qwen, where Vesta mainly re-
+                                                5                                      5
+                                                6
+                                                0%     20%   40%    60%   80%   100%
+                                                                                       6
+                                                                                       0%       20%                                   40%    60%   80%     100%
+                                                                                                                                                                  0                                duces absolute hotspot intensity, here it also balances load
+                                                               Time (%)                                                               Time (%)
+                                                                                                                                                                                                   markedly more evenly across the six prefill instances.
+                                                                                                                                                                                                   TPS. Figure 14 shows that Vesta retains essentially the same
+                     Figure 13. Hy3-FP8 prefill token load with 6P6D.                                                                                                                              TPS as SMetric: 19.4 versus 19.6 tokens/s on Qwen and 67.2 to-
+                                                                                                                                                                                                   kens/s on Hy3-FP8. Thus, the TTFT reductions above do not
+                                                                                                                                                                                                   come at the expense of throughput.
+Trace Agent. Figure 10 reports mean, P90, and P99 TTFT and
+queueing delay; its queueing axes use log10 (1 + 𝑞) to retain                                                                                                                                      5.4                Ablation Study
+zero-valued measurements.                                                                                                                                                                             Comparison with Vesta Variants. In this experiment,
+   Vesta achieves the lowest mean TTFT at every load. Its                                                                                                                                          we evaluate the impact of the congestion-priced completion-
+advantage over SMetric is modest at 15k–24k requests (4.4%–                                                                                                                                        time objective and the write-back protocol on the serving per-
+5.1%), but grows to 18.1% and 20.0% at 33k and 36k, respec-                                                                                                                                        formance. We evaluate Qwen2.5-7B-Instruct-1M on a 6P2D
+tively. From 30k to 36k, Vesta’s mean TTFT increases by                                                                                                                                            deployment by replaying 8,030 requests from 453 sessions
+2,640.79 ms, 26.8% less than SMetric’s increase, while its                                                                                                                                         sampled from Trace Agent, emulating peak-period demand
+mean queueing delay increases by 753.64 ms, 47.7% less. At                                                                                                                                         at an average rate of 2.07 requests/s.
+33k and 36k, Vesta also reduces mean queueing by 58.8% and                                                                                                                                            We construct Vesta-C by removing the final, congestion-
+45.8% relative to SMetric.                                                                                                                                                                         pricing term from Equation (15) to isolate the contribution
+   The tail results show the same high-load benefit: at 33k                                                                                                                                        of accounting for the queueing externality. In Vesta-W, a
+and 36k, Vesta reduces P90 TTFT by 20.5% and 21.3% and                                                                                                                                             remote executor offloads the KV cache to its L2 cache when
+P99 TTFT by 15.6% and 10.0%, respectively. Its P90 queue-                                                                                                                                          it fetches the remote cache, and the newly generated KV
+ing remains zero through 36k, whereas SMetric reaches                                                                                                                                              cache is retained and offloaded to local L2 cache rather than
+3,390.00 ms. The advantage is not uniform at every inter-                                                                                                                                          written back to the original holder. Consequently, the remote
+mediate load, but Vesta consistently provides lower mean                                                                                                                                           executor becomes the session’s new holder. Unlike Vesta,
+latency and substantially better tail latency at the highest                                                                                                                                       which determines a stable holder by hashing the session
+offered loads. Furthermore, at a matched mean TTFT, Vesta                                                                                                                                          ID, Vesta-W selects the holder for each request according
+sustains higher prefill throughput than the baselines.                                                                                                                                             to the instance with the longest matched prefix; thus, each
+Hy3-FP8. We next evaluate Hy3-FP8 on a 6P6D deployment                                                                                                                                             migration can change the session’s holder.
+with 644 sessions (11K requests) sampled from Trace Agent.                                                                                                                                            Figure 15 compares the Vesta variants. Compared with
+   Figure 12 confirms the same pattern on Hy3-FP8. Vesta                                                                                                                                           Vesta-C, Vesta reduces mean TTFT by 19.8% (from 2.71 to
+lowers mean TTFT to 1,332.91 ms, 14.5% below SMetric and                                                                                                                                           2.17 s) and mean queueing delay by 46.1% (from 0.91 to 0.49 s),
+its cache hit rate remains close to SMetric’s. The gain again                                                                                                                                      while preserving an essentially identical KV cache hit rate
+comes from queueing: mean queueing delay falls from 362.44                                                                                                                                         (91.90% versus 91.67%). It also reduces P95 and P99 TTFT
+                                                                                                                                                                                              11
+                                                                                                                                                                                                                        Zou et al.
+
+
+                       3             91.90%                   91.67%           2.86 89.58%     100                                                                                      w/ KV migration   w/o KV migration
+
+
+
+
+                                                                                                        KV cache hit rate (%)
+                                                      2.71
+
+
+
+
+                                                                                                                                                            TTFT (s, log scale)
+ Mean TTFT (s)
+                             2.17                                                              75                                                                                 101
+                       2                              66.4%                    79.1%
+                                                                                               50
+                             77.4%
+                                                                                                                                                                                  100
+                       1
+                                                                                               25
+
+                       0                                                                       0                                                                                        P50      P90      P95     P99
+                               Vesta                   Vesta-C                 Vesta-W
+                                                              (a)                                                                                    Figure 16. Impact of cross-bucket migration on TTFT in the
+                                                                                                                                                     256K bucket. Migration substantially reduces tail TTFT.
+                                              Vesta            Vesta-C         Vesta-W
+                                                                                                   30
+
+
+
+
+ TTFT (s, log scale)
+                                                                                                                           Queueing delay (s)
+                                                                                                                                                     the session context from scratch on its first request in the
+                       101                                                                         20                                                256K bucket.
+                                                                                                                                                        Figure 16 shows that cross-bucket migration leaves me-
+                                                                                                   10                                                dian TTFT essentially unchanged (0.267 versus 0.270 s), but
+                       100                                                                                                                           substantially improves tail latency. Relative to recomput-
+                                                                                                   0
+                                                                                                                                                     ing the prefix after a bucket transition, migration reduces
+                               P50               P90                     P95             P99                                                         P90, P95, and P99 TTFT by 12.8%, 35.6%, and 32.6%, respec-
+                                                              (b)                                                                                    tively. These gains show that preserving a session’s reusable
+                                                                                                                                                     KV cache across bucket boundaries avoids costly cold starts
+Figure 15. Latency comparison among Vesta variants. (a)                                                                                              precisely for the long-context requests that dominate tail
+Mean TTFT decomposition and KV cache hit rate; (b) TTFT                                                                                              latency.
+(solid) and queueing-delay (dashed) percentiles.
+                                                                                                                                                     6     Related Work
+                                                                                                                                                     6.1   LLM Scheduling
+by 29.7% and 7.5%, respectively. These improvements show
+                                                                                                                                                     At the cluster level, online schedulers adapt request place-
+that accounting for the queueing externality prevents an
+                                                                                                                                                     ment to changing load. Llumnix performs cross-instance
+executor choice that appears locally attractive from imposing
+                                                                                                                                                     rescheduling through live migration of in-memory request
+disproportionate queueing delay on subsequent requests.
+                                                                                                                                                     state, whereas AdaGen adapts cluster routing and compute
+   Vesta also outperforms Vesta-W, reducing mean TTFT by
+                                                                                                                                                     layouts to workload changes [24, 25]. Recent work combines
+23.9% (from 2.86 to 2.17 s) and mean queueing delay by 17.8%
+                                                                                                                                                     cache-locality and load signals in request placement [35,
+(from 0.60 to 0.49 s). Vesta-W changes a session’s holder
+                                                                                                                                                     36], and SMetric adopts a session-centric policy that load-
+after a migration, causing the same session’s KV cache to be
+                                                                                                                                                     balances the first request of a session before favoring cache
+replicated across L2 caches. These replicas reduce effective
+                                                                                                                                                     affinity for its follow-up requests [29]. Analytical schedulers
+cache capacity and increase cache eviction, lowering the
+                                                                                                                                                     further estimate candidate-instance latency or SLO compli-
+KV cache hit rate by 2.32 percentage points (from 91.90% to
+                                                                                                                                                     ance to guide placement [3, 23, 40]. Vesta likewise reconciles
+89.58%). The resulting loss of reuse increases the fraction of
+                                                                                                                                                     cache reuse with load balance, but from a queueing-theoretic
+TTFT spent in computation from 77.4% to 79.1% and raises
+                                                                                                                                                     perspective: it decouples stable session cache ownership
+mean computation time from 1.68 to 2.26 s. Maintaining a
+                                                                                                                                                     from per-request execution and weighs the queueing benefit
+stable session holder and writing newly generated KV cache
+                                                                                                                                                     of migration against its cache-transfer cost under the current
+back to it is therefore essential for preserving cache capacity
+                                                                                                                                                     cluster load.
+and long-term reuse.
+   Cross-Bucket Scheduling. We evaluate Vesta’s cross-                                                                                               6.2   LLM Inference Optimization
+bucket scheduling by replaying 401 sessions (15.7K requests)                                                                                         Token and KV Cache Compression. Long contexts make
+sampled from Trace Agent on Qwen2.5-7B-Instruct-1M. We                                                                                               attention and KV cache storage the dominant costs of infer-
+deploy a 6P2D cluster for the 32K bucket and an 18P6D clus-                                                                                          ence. Sparse-attention and token-selection methods select
+ter for the 256K bucket. With cross-bucket migration, when                                                                                           a small set of context tokens for each query, reducing the
+a session outgrows the 32K bucket, Vesta transfers its longest                                                                                       attention work during prefill and decode [11, 14, 15, 30]. KV
+reusable prefix from the source-bucket holder to the session’s                                                                                       cache quantization instead stores keys and values at lower
+hashed holder in the 256K bucket. The target holder retains                                                                                          precision, reducing the memory footprint and allowing a
+the transferred prefix and subsequently appends the new KV                                                                                           fixed-capacity cache tier to retain more prefixes [10, 17].
+cache generated in the larger bucket. Without migration, the                                                                                         Model Architecture. Architectural co-design changes the
+target-bucket holder has no inherited prefix and must prefill                                                                                        representation or computation performed by the model itself.
+                                                                                                                                                12
+Vesta: Queueing-Aware LLM Scheduling for Real-World Workloads
+
+
+Linear-attention architectures replace the quadratic softmax-                          Towards 10 million context length llm inference with kv cache quan-
+attention operation with a recurrent or kernelized formula-                            tization. Advances in Neural Information Processing Systems 37 (2024),
+tion whose cost scales linearly with context length [5, 12, 33].                       1270–1303.
+                                                                                  [11] Huiqiang Jiang, Yucheng Li, Chengruidong Zhang, Qianhui Wu, Xu-
+Grouped-query attention reduces the number of distinct                                 fang Luo, Surin Ahn, Zhenhua Han, Amir H Abdi, Dongsheng Li,
+KV heads during decoding [1], while recent long-context                                Chin-Yew Lin, et al. 2024. Minference 1.0: Accelerating pre-filling
+models combine multi-head latent attention with sparse-                                for long-context llms via dynamic sparse attention. Annual Confer-
+attention mechanisms to reduce KV cache size and attention                             ence on Neural Information Processing Systems (NeurIPS) 37 (2024),
+cost [16, 31]. These techniques improve the execution effi-                            52481–52515.
+                                                                                  [12] Angelos Katharopoulos, Apoorv Vyas, Nikolaos Pappas, and François
+ciency of an individual request and are complementary to                               Fleuret. 2020. Transformers are rnns: Fast autoregressive transformers
+Vesta, which instead operates at the cluster level.                                    with linear attention. In International conference on machine learning.
+                                                                                       PMLR, 5156–5165.
+                                                                                  [13] Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin
+7    Conclusion                                                                        Zheng, Cody Hao Yu, Joseph Gonzalez, Hao Zhang, and Ion Stoica.
+We presented Vesta, a scheduler that grounds agentic LLM                               2023. Efficient memory management for large language model serv-
+                                                                                       ing with pagedattention. In ACM Symposium on Operating Systems
+serving in queueing theory. Vesta maintains a stable holder
+                                                                                       Principles (SOSP). 611–626.
+for each session’s KV cache while selecting an executor per                       [14] Xunhao Lai, Jianqiao Lu, Yao Luo, Yiyuan Ma, and Xun Zhou. 2025.
+request, using spare capacity without scattering that cache.                           FlexPrefill: A Context-Aware Sparse Attention Mechanism for Efficient
+Its objective prices the queueing externality of a placement,                          Long-Sequence Inference. In International Conference on Learning
+migrating execution under slack and favoring the least ad-                             Representations (ICLR). 963–989.
+                                                                                  [15] Yuhong Li, Yingbing Huang, Bowen Yang, Bharat Venkitesh, Acyr
+ditional transfer and prefill work as congestion rises. Vesta                          Locatelli, Hanchen Ye, Tianle Cai, Patrick Lewis, and Deming Chen.
+also migrates reusable prefixes across length buckets to avoid                         2024. Snapkv: Llm knows what you are looking for before generation.
+cold starts as sessions lengthen. On production agentic traces,                        Advances in Neural Information Processing Systems 37 (2024), 22947–
+Vesta reduces mean and tail TTFT in both serving architec-                             22970.
+tures while achieving higher or comparable throughput.                            [16] Aixin Liu, Aoxue Mei, Bangcai Lin, Bing Xue, Bingxuan Wang,
+                                                                                       Bingzheng Xu, Bochao Wu, Bowei Zhang, Chaofan Lin, Chen Dong,
+                                                                                       et al. 2025. Deepseek-v3. 2: Pushing the frontier of open large language
+References                                                                             models. arXiv preprint (2025).
+                                                                                  [17] Zirui Liu, Jiayi Yuan, Hongye Jin, Shaochen Zhong, Zhaozhuo Xu,
+ [1] Joshua Ainslie, James Lee-Thorp, Michiel De Jong, Yury Zemlyanskiy,               Vladimir Braverman, Beidi Chen, and Xia Hu. 2024. KIVI: A Tuning-
+     Federico Lebrón, and Sumit Sanghai. 2023. Gqa: Training general-                  Free Asymmetric 2bit Quantization for KV Cache. In International
+     ized multi-query transformer models from multi-head checkpoints.                  Conference on Machine Learning (ICML). 32332–32344.
+     In Proceedings of the 2023 conference on empirical methods in natural        [18] Michael Mitzenmacher and Eli Upfal. 2005. Probability and computing.
+     language processing. 4895–4901.                                                   Cambridge University (2005).
+ [2] Anthropic. 2025. Claude Code. https://claude.com/product/claude-             [19] NVIDIA. 2025. ai-dynamo. https://github.com/ai-dynamo/dynamo.
+     code.                                                                        [20] OpenAI. 2025. Codex. https://openai.com/codex.
+ [3] Siyuan Chen, Zhipeng Jia, Samira Khan, Arvind Krishnamurthy, and             [21] OpenClaw. 2026. OpenClaw. https://openclaw.ai.
+     Phillip B Gibbons. 2025. Slos-serve: Optimized serving of multi-slo          [22] Pratyush Patel, Esha Choukse, Chaojie Zhang, Aashaka Shah, Íñigo
+     llms. arXiv preprint (2025).                                                      Goiri, Saeed Maleki, and Ricardo Bianchini. 2024. Splitwise: Efficient
+ [4] Yihua Cheng, Yuhan Liu, Jiayi Yao, Yuwei An, Xiaokun Chen, Shaoting
+                                                                                       generative llm inference using phase splitting. In IEEE/ACM Interna-
+     Feng, Yuyang Huang, Samuel Shen, Kuntai Du, and Junchen Jiang.                    tional Symposium on Computer Architecture (ISCA). 118–132.
+     2025. LMCache: An Efficient KV Cache Layer for Enterprise-Scale              [23] Ruoyu Qin, Zheming Li, Weiran He, Jialei Cui, Feng Ren, Mingxing
+     LLM Inference. arXiv preprint arXiv:2510.09665 (2025).                            Zhang, Yongwei Wu, Weimin Zheng, and Xinran Xu. 2025. Mooncake:
+ [5] Krzysztof Choromanski, Valerii Likhosherstov, David Dohan, Xingyou                Trading more storage for less computation—a KVCache-centric archi-
+     Song, Andreea Gane, Tamas Sarlos, Peter Hawkins, Jared Davis, Afroz               tecture for serving LLM chatbot. In 23rd USENIX Conference on File
+     Mohiuddin, Lukasz Kaiser, et al. 2020. Rethinking attention with                  and Storage Technologies (FAST 25). 155–170.
+     performers. arXiv preprint arXiv:2009.14794 (2020).                          [24] Sudipta Saha Shubha, Ayush Goel, Diman Zad Tootaghaj, Khaled Diab,
+ [6] Bin Gao, Zhuomin He, Puru Sharma, Qingxuan Kang, Djordje Jevdjic,                 Hardik Soni, KK Ramakrishnan, Puneet Sharma, and Haiying Shen.
+     Junbo Deng, Xingkun Yang, Zhou Yu, and Pengfei Zuo. 2024. Cost-                   2026. AdaGen: Workload-Adaptive Cluster Scheduler for Latency-
+     Efficient large language model serving for multi-turn conversations               Optimal LLM Inference Serving. In Proceedings of the 21st European
+     with CachedAttention. In Proceedings of the 2024 USENIX Conference                Conference on Computer Systems. 1111–1127.
+     on Usenix Annual Technical Conference. 111–126.                              [25] Biao Sun, Ziming Huang, Hanyu Zhao, Wencong Xiao, Xinyi Zhang,
+ [7] In Gim, Guojun Chen, Seung-seob Lee, Nikhil Sarda, Anurag Khan-                   Yong Li, and Wei Lin. 2024. Llumnix: Dynamic scheduling for large
+     delwal, and Lin Zhong. 2024. Prompt cache: Modular attention reuse                language model serving. In USENIX Symposium on Operating Systems
+     for low-latency inference. Machine Learning and Systems (MLSys) 6                 Design and Implementation (OSDI). 173–191.
+     (2024), 325–338.                                                             [26] Tencent. 2026. Hy3. https://github.com/Tencent-Hunyuan/Hy3.
+ [8] Donald Gross. 2008. Fundamentals of queueing theory. John wiley &            [27] Tencent. 2026. WorkBuddy. https://www.workbuddy.ai.
+     sons.                                                                        [28] vLLM. 2026. vLLM v0.24.0 Release. https://github.com/vllm-project/
+ [9] Mor Harchol-Balter. 2013. Performance modeling and design of com-                 vllm/releases/tag/v0.24.0.
+     puter systems: queueing theory in action. Cambridge University Press.        [29] Jiahao Wang, Kaizhan Lin, Kaixi Zhang, Jinbo Han, Xingda Wei, Sijie
+[10] Coleman Hooper, Sehoon Kim, Hiva Mohammadzadeh, Michael W Ma-                     Shen, Chenguang Fang, Wenyuan Yu, Rong Chen, and Haibo Chen.
+     honey, Yakun S Shao, Kurt Keutzer, and Amir Gholami. 2024. Kvquant:
+                                                                             13
+                                                                                                                                                                                                                                                                         Zou et al.
+
+
+                                                                                                                         2026. SMetric: Rethink LLM Scheduling for Serving Agents with                      Learning Representations (ICLR).
+                                                                                                                         Balanced Session-centric Scheduling. arXiv preprint (2026).                   [36] Dingyan Zhang, Jinbo Han, Kaixi Zhang, Xingda Wei, Sijie Shen,
+                                                                                                                    [30] Guangxuan Xiao, Yuandong Tian, Beidi Chen, Song Han, and Mike                      Chenguang Fang, Wenyuan Yu, Jingren Zhou, and Rong Chen. 2026.
+                                                                                                                         Lewis. 2024. Efficient streaming language models with attention sinks.             Simple Is Better: Multiplication May Be All You Need for LLM Request
+                                                                                                                         In International Conference on Learning Representations, Vol. 2024.                Scheduling. In USENIX Symposium on Operating Systems Design and
+                                                                                                                         21875–21895.                                                                       Implementation (OSDI). 55–73.
+                                                                                                                    [31] Anyi Xu, Bangcai Lin, Bing Xue, Bingxuan Wang, Bingzheng Xu,                  [37] Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue Sun, Jeff
+                                                                                                                         Bochao Wu, Bowei Zhang, Chaofan Lin, Chen Dong, Chenchen Ling,                     Huang, Cody H Yu, Shiyi Cao, Christos Kozyrakis, Ion Stoica, Joseph E
+                                                                                                                         et al. 2026. Deepseek-v4: Towards highly efficient million-token con-              Gonzalez, et al. 2024. Sglang: Efficient execution of structured lan-
+                                                                                                                         text intelligence. arXiv preprint (2026).                                          guage model programs. Annual Conference on Neural Information
+                                                                                                                    [32] An Yang, Bowen Yu, Chengyuan Li, Dayiheng Liu, Fei Huang, Haoyan                   Processing Systems (NeurIPS) 37 (2024), 62557–62583.
+                                                                                                                         Huang, Jiandong Jiang, Jianhong Tu, Jianwei Zhang, Jingren Zhou,              [38] Wanyi Zheng, Minxian Xu, Shengye Song, and Kejiang Ye. 2025. Buck-
+                                                                                                                         Junyang Lin, Kai Dang, Kexin Yang, Le Yu, Mei Li, Minmin Sun, Qin                  etServe: Bucket-Based Dynamic Batching for Smart and Efficient LLM
+                                                                                                                         Zhu, Rui Men, Tao He, Weijia Xu, Wenbiao Yin, Wenyuan Yu, Xi-                      Inference Serving. In 2025 IEEE International Conferences on Internet of
+                                                                                                                         afei Qiu, Xingzhang Ren, Xinlong Yang, Yong Li, Zhiying Xu, and                    Things (iThings) IEEE Green Computing & Communications (GreenCom)
+                                                                                                                         Zipeng Zhang. 2025. Qwen2.5-1M Technical Report. arXiv preprint                    IEEE Cyber, Physical & Social Computing (CPSCom) and IEEE Smart
+                                                                                                                         arXiv:2501.15383 (2025).                                                           Data (SmartData) and IEEE Congress on Cybermatics (Cybermatics).
+                                                                                                                    [33] Songlin Yang, Bailin Wang, Yikang Shen, Rameswar Panda, and Yoon                   IEEE, 103–111.
+                                                                                                                         Kim. 2023. Gated linear attention transformers with hardware-efficient        [39] Yinmin Zhong, Shengyu Liu, Junda Chen, Jianbo Hu, Yibo Zhu, Xu-
+                                                                                                                         training. arXiv preprint arXiv:2312.06635 (2023).                                  anzhe Liu, Xin Jin, and Hao Zhang. 2024. DistServe: Disaggregating
+                                                                                                                    [34] Gyeong-In Yu, Joo Seong Jeong, Geon-Woo Kim, Soojeong Kim, and                     prefill and decoding for goodput-optimized large language model
+                                                                                                                         Byung-Gon Chun. 2022. Orca: A Distributed Serving System for                       serving. In USENIX Symposium on Operating Systems Design and Im-
+                                                                                                                         Transformer-Based Generative Models. In USENIX Symposium on Op-                    plementation (OSDI). 193–210.
+                                                                                                                         erating Systems Design and Implementation (OSDI).                             [40] Kan Zhu, Haiyang Shi, Le Xu, Jiaxin Shan, Arvind Krishnamurthy,
+                                                                                                                    [35] Ying Yuan, Pengfei Zuo, Bo Wang, Zhangyu Chen, Zhipeng Tan, and                    Baris Kasikci, and Liguang Xie. 2025. Polyserve: Efficient multi-slo
+                                                                                                                         Zhou Yu. 2026. DualMap: Enabling Both Cache Affinity and Load                      serving at scale. arXiv preprint (2025).
+                                                                                                                         Balancing for Distributed LLM Serving. In International Conference on
+
+
+
+
+                                                                                                                                                                                                  14
+
+
+
+
+WMK{WM1|3af597b5ef6dc0891985afde882133b8cc75a26aa64e89d9a6eb9f1575c5c96d|TX|14|20261002T021526Z|8925c485f48f6f62}
+

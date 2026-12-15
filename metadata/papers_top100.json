@@ -1,0 +1,376 @@
+{
+  "generated_at": "2026-12-06T02:25:36.015833",
+  "count": 11,
+  "total_candidates": 11,
+  "included_candidates": 11,
+  "top": [
+    {
+      "source": "arxiv",
+      "id": "2609.23085v1",
+      "id_url": "http://arxiv.org/abs/2609.23085v1",
+      "title": "Measured Joules, Learned Routes: Learning to Route for Energy-Efficient LLM Serving",
+      "abstract": "Large language models (LLMs) and agentic AI systems are creating rapidly growing inference energy demands as model sizes grow and reasoning trajectories extend. While in practice, many queries do not require the capabilities of the largest available model, and routinely directing such queries to a high-capability model can introduce unnecessary, considerable computation and energy consumption. In this paper, we investigate whether adaptive routing across a heterogeneous pool of LLMs can reduce this energy burden without substantially compromising task performance. We design a language-model-based router that reads in each query and selects an answer model from a fixed candidate pool. The candidate models are first profiled through an offline tournament that records their correctness, latency, power, and GPU energy for each query. Using these measurements, the router is trained through supervised fine-tuning followed by group relative policy optimization (GRPO) with the tailored paradigms. Results demonstrate that learned routing can selectively allocate expensive model capacity based on query context and improve the accuracy-energy tradeoff in multi-LLM serving. Across seven benchmark tasks, we also observe a sharp accuracy-energy phase transition among routers, providing practical insights into improving energy efficiency while maintaining LLM performance.",
+      "published": "2026-09-19T15:44:09Z",
+      "updated": "2026-09-19T15:44:09Z",
+      "authors": [
+        "Muhammad Abdur Rab Siddiqui",
+        "Daniela Rojas",
+        "Chen Yang",
+        "Wenqi Cui",
+        "Yuanyuan Shi",
+        "Yize Chen"
+      ],
+      "categories": [
+        "cs.PF",
+        "cs.DC",
+        "cs.LG",
+        "eess.SY"
+      ],
+      "pdf_url": "https://arxiv.org/pdf/2609.23085v1",
+      "query": "all:\"energy efficient LLM serving\"",
+      "queries": [
+        "all:\"energy efficient LLM serving\""
+      ],
+      "score_R": 20,
+      "t_core": 3,
+      "t_support": 2,
+      "a_terms": 7,
+      "n_terms": 0,
+      "has_llm_inference_serving": true,
+      "has_energy_power": true,
+      "include": true
+    },
+    {
+      "source": "arxiv",
+      "id": "2603.17280v2",
+      "id_url": "http://arxiv.org/abs/2603.17280v2",
+      "title": "The 1/W Law: An Analytical Study of Context-Length Routing Topology and GPU Generation Gains for LLM Inference Energy Efficiency",
+      "abstract": "How many tokens can a GPU inference cluster deliver per watt? Across deployments of identical hardware, the answer varies by 40x -- not because of software inefficiency, but because of the serving context window. We derive the 1/W law: tokens per watt halves every time the context window doubles. A larger context window shrinks the KV-cache concurrency limit while leaving GPU power draw roughly unchanged. At 64K context, an H100 holds 16 sequences in flight (tok/W = 1.5); at 4K context, the same H100 holds 256 sequences (tok/W = 17.6).\n  Routing topology -- which determines the effective context window each GPU services -- is a more powerful energy lever than buying newer hardware. Working from published H100 power measurements, a calibrated logistic power model, and a roofline throughput model, we derive these results analytically using the inference-fleet-sim framework; no new hardware experiments were conducted. Two-pool context-length routing (FleetOpt) delivers roughly 2.5x better tok/W over a homogeneous fleet, while upgrading from H100 to B200 delivers roughly 1.7x. The gains are independent: combining FleetOpt with B200 yields 4.25x over the H100 homogeneous baseline. B200/H200 numbers are analytical projections (+-20% uncertainty); H100 results are calibrated to published measurements.\n  For MoE models, active-parameter weight streaming adds a third lever. Qwen3-235B-A22B (22B active) reaches roughly 37.8 tok/W at 8K context on H100 -- 5.1x better than Llama-3.1-70B -- because decode time scales with activated weights, not total parameters. MoE dispatch overhead is excluded, so this is an upper bound.",
+      "published": "2026-03-18T02:15:40Z",
+      "updated": "2026-04-27T16:35:18Z",
+      "authors": [
+        "Huamin Chen",
+        "Xunzhuo Liu",
+        "Yuhan Liu",
+        "Junchen Jiang",
+        "Bowei He",
+        "Xue Liu"
+      ],
+      "categories": [
+        "cs.DC"
+      ],
+      "pdf_url": "https://arxiv.org/pdf/2603.17280v2",
+      "query": "all:\"LLM inference energy\" AND all:\"serving\"",
+      "queries": [
+        "all:\"LLM inference energy\" AND all:\"serving\""
+      ],
+      "score_R": 20,
+      "t_core": 3,
+      "t_support": 2,
+      "a_terms": 7,
+      "n_terms": 0,
+      "has_llm_inference_serving": true,
+      "has_energy_power": true,
+      "include": true
+    },
+    {
+      "source": "arxiv",
+      "id": "2601.22362v1",
+      "id_url": "http://arxiv.org/abs/2601.22362v1",
+      "title": "Understanding Efficiency: Quantization, Batching, and Serving Strategies in LLM Energy Use",
+      "abstract": "Large Language Models (LLMs) are increasingly deployed in production, contributing towards shifting the burden in terms of computational resources and energy demands from training to inference. While prior work has examined the energy cost of inference per prompt or per token, we highlight how \\emph{system-level design choices} - such as numerical precision, batching strategy, and request scheduling - can lead to orders-of-magnitude differences in energy consumption for the same model. We perform a detailed empirical study of LLM inference energy and latency on NVIDIA H100 GPUs, analyzing the impact of quantization, batch size, and serving configuration (e.g., with Hugging Face's Text Generation Inference server). Our results reveal that lower-precision formats only yield energy gains in compute-bound regimes; that batching improves energy efficiency, especially in memory-bound phases like decoding; and that structured request timing (arrival shaping) can reduce per-request energy by up to 100 times. We argue that sustainable LLM deployment depends not only on model internals, but also on the orchestration of the serving stack. Our findings motivate phase-aware energy profiling and system-level optimizations for greener AI services.",
+      "published": "2026-01-29T22:16:25Z",
+      "updated": "2026-01-29T22:16:25Z",
+      "authors": [
+        "Julien Delavande",
+        "Regis Pierrard",
+        "Sasha Luccioni"
+      ],
+      "categories": [
+        "cs.LG"
+      ],
+      "pdf_url": "https://arxiv.org/pdf/2601.22362v1",
+      "query": "all:\"LLM inference energy\" AND all:\"serving\"",
+      "queries": [
+        "all:\"LLM inference energy\" AND all:\"serving\""
+      ],
+      "score_R": 19,
+      "t_core": 3,
+      "t_support": 1,
+      "a_terms": 8,
+      "n_terms": 0,
+      "has_llm_inference_serving": true,
+      "has_energy_power": true,
+      "include": true
+    },
+    {
+      "source": "arxiv",
+      "id": "2508.16449v1",
+      "id_url": "http://arxiv.org/abs/2508.16449v1",
+      "title": "GreenLLM: SLO-Aware Dynamic Frequency Scaling for Energy-Efficient LLM Serving",
+      "abstract": "Large Language Models (LLMs) are becoming the backbone of modern cloud services, yet their inference costs are dominated by GPU energy. Unlike traditional GPU workloads, LLM inference has two stages with different characteristics: the prefill phase, which is latency sensitive and scales quadratically with prompt length, and the decode phase, which progresses token by token with unpredictable length. Current GPU power governors (for example, NVIDIA's default) overlook this asymmetry and treat both stages uniformly. The result is mismatched voltage and frequency settings, head-of-line blocking, and excessive energy use.\n  We introduce GreenLLM, an SLO-aware serving framework that minimizes GPU energy by explicitly separating prefill and decode control. At ingress, requests are routed into length-based queues so short prompts avoid head-of-line blocking and TTFT improves. For prefill, GreenLLM collects short traces on a GPU node, fits compact latency-power models over SM frequency, and solves a queueing-aware optimization to select energy-minimal clocks per class. During decode, a lightweight dual-loop controller tracks throughput (tokens per second) and adjusts frequency with hysteretic, fine-grained steps to hold tail TBT within target bounds. Across Alibaba and Azure trace replays, GreenLLM reduces total energy by up to 34 percent versus the default DVFS baseline, with no loss of throughput and with less than 3.5 percent additional SLO violations.",
+      "published": "2025-08-22T15:08:34Z",
+      "updated": "2025-08-22T15:08:34Z",
+      "authors": [
+        "Qunyou Liu",
+        "Darong Huang",
+        "Marina Zapater",
+        "David Atienza"
+      ],
+      "categories": [
+        "cs.PF"
+      ],
+      "pdf_url": "https://arxiv.org/pdf/2508.16449v1",
+      "query": "all:\"energy efficient LLM serving\"",
+      "queries": [
+        "all:\"energy efficient LLM serving\""
+      ],
+      "score_R": 16,
+      "t_core": 2,
+      "t_support": 2,
+      "a_terms": 6,
+      "n_terms": 0,
+      "has_llm_inference_serving": true,
+      "has_energy_power": true,
+      "include": true
+    },
+    {
+      "source": "arxiv",
+      "id": "2608.01891v1",
+      "id_url": "http://arxiv.org/abs/2608.01891v1",
+      "title": "Energy-Efficient LLM Serving via Disaggregated Attention--FFN and Flexible Frequency Scaling",
+      "abstract": "Large language model (LLM) serving spans diverse applications with stringent service-level objectives (SLOs), often requiring GPUs to run at maximum frequencies and increasing energy consumption. Existing energy-management approaches adapt GPU frequencies only at the request or inference-phase level, overlooking operator-level differences in frequency sensitivity between Attention and feed-forward networks (FFNs). We find that the energy-optimal frequencies of Attention and FFN (A/F) differ and vary with the inference phase, workload, and system configurations. However, runtime variability and independent A/F frequency control create a large search space and high communication overhead. To address these challenges, we present AFlex, a framework that jointly optimizes resource provisioning and GPU frequency scaling for disaggregated A/F serving. AFlex introduces a global scheduler and a local operator-level dynamic voltage and frequency scaling (DVFS) controller to determine A/F resource allocations and frequencies. It further introduces an interleaved A/F pipeline with dynamic microbatch depth and adaptive request batching to reduce pipeline bubbles. We implement AFlex in SGLang and evaluate it on NVIDIA A800 GPUs using Qwen3-32B and Mixtral-8$\\times$7B under production Conversation and Coding traces. \\AFlex reduces energy per token by up to 49\\% over state-of-the-art disaggregated serving and 48\\% over frequency-scaling systems while satisfying TTFT and TPOT SLOs.",
+      "published": "2026-08-03T08:32:50Z",
+      "updated": "2026-08-03T08:32:50Z",
+      "authors": [
+        "Cunchen Hu",
+        "Liangliang Xu",
+        "Tian Liu",
+        "Min Lyu",
+        "Yongkun Li",
+        "Sa Wang",
+        "Shuo Quan",
+        "Yanan Yang",
+        "Wenda Tang",
+        "Yiduo Wang",
+        "Fu Yu",
+        "Jie Wu"
+      ],
+      "categories": [
+        "cs.DC",
+        "cs.AI"
+      ],
+      "pdf_url": "https://arxiv.org/pdf/2608.01891v1",
+      "query": "all:\"energy efficient LLM serving\"",
+      "queries": [
+        "all:\"energy efficient LLM serving\""
+      ],
+      "score_R": 14,
+      "t_core": 2,
+      "t_support": 1,
+      "a_terms": 6,
+      "n_terms": 0,
+      "has_llm_inference_serving": true,
+      "has_energy_power": true,
+      "include": true
+    },
+    {
+      "source": "arxiv",
+      "id": "2607.16473v2",
+      "id_url": "http://arxiv.org/abs/2607.16473v2",
+      "title": "Enabling Spatially Fine-Grained DVFS in Neural Processing Units for Energy-Efficient LLM Serving",
+      "abstract": "As neural processing units (NPUs) evolve rapidly to accommodate the ever-increasing compute demand of large language models (LLMs), their power consumption is becoming a limiting factor. Our study shows that using dynamic voltage and frequency scaling (DVFS) to exploit the service-level objective (SLO) slacks is a promising way to improve NPU energy efficiency for LLM services. And as tensor operators in LLMs exhibit diverse bottlenecks across NPU components, it is desirable to configure the frequency separately for each component to maximize their energy efficiency.\n  In this paper, we develop eNPU that enables hardware and software support for spatially fine-grained, component-level DVFS on NPUs. eNPU refactors the NPU core pipeline to partition components into separate V/$f$ domains. It introduces lightweight cross-domain communication mechanisms to mitigate synchronization overheads across components, and extends the NPU ISA for sub-$\u03bc$s DVFS control. eNPU uses a compiler-driven two-level greedy search to co-optimize instruction scheduling and per-component V/$f$ selection under SLO constraints. We implement eNPU's pipeline design on an open-source NPU core to verify its functionality and evaluate the energy savings with a production-level NPU simulator with various LLMs using production traces. eNPU reduces energy consumption of LLM services by 25.8%--35.2% with 3.45% area overhead on a TPUv4 chip, while preserving strict SLO guarantees.",
+      "published": "2026-07-17T19:40:38Z",
+      "updated": "2026-11-19T23:17:18Z",
+      "authors": [
+        "Yuqi Xue",
+        "Jerry Wu",
+        "Corey Yu",
+        "Jian Huang"
+      ],
+      "categories": [
+        "cs.AR"
+      ],
+      "pdf_url": "https://arxiv.org/pdf/2607.16473v2",
+      "query": "all:\"energy efficient LLM serving\"",
+      "queries": [
+        "all:\"energy efficient LLM serving\""
+      ],
+      "score_R": 14,
+      "t_core": 2,
+      "t_support": 1,
+      "a_terms": 6,
+      "n_terms": 0,
+      "has_llm_inference_serving": true,
+      "has_energy_power": true,
+      "include": true
+    },
+    {
+      "source": "arxiv",
+      "id": "2608.28044v1",
+      "id_url": "http://arxiv.org/abs/2608.28044v1",
+      "title": "Characterization of Request and Token Energy Costs for LLM Inference Workloads on GPU Platforms",
+      "abstract": "Large language model (LLM) inference serving is priced by tokens, but GPU energy is consumed over inference windows. This accounting mismatch makes token-normalized metrics incomplete, since average output-token energy can decrease even when total request energy increases. We characterize this behavior with a decomposed energy model: a fixed one-time prefill with a fixed generation setup cost, while each output-token generation step adds marginal step energy. We evaluate this LLM inference energy model on NVIDIA H100 and H200 GPUs across dense and mixture-of-experts (MoE) models, reporting both request energy and token energy as functions of model type (M), phase (P), batch size (B), context length (C), and output length (N). For Llama-3.2-1B on H200 at batch-16 and context-4K, increasing output length from 10 to 512 tokens reduces token energy from 7.46 to 0.72 J/token while total batched inference-window energy increases from 1.19 to 5.93 kJ. Batching also reduces token energy, but the gain is context-bounded: at 10 output tokens, the batch-16 to batch-1 gain falls from 6.31x at context-512 to 1.17x at context-4K. MoE models amplify this effect: sparse routing and fragmented expert execution increase fixed energy at low concurrency, while batching spreads that energy across more generated tokens and substantially narrows the dense-vs.-MoE token-energy gap. These results show that energy-aware serving should jointly optimize both request energy and token energy, rather than only reducing per-token energy cost.",
+      "published": "2026-08-28T08:07:23Z",
+      "updated": "2026-08-28T08:07:23Z",
+      "authors": [
+        "Prabhu Vellaisamy",
+        "Vanessa Lam",
+        "Shawn Blanton",
+        "John Paul Shen"
+      ],
+      "categories": [
+        "cs.PF",
+        "cs.DC",
+        "cs.LG"
+      ],
+      "pdf_url": "https://arxiv.org/pdf/2608.28044v1",
+      "query": "all:\"LLM inference energy\" AND all:\"serving\"",
+      "queries": [
+        "all:\"LLM inference energy\" AND all:\"serving\""
+      ],
+      "score_R": 13,
+      "t_core": 2,
+      "t_support": 1,
+      "a_terms": 5,
+      "n_terms": 0,
+      "has_llm_inference_serving": true,
+      "has_energy_power": true,
+      "include": true
+    },
+    {
+      "source": "arxiv",
+      "id": "2607.26491v1",
+      "id_url": "http://arxiv.org/abs/2607.26491v1",
+      "title": "LLMET: Enabling Cross-Layer Evaluation of Emerging M3D Memories for Energy-Efficient LLM Serving",
+      "abstract": "The energy consumption of Large Language Model (LLM) serving is becoming a major system challenge as deployment scales, driven by hardware power and thermal constraints and rising electricity costs. A key contributor to chip energy dissipation is data movement between limited on-chip cache and off-chip High Bandwidth Memory (HBM). Meanwhile, emerging memory technologies such as monolithic 3D (M3D) integration of cache memories at the Back-End-Of-Line (BEOL) of logic chips enable larger and denser on-chip memories, creating new opportunities to reduce costly off-chip traffic. However, it remains unclear whether continuously scaling on-chip memory using emerging technologies can effectively improve the energy efficiency of LLM serving. To address this gap, we develop LLMET (LLM with Emerging Technology), a validated cross-layer simulation framework, and conduct a comprehensive study on the impact of large-capacity on-chip memory technologies across a broad range of models, applications and platforms. Utilizing M3D technology to expand the L2 cache from 40MB to 1GB yields a 44% reduction in chip energy during the Llama3.1-70B prefill phase with a 16K context window, based on LLMET simulation on a dual NVIDIA A100 GPU setup. On the 8x NVIDIA B200-like platform, extending the L2 cache from 128MB to 4GB saves the prefill energy by up to 24%. For the edge platform and workloads, the decode energy saving reaches 30% when increasing the 8MB cache size to 256MB. These results highlight the promise of ultra-large on-chip memories for energy-efficient LLM serving systems.",
+      "published": "2026-07-29T05:37:31Z",
+      "updated": "2026-07-29T05:37:31Z",
+      "authors": [
+        "Ming-Yen Lee",
+        "Hanchen Yang",
+        "Faaiq Waqar",
+        "Harsono Simka",
+        "Tushar Krishna",
+        "Muhammed Ahosan Ul Karim",
+        "Shimeng Yu"
+      ],
+      "categories": [
+        "cs.AR",
+        "cs.AI",
+        "cs.ET",
+        "cs.LG"
+      ],
+      "pdf_url": "https://arxiv.org/pdf/2607.26491v1",
+      "query": "all:\"energy efficient LLM serving\"",
+      "queries": [
+        "all:\"energy efficient LLM serving\""
+      ],
+      "score_R": 13,
+      "t_core": 2,
+      "t_support": 1,
+      "a_terms": 5,
+      "n_terms": 0,
+      "has_llm_inference_serving": true,
+      "has_energy_power": true,
+      "include": true
+    },
+    {
+      "source": "arxiv",
+      "id": "2610.08373v1",
+      "id_url": "http://arxiv.org/abs/2610.08373v1",
+      "title": "ECO: Energy-Oriented Configuration Optimization for Attention FFN Disaggregated LLM Serving",
+      "abstract": "Energy-efficient LLM serving requires minimizing serving GPU energy while meeting latency and throughput service-level objectives (SLOs). Attention--FFN disaggregation (AFD) enables separate resource allocation and operating controls for attention and expert computation, but their energy effects remain coupled through the execution pipeline. Realizing its energy-saving potential therefore requires navigating a hierarchical configuration space in which deployment structures constrain admissible controls and shape their end-to-end effects. Finding low-energy configurations that meet SLOs is challenging because physical evaluations are costly and only a small fraction of candidates can be measured. We present Energy-Oriented Configuration Optimization (ECO), which jointly searches deployment structures and their admissible operating controls under a limited measurement budget. ECO constructs a structure-aware energy prior from calibrated stage behavior and pipeline dependencies, then learns residual prediction errors with a Gaussian process. Its cost-aware constrained Bayesian optimization prioritizes measurements according to expected energy improvement while accounting for SLO feasibility, execution success, and evaluation cost, and returns the lowest-energy measured feasible configuration. Across all 16 scenarios on A6000 and A100 with Qwen and DeepSeek, ECO's frozen configurations, evaluated on disjoint requests, reduce serving energy by 40.5\\% and increase output token rate by 20.7\\% on average relative to baselines while meeting target SLOs. Across the 8 A6000 scenarios, its selected feasible energy averages 33.1\\% below generic constrained Bayesian optimization and 25.8\\% below genetic search.",
+      "published": "2026-10-06T13:57:44Z",
+      "updated": "2026-10-06T13:57:44Z",
+      "authors": [
+        "Zou Qingyun",
+        "Bin Gao",
+        "Zhuobin Huang",
+        "Weng-Fai Wong",
+        "Tulika Mitra",
+        "Bingsheng He"
+      ],
+      "categories": [
+        "cs.AR"
+      ],
+      "pdf_url": "https://arxiv.org/pdf/2610.08373v1",
+      "query": "all:\"energy efficient LLM serving\"",
+      "queries": [
+        "all:\"energy efficient LLM serving\""
+      ],
+      "score_R": 12,
+      "t_core": 2,
+      "t_support": 0,
+      "a_terms": 6,
+      "n_terms": 0,
+      "has_llm_inference_serving": true,
+      "has_energy_power": true,
+      "include": true
+    },
+    {
+      "source": "arxiv",
+      "id": "2605.21427v1",
+      "id_url": "http://arxiv.org/abs/2605.21427v1",
+      "title": "PALS: Power-Aware LLM Serving for Mixture-of-Experts Models",
+      "abstract": "Large language model (LLM) inference has become a dominant workload in modern data centers, driving significant GPU utilization and energy consumption. While prior systems optimize throughput and latency by batching, scheduling, and parallelism, they largely treat GPU power as a static constraint rather than a controllable resource. In this paper, we present a power-aware runtime for LLM serving, PALS, that treats GPU power caps as a first-class control knob and jointly optimizes them with software parameters such as batch size. The system combines lightweight offline power-performance models with a feedback-driven controller to select configurations that satisfy throughput targets while maximizing energy efficiency. We implement PALS within an existing LLM serving framework, vLLM, demonstrating that it requires no model retraining or API changes. Across multi-GPU systems and both dense and mixture-of-experts (MoE) models, PALS improves energy efficiency by up to 26.3%, reduces QoS violations by 4x to 7x under power constraints, and tracks dynamic power budgets. These results highlight the potential of integrating power control directly into LLM inference runtimes, enabling energy-proportional and grid-interactive AI systems.",
+      "published": "2026-05-20T17:19:20Z",
+      "updated": "2026-05-20T17:19:20Z",
+      "authors": [
+        "Can Hankendi",
+        "Rana Shahout",
+        "Minlan Yu",
+        "Ayse K. Coskun"
+      ],
+      "categories": [
+        "cs.AI",
+        "cs.DC"
+      ],
+      "pdf_url": "https://arxiv.org/pdf/2605.21427v1",
+      "query": "all:\"power aware LLM serving\"",
+      "queries": [
+        "all:\"power aware LLM serving\""
+      ],
+      "score_R": 12,
+      "t_core": 2,
+      "t_support": 0,
+      "a_terms": 6,
+      "n_terms": 0,
+      "has_llm_inference_serving": true,
+      "has_energy_power": true,
+      "include": true
+    },
+    {
+      "source": "arxiv",
+      "id": "2608.12915v1",
+      "id_url": "http://arxiv.org/abs/2608.12915v1",
+      "title": "InFactPlanner: Planning Sustainable Geo-Distributed LLM Data Centers",
+      "abstract": "The rapid growth of LLM inference is shifting sustainability concerns from one-time training to continuous serving, where infrastructure decisions shape energy use, carbon emissions, water consumption, and service quality. Yet operators often need to compare deployment alternatives before large-scale infrastructure is built, making direct measurement costly, slow, and sometimes infeasible. We present InFactPlanner, a trace-driven decision-support framework for what-if analysis of sustainable AI data center deployment for LLM inference across single and geo-distributed sites. InFactPlanner combines query traces, hardware-model profiles, candidate site configurations, PUE/WUE parameters, renewable generation models, and time-varying grid carbon intensity to estimate power, energy, carbon emissions, water use, latency, and server utilization. The framework abstracts low-level serving effects into configurable hardware-model profiles, enabling rapid comparison of site selection, capacity placement, hardware, model, renewable integration, and routing choices. We validate the energy accounting pipeline by reproducing reference LLM inference energy estimates with less than 10% deviation, evaluate scalability across multiple data centers and server counts, and demonstrate scenario-driven decision analyses for hardware selection, renewable placement, geographic deployment, and carbon-aware routing. Our results show that sustainability-optimal choices can differ from latency-optimal ones, and that the carbon value of deployment depends strongly on the local grid mix.",
+      "published": "2026-08-13T07:57:22Z",
+      "updated": "2026-08-13T07:57:22Z",
+      "authors": [
+        "Nicoletta Tsiopani",
+        "Moysis Symeonides",
+        "George Pallis",
+        "Marios D. Dikaiakos"
+      ],
+      "categories": [
+        "cs.DC",
+        "cs.AI"
+      ],
+      "pdf_url": "https://arxiv.org/pdf/2608.12915v1",
+      "query": "all:\"LLM inference energy\" AND all:\"serving\"",
+      "queries": [
+        "all:\"LLM inference energy\" AND all:\"serving\""
+      ],
+      "score_R": 9,
+      "t_core": 0,
+      "t_support": 1,
+      "a_terms": 7,
+      "n_terms": 0,
+      "has_llm_inference_serving": true,
+      "has_energy_power": true,
+      "include": true
+    }
+  ]
+}

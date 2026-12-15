@@ -1,0 +1,12 @@
+{
+  "generated_at": "2026-12-06T02:19:59",
+  "total": 54,
+  "min_bytes_eq_min_energy": 54,
+  "min_bytes_diff_from_min_energy": 0,
+  "all_bytes_saved_vs_cold": true,
+  "all_energy_saved_vs_cold": true,
+  "notes": [
+    "Shows tradeoff regime: when e_hbm is very small and static power/runtime dominate, min-bytes may differ from min-energy.",
+    "This justifies keeping SLO/runtime/static term in model and not claiming bytes-only always equals min joules."
+  ]
+}

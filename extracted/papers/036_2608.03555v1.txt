@@ -1,0 +1,1393 @@
+                                                     Heterogeneous LLM Serving with
+                                                General-Purpose Processing-Near-Memory for
+                                                      Retrieval-Based Sparse Attention
+                                                       Hyungkyu Ham, Junhyeong Bae, Seungheon Lee, Myeongjae Jeon, and Gwangsun Kim
+                                                                            Pohang University of Science and Technology (POSTECH)
+
+
+                                           Abstract—This paper presents a heterogeneous decode-phase                               Index                       Index                Find top-k     Keys       Values
+                                                                                                                   Query    Index query                                                                                            Selected
+                                                                                                                                                                keys
+                                        serving system that relocates the KV cache out of GPU memory,                       query                                                                         …            …            keys
+
+                                                                                                                                                           Index Index
+                                                                                                                             proj. Index
+                                        motivated by the retrieval-based sparse attention that recent               Keys            keys                                                                                                      Selected
+
+                                                                                                                                                                                                                           Query                values
+                                        frontier LLMs adopt to serve million-token contexts. It partitions                  Index
+
+                                                                                                                                                           scores query
+                                                                                                                             key
+                                        a decode step by operation type: GPU nodes hold the model                            proj.                                                          …
+                                        weights and execute the projections and MoE layers, while                    …                             …                                  Index                                        Output
+                                                                                                                           cached                                     …               scores          Gathered tile
+                                        processing-near-memory (PNM) nodes hold the KV cache and                         Index-build                                  Score           Select              Gather                    Attend
+                                        index keys and execute every operation that reads them. We
+                                                                                                                    Fig. 1. Stages of retrieval-based sparse attention in state-of-the-art LLMs.
+                                        first show that the assumptions behind prior PIM and PNM
+
+
+
+
+arXiv:2608.03555v1 [cs.AR] 4 Aug 2026
+                                        designs no longer hold for these operations, and derive four
+                                                                                                                                                                    Main KV           Index keys
+
+                                                                                                                                Size per request
+                                        design requirements for such a node. From these requirements,
+                                                                                                                                                   150                                   137
+                                        we propose KARAT (KV-cache-resident Accelerator for Retrieval-
+                                                                                                                                                   100             93                              6.6×
+                                        based ATtention), a general-purpose PNM design that is the                                                                                                              78
+
+
+                                                                                                                                      (GBs)
+                                                                                                                                                                              32×        123                           9.8×
+                                        design point meeting all four. A KARAT device combines                                                      50             90                                21         70
+                                                                                                                                                                                2.9                                          8.0
+                                        large LPDDR capacity with general-purpose compute sized for                                                    0
+                                                                                                                                                            Stored Active              Stored Active          Stored Active
+                                        the retrieval indexer, serving an operational intensity beyond                                                                GLM-5.2            MiniMax-M3         DeepSeek-V3.2
+                                        what PIM/PNM designs built for low-intensity GEMV target
+                                                                                                                   Fig. 2. Stored and activated KV cache and index keys at 1M context for the
+                                        while accommodating diverse sparse attention algorithms that               three evaluated models. Retrieval-based sparse attention reduces the activated
+                                        fixed-function units cannot support as they evolve. To reduce              data that each decoding step reads, while the full KV cache and index keys
+                                        pipeline bubbles as the two device types alternate between micro-          must still be stored.
+                                        batches, we further propose opportunistic, fine-grained micro-
+                                        batch scheduling (OFMS), which hides expert all-to-all behind
+                                                                                                                      In particular, retrieval-based sparse attention has been
+                                        the other micro-batch’s GEMMs, and context-length-aware micro-
+                                        batch rebalancing (CMR), which equalizes their token counts                adopted by frontier LLMs as part of the model architec-
+                                        despite the variance in context length. Across three state-of-the-         ture. It layers on top of a KV-reducing attention form
+                                        art models and real agentic traces, our proposed system improves           rather than replacing one: over MLA in GLM-5.2 [25] and
+                                        throughput per TDP under a service-level objective by 2.09–                DeepSeek-V3.2 [16], and over grouped-query attention (GQA)
+                                        6.13× over a GPU-only baseline and runs training-free sparse
+                                                                                                                   in MiniMax-M3 [43]. It stores a small index key for each of
+                                        attention methods with 1.36–3.21× improvements.
+                                                                                                                   the L context tokens, and at every decoding step scores the
+                                                                                                                   query against all index keys, selects the top-k tokens, and
+                                                               I. I NTRODUCTION
+                                                                                                                   attends only to them (Fig. 1). This reduces attention FLOPs
+                                           Large language models (LLMs) are now deployed across                    and KV reads from O(L) to O(k)—6.6–32× less KV-cache
+                                        many domains [4], [66], and increasingly serve agentic work-               traffic at a million-token context (Fig. 2). Unlike eviction-
+                                        loads, in which the model itself drives multi-turn generation              based compression [46], [95], which bounds the footprint by
+                                        loops [7], [80], [91] and tool outputs and intermediate reason-            discarding KV pairs at the cost of irrecoverable context loss,
+                                        ing accumulate over a session. Real agentic traces reach 198K–             these methods retain every pair and add per-token index keys,
+                                        791K tokens at the 99th percentile, with 94–97% reused on                  reducing memory traffic but not the memory footprint. A
+                                        the following turn (§II-A). Prefill extends each context by only           single million-token request holds 78–137 GB of KV cache
+                                        a few hundred tokens per turn, whereas every decoding step                 and index keys, whereas a recent eight-GPU node [57], [58]
+                                        must compute attention over the entire context, so the decode              provides 1.1–1.4 TB of HBM that must also hold the hun-
+                                        pool—which prefill–decode disaggregation now provisions                    dreds of billions of parameters of mixture-of-experts (MoE)
+                                        separately [61], [72], [73], [99]—must both hold the context of            models [16], [25], [43]. Few requests therefore fit in GPU
+                                        every concurrently served request in memory and attend over                memory at once, and the dense FC and MoE layers spend
+                                        all of them at every step. Capacity and bandwidth therefore                58–74% of each decoding step on weight reads that a small
+                                        become the bottleneck, and model architectures have evolved                batch cannot amortize (§IV). Thus, throughput is limited by
+                                        to relieve both: MLA (multi-head latent attention) compresses              the attainable batch size rather than by the available compute.
+                                        the KV cache into a low-rank latent [15], [17], [25], and sparse              Moreover, indexing and attention are not purely bandwidth-
+                                        attention reads only a subset of it per step [12], [16], [43], [83].       bound. Depending on the indexer’s score function and the
+
+
+
+                                                                                                               1
+attention form that consumes its output—MLA in particular—            with the aggregate context length of a micro-batch, the expert
+a substantial part of them is compute-intensive. They therefore       skewness within the MoE layers, and the layer-wise variation
+demand capacity, bandwidth, and compute at once. The MoE              of the model, leaving pipeline bubbles on whichever device
+layers, in contrast, are compute-bound only at a large batch          is off the critical path. We therefore propose two scheduling
+size, determined by the capacity left for the KV cache.               techniques, one for each side of the pipeline.
+   Two lines of prior work place the KV cache outside GPU                First, when GPU operations dominate, the GPUs still re-
+memory, but neither addresses all three together. Offloading          mains idle during the all-to-all communication of the MoE
+it to host DRAM [3], [73], [87], [98] or to CXL-attached              layer. Prior micro-batch schedulers [31], [94], [101] alternate
+memory [51], [92], [100] expands capacity without relocating          between compute-bound GPU kernels and memory-bound
+the computation, so the O(L) index scan over all index keys           PIM/PNM kernels in a static, coarse-grained manner, leaving
+and the gather of the selected tokens still cross a bandwidth-        this idle time unexploited. Thus, we propose opportunistic,
+limited link. Demoting the KV caches of idle sessions to              fine-grained micro-batch scheduling (OFMS), which overlaps
+a lower memory tier [73], [88] is complementary but does              the communication with the other micro-batch’s next GEMM
+not address the active sessions. Recent processing-in-memory          whenever dependencies allow, and falls back otherwise.
+(PIM) and processing-near-memory (PNM) designs instead
+                                                                         Second, when KARAT operations dominate, the bottleneck
+relocate the computation next to the memory, but assume
+                                                                      can instead come from micro-batch imbalance: the wide vari-
+both the low operational intensity (OI) and the fixed form
+                                                                      ance in context length across requests can leave the two micro-
+of dense multi-head attention (MHA) and GQA [27], [28],
+                                                                      batches unbalanced in total tokens. Prior approaches [31],
+[31], [68], [94]. Under these assumptions, they keep their
+                                                                      [65], [101] balance them by request count and overlook the
+compute engines small and implement them as specialized
+                                                                      aggregate context length, so the longer micro-batch delays the
+PNM (SPNM) units tailored to those attention forms [20], [37].
+                                                                      synchronization at the end of the step. We therefore propose
+Retrieval-based sparse attention methods, however, vary in the
+                                                                      context-length-aware micro-batch rebalancing (CMR), which
+score function, the selection granularity, and the cadence at
+                                                                      equalizes the token count of the two micro-batches whenever
+which the indexer runs, and new variants continue to emerge.
+                                                                      a request finishes or is admitted.
+An architecture coupled to any single method can therefore
+lose its advantage [21] and impede algorithmic progress.                 On agentic multi-turn and long-context workloads, KARAT
+   Because datacenters provision serving systems under a fixed        improves SLO-constrained decode throughput per thermal
+power budget, these observations motivate a device that holds         design power (TDP) by 2.09–6.13× across three state-of-
+the KV cache and index keys at high capacity and bandwidth            the-art models, relative to a GPU-only baseline running the
+per watt, with a compute engine placed next to them. The              same model-native method under a P99 time-between-tokens
+engine must be general-purpose, since specialized units cover         (TBT) service-level objective (SLO) of 100 ms [6], [72]. It also
+only a fixed set of algorithms, and sized to the moderate OI          runs training-free sparse attention methods without hardware
+of 4–128 across the algorithms in use (§II-B). The GPUs, in           change, improving throughput per watt by 1.36–3.21× over
+contrast, must retain high compute throughput per watt, since         the GPU-only system.
+the MoE layers become compute-bound at large batch sizes,                To summarize, this work makes the following contributions:
+which the added capacity can now permit.
+                                                                        • Characterization. We show that the assumptions behind
+   To meet these requirements, we propose a scalable hetero-
+                                                                          prior PIM and PNM designs no longer hold, and derive
+geneous decode-phase serving system that partitions a decode
+                                                                          four design requirements for serving diverse retrieval-
+step by operation type: GPU nodes hold the model weights and
+                                                                          based sparse attention algorithms.
+execute the projections and MoE layers, while our proposed
+                                                                        • General-purpose PNM. We characterize the PNM de-
+KARAT (KV-cache-resident Accelerator for Retrieval-based
+                                                                          sign space for retrieval-based sparse attention and identify
+ATtention) nodes hold the KV cache and index keys and
+                                                                          a design point that meets all four requirements: LPDDR
+execute all operations that read them. A KARAT device
+                                                                          chosen for capacity per watt, with general-purpose cores
+combines LPDDR memory, which provides high memory
+                                                                          provisioned only to the intensity of the offloaded oper-
+capacity per watt, with general-purpose PNM (GPNM) cores
+                                                                          ations, which we refer to as KARAT. Its GPNM cores
+that sustain the OI of the target operations while supporting
+                                                                          support diverse retrieval-based sparse attention algorithms
+diverse retrieval-based sparse attention algorithms. Multiple
+                                                                          that specialized PNM cannot accommodate.
+(e.g., 32) such devices form a KARAT node that matches the
+                                                                        • Micro-batch scheduling. We propose opportunistic, fine-
+power and aggregate memory bandwidth of a GPU node with
+                                                                          grained micro-batch scheduling (OFMS), which inter-
+an order of magnitude more memory capacity. Offloading the
+                                                                          leaves GPU kernels across micro-batches to hide expert
+KV cache to KARAT nodes dedicates GPU HBM to the model
+                                                                          all-to-all communication.
+weights, raising the global batch size at which the MoE layers
+                                                                        • Micro-batch rebalancing. We propose context-length-
+become compute-bound under the same power constraint.
+                                                                          aware micro-batch rebalancing (CMR), which keeps the
+   A decode step interleaves GPU and KARAT computation,
+                                                                          token counts of the micro-batches comparable despite the
+so each batch is split into two micro-batches that pipeline the
+                                                                          wide variance in context length.
+two device types. The duration of each stage, however, varies
+
+
+
+                                                                  2
+           II. BACKGROUND AND M OTIVATION                                                200    SWE-Pro     300        SWE-chat 400     KVCT
+
+                                                                        Context length
+ Throughout this section, we mark the observations that                                                     200                   300
+                                                                                         100                                      200
+                                                                                                            100
+                                                                          (K tokens)
+motivate our design in italics as O1–O5.                                                                                          100
+                                                                                           0                  0                     0
+A. Long-context Agentic LLM Serving                                                            0 20 40                 0 40 80        0 50 100
+   Agentic workloads drive a multi-turn loop in which tool                                     Turn index              Turn index     Turn index
+outputs and intermediate reasoning accumulate over a ses-              Fig. 3. Context length distribution of multi-turn agentic workloads [10],
+                                                                       [18], [22]: Claude Code traces with Claude Opus [8] (SWE-chat, KVCT)
+sion [80], [91]. Each turn resubmits the entire context and            and OpenAI [5] coding-agent rollouts (SWE-bench Pro). Each dot denotes
+appends to it, so the context grows monotonically (Fig. 3).            the median context length at a given turn, and we plot turns up to the 75th
+Serving systems exploit this by caching the shared prefix rather       percentile (P75) of the turn-count distribution.
+than recomputing it [42], [98]. (O1) Across three real agentic                                         TABLE I
+traces, context accumulates over turns to million scale (p99                  R EPRESENTATIVE OPERATIONAL FORMS AT EACH STAGE OF
+198K–791K, max ∼1M) with high dispersion across requests                               RETRIEVAL - BASED SPARSE ATTENTION .
+
+(p50 ∼83–149K), and 94–97% of a turn’s prompt tokens hit                Stage            Observed operational forms
+the prefix cache, leaving only the remainder to be prefilled.           I NDEX -B UILD   learned projection [16], [25], cross-layer reuse [25],
+                                                                                         page min/max [83], online clustering [20], LSH buck-
+   The two phases bear these costs asymmetrically. Prefill                               eting [12], segmented clustering [11]
+is compute-bound and traverses only the few hundred un-                 S CORE           weighted MH dot [16], [25], block score [43],
+cached tokens once. Decode reuses the context at a far finer                             sign-selected dot [83], partial dot [77], centroid
+                                                                                         GEMV [11], [20], LSH collision count [12]
+granularity: every token a turn generates attends over the              S ELECT          exact global top-k [16], [25], block top-k [43], page
+entire accumulated context, so the same KV cache is read                                 top-k [83], cluster top-k [11], [20], LSH sampling [12]
+on every step and must stay close to the compute for the                G ATHER          token [16], [25], block [43], page [83], cluster [20]
+                                                                        ATTEND           MLA [16], [25], GQA [12], [20], [43], [77], [83]
+whole turn. Its footprint therefore caps the batch size, leaving
+the tensor cores idle while the memory is full. Production
+                                                                                                  TABLE II
+stacks accordingly disaggregate the two phases into separately               E VALUATED MECHANISM FAMILIES AND THEIR KERNEL
+provisioned pools [72], [73], [99], and we focus on the decode         CHARACTERISTICS ( MEASURED SERVING CONFIGURATIONS ; BYTE SIZES
+                                                                                 ARE PER TOKEN , SUMMED OVER ALL LAYERS ).
+pool throughout, holding the prefill pool constant.
+                                                                                                       GLM-5.2            MiniMax-M3         DeepSeek-V3.2
+                                                                           Model
+                                                                                                     (MLA+DSA)           (GQA+sparsity)       (MLA+DSA)
+B. Retrieval-Based Sparse Attention
+                                                                           Layers (w/ indexer)          78 (21)              60 (57)            61 (61)
+   To serve million-token contexts, sparse attention selects at            Indexer OI                     ∼64                  ∼4                ∼128
+runtime only the tokens most relevant to the current query,                Indexer cadence          every 4th layers    nearly every layer    every layer
+                                                                           S ELECT granularity           token             block (128)           token
+reducing attention FLOPs and KV reads from O(L) to O(k).                   ATTEND OI                     ∼114                  ∼16               ∼228
+Eviction-based methods (e.g., StreamingLLM [86], H2O [95],                 Top-k (tokens)                2048           128×16 (+1 local)        2048
+                                                                           KV cache (KB/tok.)             89.9                122.9               70.3
+SnapKV [46]) discard the rest, bounding memory at the                      Index key (KB/tok.)             2.7                 14.6                7.8
+cost of irrecoverable context loss. Retrieval-based methods
+instead retain the full KV cache and retrieve a fresh top-k            S ELECT, G ATHER, and ATTEND. I NDEX -B UILD generates the
+set at every step, avoiding such loss. Among them, training-           per-token index keys; it is O(1) per decode step and can be
+free approaches [11], [77], [83] attach a selection mechanism          fused with the QKV projection or run as a separate kernel.
+to a pretrained model, whereas model-native designs train              S CORE and S ELECT together form the indexer scan, which
+the indexer jointly with the model and are now part of the             reads the index keys of the entire context to choose the top-k
+architecture of frontier LLMs [16], [25], [43]. (O2) Retrieval-        tokens. G ATHER then collects the selected entries and ATTEND
+based sparse attention cuts KV-cache read traffic by 6.6–32×           computes attention over them; as the latter directly consumes
+at a 1M-token context (Fig. 2), yet the full KV cache and              the former’s output, the two can be fused into a single kernel.
+its index keys must still be stored alongside MoE weights                 Each stage takes a different operational form across models,
+of hundreds of billions of parameters, shifting the decode             methods, and generations (Table I), including the three frontier
+bottleneck from memory bandwidth to capacity.                          models we evaluate (Table II). The scan, however, dominates
+   Their operational forms are also diverse. DeepSeek Sparse           regardless: it reads the entire context whereas ATTEND touches
+Attention (DSA) [16] scores each token as a weighted sum               only O(k) tokens, so it accounts for most of the memory traffic
+of ReLU-rectified dot products over a few FP8 indexer heads            and the FLOPs of the attention layer for long contexts (Fig. 4).
+sharing one key head, and takes an exact global top-k at every         It therefore sets both demands at once, at an operational
+layer. GLM-5.2 reuses that scoring function but evaluates              intensity (OI) of 4–128 FLOPs/byte that batching cannot shift:
+it once every four layers [25], while MiniMax-M3 scores                batching amortizes weight reads, but the scan’s FLOPs and
+128-token blocks per GQA group [43], making the gather                 bytes scale together. (O3) Retrieval-based sparse attention
+contiguous but the selection coarse. Training-free methods add         takes many operational forms, but they share a common
+page-level min/max scans [83], LSH [12], and clustering [20].          bottleneck: the indexer scan dominates the attention layer
+Operational structure and diversity. Retrieval-based sparse            rather than ATTEND. Its OI of 4–128 FLOPs/byte does not
+attention proceeds in five stages: I NDEX -B UILD, S CORE,             change with batch size.
+
+
+
+                                                                   3
+                          Indexer scan   Attend   SWE-pro      KVCT
+                 100                                                                                                         GLM-5.2         MiniMax-M3                    DeepSeek-V3.2
+
+
+     Share (%)
+                                                                                               Operational intensity
+                                                                                                                             Dispatch        Combine
+                  50
+
+
+
+                                                                                                                                                  Latency (µs)
+                                                                                                                                                                 100
+                                                                                                                       102                                        50
+                   0
+                                ax   eek LM iMax pSeek LM iMax pSeek                                                                                              20
+                       GLMMiniMDeepS    G Min Dee     G Min Dee                                                        10                                         10
+
+
+                                                                                                  (FLOPs/byte)
+                                                                                                                                                                   5
+                        DRAM traffic       FLOPs       Kernel time
+                                                                                                                         1                                         2
+Fig. 4. Decode cost of one layer that executes the retrieval indexer and sparse                                                                                    1
+                                                                                                                             1   64    2     96                        1   64      2   96
+attention, at the average context lengths of the agentic traces (Table VII) with                                                     51 40                                      51   40
+a decode batch of 256. Kernel time measured on H200.
+                                                                                                                        Decode batch size B                        Decode batch size B
+                                                                                                                                       (a)                                   (b)
+C. Expert and Data Parallelism for MoE LLM Serving                                     Fig. 5. (a) OI of the MoE layer across batch sizes, assuming each expert’s
+                                                                                       weights are read from HBM and tokens are routed uniformly across experts.
+   To serve MoE LLMs with hundreds of billions of parame-                              (b) MoE communication latency across global batch sizes at EP =64.
+ters, serving systems [2], [42], [98] combine data parallelism
+(DP), tensor parallelism (TP), and expert parallelism (EP).
+                                                                                                                   TABLE III
+EP meets the memory capacity demand by distributing the                                 D ESIGN REQUIREMENTS FOR RETRIEVAL - BASED SPARSE ATTENTION AT
+experts across GPUs, each executing only the tokens routed                                                      LONG CONTEXT.
+to it, while the dense weights are replicated and attention runs                          Requirement   Required characteristic
+in DP [101]. At every MoE layer, the ranks dispatch tokens to                             R1: Capacity                           Capacity per watt an order of magnitude above
+their experts and combine the results after the expert GEMMs,                             (O1, O2, O4)                           HBM’s, keeping the batch’s KV cache and index
+                                                                                                                                 keys resident (78–137 GB per 1M tokens)
+both through all-to-all communication.
+                                                                                          R2: Bandwidth                          Bandwidth per watt comparable to HBM’s,
+   Each expert therefore processes only a fraction of the global                          (O3, O5)                               co-located with the index keys, so that the resident
+batch: with 256 experts and eight selected per token, a global                                                                   context is scanned within the TBT SLO
+batch of 8192 yields an average of 256 tokens per expert.                                 R3: Compute                            Ridge point above the OI of the indexer scan to
+                                                                                          (O3, O5)                               avoid a compute bottleneck
+MoE efficiency thus hinges on the global batch, the layer’s
+                                                                                          R4: Generality                         Cores programmable across all operations in
+OI rising from ∼1 to over 100 FLOPs/byte between B=1 and                                  (O3, O5)                               Table I, not specialized to a single mechanism, so
+B=4096 (Fig. 5(a)). The all-to-all exchange, however, grows                                                                      that current and future algorithms in this domain
+with the batch, reaching over 100 µs at B=4096 under EP =64                                                                      run without hardware change
+(Fig. 5(b)), and skew in expert selection leaves the load uneven
+across ranks [17], [29]. The attainable batch size is nonetheless                      size their compute engines accordingly. Retrieval-based sparse
+bounded by memory capacity, since the aggregate KV cache                               attention violates this assumption. First, the OI is higher:
+of the batch must share the HBM with the model weights.                                MLA reconstructs every head from a single low-rank latent
+(O4) The MoE layer reaches high efficiency only at a large                             per token, so one byte read feeds the arithmetic of all heads
+global batch, which is in turn limited by the HBM capacity                             and core attention reaches 114–228 against 16 under GQA,
+remaining for the KV cache. Throughput is therefore bounded                            while DSA scores each token over several indexer heads that
+by memory capacity rather than by compute.                                             share one FP8 index key, placing the indexer at 64–128 against
+                                                                                       4 under coarse block scoring (Table II). Provisioned for the
+D. Challenges in Prior Approaches
+                                                                                       lower intensity, prior PNM units render the scan compute-
+Offloading the KV cache. Host- or CXL-attached mem-                                    bound and become the bottleneck themselves. Second, score
+ory [51], [87], [90], [92] expands capacity but leaves the                             functions, selection granularities, and indexer cadences differ
+location of computation unchanged, forcing a choice between                            across models and change with every generation (Table I),
+two bottlenecks. Retaining the index keys in HBM avoids                                which no fixed enumeration of function units can cover.
+traversing the link with the O(L) scan, yet the keys grow with                            (O5) Retrieval-based sparse attention still calls for near-
+context length and with every concurrent request—they are                              memory processing, but it changes what such a design must
+only 8–33× smaller than the KV cache per token (Table II)—                             provide: the compute must remain colocated with the KV cache
+so HBM capacity still caps the global batch. Offloading them                           and index keys, sustain a higher OI than prior designs assume,
+instead places the scan’s O(L) traffic on a link an order of                           and accommodate operations that vary across models.
+magnitude slower than HBM, and that scan dominates KV-
+side time (O3). Neither choice removes the bottleneck; it
+determines only which resource is exhausted first.                                     E. Design Requirements
+Offloading the KV cache and the computation. The com-
+putation must therefore move to the data. The host CPU is                                 Observations O1–O5 yield four requirements, summarized
+an inadequate site, as its DRAM bandwidth falls an order                               in Table III. Because datacenters provision serving systems
+of magnitude below HBM’s, whereas PNM and PIM designs                                  under a fixed power budget, the first two are stated per watt.
+place the compute next to the memory arrays [28], [31], [68],                          No existing platform exhibits all four: GPU and PIM systems
+[94]. Such designs, however, target dense MHA or GQA,                                  satisfy R2 and R3 but not R1, host- and CXL-based expansion
+whose decode kernels run at an OI of a few FLOPs/byte, and                             satisfies R1 but not R2, and SPNM fails R4 by construction.
+
+
+
+                                                                                   4
+                                                                                                                     Operations on GPU devices
+         GPU devices                                                     KARAT devices         GPNM … GPNM
+                                   GPU                       KARAT                              core   core          Operations on KARAT devices
+                                   node                       node
+                                                                                                Network-on-Chip
+                 …HBM                                                             HBM
+           HBM     HBM             GPU                       KARAT        LPDDR … LPDDR                               Attention
+                                                                                                                                          Q, K, V, Index
+
+
+
+
+                                             Interconnect
+          xPU        …                                                     xPU       …                                                     projection
+                                   node                       node                               L2      …   L2        block
+                GPUHBM               …                          …             KARATHBM                                                       Indexer
+                                                                             controller         Mem.
+                                   GPU                       KARAT                                       … Mem.      Add & norm          (Score & Select)
+                …                                                              …                 ctrl.       ctrl.
+                                   node                       node                                                                       Gather & Attend
+           Switch    Host
+                     …                                                                Host         Protocol          MoE block
+            Switch                                                          Switch
+                     CPU                                                              CPU       controller & port                            Output
+                                 GPU pool                   KARAT pool                                                                      projection
+                                                                                                                     Add & norm
+          GPU node              Proposed decode-phase cluster             KARAT node              KARAT die
+                     (a)                        (b)                            (c)                 (d)                       (e)
+              (a)                            (b)                             (c)                      (d)                          (e)
+Fig. 6. (a-d) Proposed system organization (e) Execution mapping of one decode layer. Colors denote the executing device: projections and MoE run on
+GPU, while the indexer scan (S CORE, S ELECT), G ATHER, and ATTEND run on KARAT.
+
+                           III. S YSTEM D ESIGN                                    the KARAT nodes first so that S CORE can begin, as the rest
+A. Overview                                                                        of the attention layer depends on its result; the QKV vectors
+                                                                                   of the new token follow in the background, overlapping with
+   To meet the requirements of retrieval-based sparse attention,                   S CORE. The KARAT nodes then select the top-k candidates
+we propose a heterogeneous decode-phase serving system                             and gather their KV entries locally (S ELECT, G ATHER), feed
+for long-context LLMs (Fig. 6). It scales out over a high-                         them to ATTEND, and return the attention output to the GPU
+performance network (e.g., CXL [41] and RDMA [23]) con-                            nodes. The GPU nodes apply the output projection and execute
+necting GPU nodes with KARAT nodes, built from KV-cache-                           the MoE layer with expert parallelism, dispatching tokens to
+resident Accelerator for Retrieval-based ATtention (KARAT)                         the experts across GPU nodes and combining their outputs
+devices with GPNM cores.                                                           through all-to-all communication to form the layer output.
+   Requests are served under prefill–decode disaggrega-                               Offloading the attention layer thus requires communication
+tion [61], [72], [73]. Prefill runs on dedicated GPU nodes,                        between the two node types, but it consumes only a small
+and the generated KV cache is ingested into KARAT nodes                            fraction of the TBT budget. Per layer and per request, the
+over the network. Decode then partitions work by operation                         indexer Q and K amount to 1.3–8.6 KB, the attention Q to
+type: KARAT nodes hold the KV cache and index keys and                             16–49 KB, and the attention output to 16–131 KB, far below
+execute the operations that read them (e.g., indexer scan,                         the 2.4–4.2 MB that G ATHER moves within a KARAT device.
+ATTEND), while GPU nodes hold the model weights and                                Summed over all layers and charged without any overlap, these
+execute the compute-bound operations (e.g., QKV projection,                        transfers take 43–232 µs per request and decoding step, below
+MoE) (Fig. 6e). A KARAT node comprises many (e.g., 32)                             0.25% of the 100 ms TBT SLO.
+devices, each combining a high-capacity memory device (e.g.,
+LPDDR) that stores long-context KV caches with compute
+                                                                                   C. Mapping KV Cache to KARAT Devices
+units on the KARAT die that execute the indexer scan and
+attention (Fig. 6c,d).                                                                A KARAT node comprises many KARAT devices, each
+   Under a given power constraint, a workload-aware con-                           computing only on its local memory, so the placement of
+figuration search (§III-G) determines the composition ratio                        a request’s KV cache determines how much traffic crosses
+between the two node types from the workload characteristics,                      the switch. Splitting the O(L) indexer scan across devices is
+and KV placement (§III-C) keeps both types utilized within                         possible, but G ATHER and ATTEND touch only O(k) tokens,
+the TBT SLO. Because they execute disjoint operations within                       so fetching them remotely adds a transfer disproportionate to
+a layer, the two node types are pipelined across micro-batches,                    the short attention itself, and concurrent gathers can congest
+and we propose two techniques that reduce the resulting                            the switch. We therefore keep each request’s context on a
+bubbles: opportunistic, fine-grained micro-batch scheduling                        single device and run its indexer there as well. Production
+(OFMS) hides expert all-to-all communication behind the                            stacks already parallelize attention this way, replicating it
+other micro-batch’s GEMMs, and context-length-aware micro-                         across data-parallel ranks so that each rank attends over only
+batch rebalancing (CMR) balances their token counts given                          its own requests’ KV cache while sharding the experts with
+the wide variance in context length.                                               expert parallelism [17], [42], [98]. KARAT applies the same
+                                                                                   request-level data parallelism at a finer granularity, where the
+B. Execution Workflow                                                              unit of placement is an individual KARAT device.
+   After prefill, only the KV cache of the newly prefilled tokens                     We allocate the KV cache at page granularity, but with a
+is transferred to the KARAT nodes, since the context of earlier                    locality preference: the first page of a request goes to the least-
+turns already resides there. Ingestion traffic therefore scales                    occupied KARAT device, which becomes its home device,
+with the number of new tokens, not the full context length.                        and all subsequent pages follow there. Since the per-token
+   During decode (Fig. 6e), a GPU node first builds the indexer                    index keys are co-located with the KV cache, every stage from
+Q and K for the new token (I NDEX -B UILD) in a kernel fused                       S CORE through ATTEND therefore completes on the home
+with the QKV projection. The indexer Q and K are sent to                           device, spilling to another device within the same node only
+
+
+
+                                                                               5
+if the home device is exhausted—which never occurs in our                                              TABLE IV
+evaluation, where the per-device capacity is sufficient.                     C OMPARISON OF MEMORY EXPANSION DEVICES ACROSS MEMORY
+                                                                              TECHNOLOGIES , WITH PER - WATT METRICS DERIVED FROM THE
+                                                                                SPECIFICATIONS IN [70]. VALUES ARE NORMALIZED TO THE
+D. KARAT Device Design                                                                        LPDDR5X- BASED DEVICE .
+   Three principles follow from R1–R4 and determine the de-                                                   DDR5     GDDR6                                 HBM3        LPDDR5X∗
+
+sign independently of any specific technology or process. First,                   Capacity (GB)              512          32                                  80             512
+                                                                                     BW (GB/s)                89.6        1536                               4198.4          1126
+because a datacenter operates under a fixed power budget,                         Normalized power            0.35        0.96                                3.00           1.00
+memory technologies must be compared per watt rather than                       Normalized capacity/W         2.86        0.07                                0.05           1.00
+                                                                                 Normalized BW/W              0.23        1.42                                1.24           1.00
+in absolute capacity or bandwidth. Of the two, capacity/W is                ∗
+                                                                                LPDDR5X-8533; the KARAT device uses LPDDR5X-9600 at 1.2 TB/s.
+the more demanding, since R1 calls for an order of magnitude
+beyond what HBM provides whereas R2 calls only for parity                    GLM-5.2       MiniMax-M3     DeepSeek-V3.2                                     10     Filled:General-purpose
+
+
+
+
+                                                                                                                                 Capacity per watt (GB/W)
+                                                                                                                                                                   Hollow:Fixed-function
+with it. Second, a device meeting R1 cannot be built as a
+                                                                          Latency
+                                                                                    1250                                                                                   Proposed
+single large die: the memory types with high capacity/W also                        1000                                                                         Low-compute
+                                                                            (µs)     750
+                                                                                                                                                                     PNM
+demand more die-edge I/O per unit bandwidth, so capacity and                                                                                                 1
+                                                                                                        (a)
+bandwidth must be aggregated over many small dies rather                                                                                                           HBM-PIM
+than provided by one. Third, the compute engine is sized                  Power      140
+                                                                                                                                                                                    GPU
+                                                                           (W)       120                                                                              Indexer OI
+to the OI of the offloaded operations rather than to peak                                                                                                               (4-128)
+                                                                                     100                                                               0.1
+throughput, and must be programmable across all five of them                               10   14 18 22             26                                         1 4          128 103
+(R4). Any programmable core type that satisfies the same OI                                      GPNM cores                                                 Ridge point (FLOPs/byte)
+                                                                                                    (b)                                                                  (c)
+requirement would serve equally well. These principles rest on          Fig. 7. Compute provisioning for the KARAT device. Indexer scan (a) latency
+the design targets of each memory type and therefore persist            per layer and (b) power as the GPNM core count varies, for the three models
+across generations. The rest of this subsection instantiates them       of Table II at batch size 256 with 16K context per request (4M tokens in total);
+                                                                        the dashed line marks the selected 18 cores. (c) Capacity per watt versus ridge
+at today’s technology node. Successor devices (e.g., GDDR7,             point across accelerator classes. Shading marks the indexer OI range, which a
+LPDDR6, HBM4) preserve the same relative characteristics                design’s ridge point must exceed to avoid a compute bottleneck (R3);KARAT
+and hence the same design.                                              meets all three: sufficient capacity per watt (R1) with general-purpose cores
+                                                                        (R4). §IV-F describes the area and power models.
+Memory device. Table IV compares memory expansion de-
+vices of comparable generations. DDR5 offers the highest                125 TFLOPS for BF16. At FP8, the precision in which index
+capacity/W but only 0.23× the bandwidth/W of LPDDR5X,                   keys are stored [16], [25], its ridge point of 208 FLOPS/byte
+too low for R2, whereas GDDR6 inverts the trade-off at 1.42×            lies above the 4–128 OI range of the indexer scan, so the cores
+the bandwidth/W and 0.07× the capacity/W. LPDDR5X is                    do not become the bottleneck (R3), and KARAT is the only
+the only type that meets both R1 and R2, providing 19× the              class in Fig. 7c that meets all four requirements.
+capacity/W of HBM3 at 0.8× its bandwidth/W. Its PHY, how-               KARAT node design. Each KARAT node comprises 32
+ever, requires at least 5.9× more shoreline per unit bandwidth          KARAT devices, a PCIe/CXL switch, and a host CPU, provi-
+than HBM [14], [53], [85], so a fixed-size die hosts far fewer          sioned to match both the accelerator TDP and the aggregate
+channels and a drop-in replacement of a GPU’s HBM would                 memory bandwidth of an 8-GPU node (Table V). Under
+reduce both capacity and bandwidth. We instead spread the               equal power and bandwidth, it holds 14× more memory
+memory across many smaller dies, whose perimeter shrinks                at roughly half the BF16 throughput—a trade that favors
+more slowly than their area and which therefore expose more             the offloaded operations, which are memory bandwidth- and
+aggregate shoreline for the same total die area.                        capacity-bound. Each node connects to the GPU pool through
+Compute provisioning. We build the GPNM cores as a                      scalable interconnect, and its host CPU manages task schedul-
+compute engine of GPU SM-like cores [32], [38] and size                 ing and execution within the node.
+it to the device’s LPDDR5X-9600 bandwidth of 1.2 TB/s:
+holding this bandwidth fixed, we sweep the core count and               E. Opportunistic, Fine-grained Micro-batch Scheduling
+measure indexer scan latency and power (Fig. 7a–b) across                 While micro-batching and pipelining overlap GPU exe-
+target LLMs. Latency improves only up to 18 cores, beyond               cution with KARAT execution, significant pipeline bubbles
+which additional cores add power and area with little benefit,          can still arise on the GPUs because of the communication
+so we provision 18 cores for the indexer scan and attention             phases interleaved between GPU kernels within a micro-batch.
+operations. Even with these cores and a 15 MB L2 cache—                 Prior micro-batching approaches for offloading the attention
+retained from the SM-based baseline we model in §IV-F—the
+LPDDR5X PHY and memory controllers occupy 166 mm2 , or                                            TABLE V
+                                                                        C OMPARISON OF EXAMPLE GPU AND KARAT NODES . T HE HOST CPU IS
+58% of the 286 mm2 die, confirming that the device remains                  IDENTICAL FOR BOTH NODE TYPE AND OMITTED FOR BREVITY.
+memory-centric. Finally, we configure the PCIe interface as                                                          GPU node                                      KARAT node
+×4 and cap the TDP at 175 W, a quarter of the H200’s 700 W,                             Devices                      8 GPUs                                      32 KARAT devices
+                                                                                      Power (kW)                   5.6 (8×0.7)                                     5.6 (32×0.175)
+so that four devices fit a single GPU’s power and lane budget.                    Memory capacity (TB)           1.13 (8×0.141)                                      16 (32×0.5)
+   The resulting device pairs 512 GB of LPDDR5X at 1.2 TB/s                      Memory bandwidth (TB/s)          38.4 (8×4.8)                                      38.4 (32×1.2)
+with a compute engine rated at 250 TFLOPS for FP8 and                                BF16 TFLOPS                 7912 (8×989)                                      4000 (32×125)
+
+
+
+
+                                                                    6
+                                                                                        μB0      μB1     GPU→KARAT      KARAT→GPU Cmb Combine          Dsp Dispatch
+                                                                                        μB0      μB1    GPU→KARAT       KARAT→GPU Cmb
+                                                                                                                        KARAT→GPU    Cmb Combine      Dsp
+                                                                                                                                                      Dsp Dispatch
+layer [31], [94], [101] partition the operations of an LLM              GPU DP0,EP0
+                                                                                        μB0
+                                                                                       QKV
+                                                                                                μB1
+                                                                                               Oproj
+                                                                                                        GPU→KARAT
+                                                                                                               MoEMoE            QKV Oproj
+                                                                                                                                           Combine
+                                                                                                                                                     MoE
+                                                                                                                                                           Dispatch
+                                                                        GPU DP0,EP0
+                                                                        GPU DP0,EP0    QKV
+                                                                                       QKV     Oproj
+                                                                                               Oproj           MoEMoE
+                                                                                                               MoEMoE            QKV
+                                                                                                                                 QKV Oproj
+                                                                                                                                      Oproj         MoE
+                                                                                                                                                     MoE
+into two sets of successive kernels, one compute-bound and              GPU DP1,EP1
+                                                                        GPU DP1,EP1
+                                                                                       QKV
+                                                                                       QKV
+                                                                                       QKV
+                                                                                               Oproj
+                                                                                               Oproj
+                                                                                               Oproj
+                                                                                                                 MoE
+                                                                                                                MoE
+                                                                                                                MoE
+                                                                                                                                 QKV Oproj
+                                                                                                                                 QKV
+                                                                                                                                 QKV Oproj
+                                                                                                                                      Oproj
+                                                                                                                                                       MoE
+                                                                                                                                                      MoE
+                                                                                                                                                       MoE
+                                                                        GPU DP1,EP1
+                                                                        Network                        Dsp                  Cmb              Dsp                Cmb
+the other memory-bound. The memory-bound kernels run on                 Network
+                                                                        Network                        Dsp
+                                                                                                       Dsp                  Cmb
+                                                                                                                            Cmb              Dsp
+                                                                                                                                             Dsp               Cmb
+                                                                                                                                                                Cmb
+                                                                        KARAT DP0
+                                                                        KARAT DP0
+                                                                               DP0
+                                                                                                Indexer Attn
+                                                                                               Indexer  Attn
+                                                                                                                    Scheduling
+                                                                                                                    Scheduling
+                                                                                                                                          Indexer
+                                                                                                                                         Indexer
+                                                                                                                                                     Attn
+                                                                                                                                                    Attn
+the memory-side compute units, while the GPU executes the               KARAT
+                                                                        KARAT DP1
+                                                                        KARAT DP1
+                                                                               DP1
+                                                                                               Indexer Attn
+                                                                                                 Indexer Attn
+                                                                                                 Indexer Attn
+                                                                                                          Attn
+                                                                                                                   Scheduling
+                                                                                                                     granularity
+                                                                                                                    granularity
+                                                                                                                                         Indexer
+                                                                                                                                         Indexer
+                                                                                                                                        Indexer
+                                                                                                                                                     Attn
+                                                                                                                                                   Attn
+                                                                                                                                                   Attn
+                                                                        KARAT                   Indexer             granularity         Indexer    Attn
+compute-bound sequence—output projection, FFN/MoE, and                                                                                                                      Time
+                                                                                                                                                                            Time
+                                                                                                                                                                            Time
+QKV projection. We refer to this approach as static, coarse-                                    (a) Baseline SCMS, GPU-bound scenario
+
+grained micro-batch scheduling (SCMS).                                  GPU DP0,EP0
+                                                                        GPU DP0,EP0
+                                                                        GPU DP0,EP0
+                                                                                      Oproj
+                                                                                      Oproj
+                                                                                      Oproj
+                                                                                               QKV
+                                                                                               QKV
+                                                                                               QKV
+                                                                                                                  MoE
+                                                                                                                  MoE
+                                                                                                                  MoE
+                                                                                                                            Oproj
+                                                                                                                            Oproj
+                                                                                                                            Oproj
+                                                                                                                                    QKV
+                                                                                                                                    QKV
+                                                                                                                                    QKV
+                                                                                                                                                MoE
+                                                                                                                                                MoE
+                                                                                                                                                MoE                    Reduced
+                                                                                                                                                                       Reduced
+                                                                                                                                                                                    0
+                                                                                                                                                                                   00
+                                                                        GPU DP1,EP1   Oproj    QKV               MoE        Oproj   QKV          MoE                   Reduced
+                                                                                                                                                                         latency
+                                                                        GPU DP1,EP1   Oproj    QKV               MoE        Oproj   QKV          MoE                    latency
+                                                                                      Oproj    QKV               MoE        Oproj   QKV          MoE
+   A key limitation of SCMS is that, when expert parallelism            GPU DP1,EP1
+                                                                        Network
+                                                                        Network                Dsp
+                                                                                               Dsp
+                                                                                                                             Cmb
+                                                                                                                            Cmb
+                                                                                                                                    Dsp
+                                                                                                                                    Dsp
+                                                                                                                                                             Cmb
+                                                                                                                                                             Cmb
+                                                                                                                                                                        latency
+                                                                        Network                Dsp                          Cmb     Dsp                      Cmb
+spans multiple nodes, the communication for dispatching and             KARAT DP0
+                                                                        KARAT DP0
+                                                                        KARAT DP0
+                                                                                                          Indexer Attn
+                                                                                                         Indexer Attn
+                                                                                                         Indexer
+                                                                                                                                                  Indexer
+                                                                                                                                                 Indexer
+                                                                                                                                                              Attn
+                                                                                                                                                             Attn
+                                                                        KARAT DP1                          Indexer Attn
+                                                                                                                     Attn                        Indexer
+                                                                                                                                                 Indexer      Attn
+                                                                                                                                                            Attn
+                                                                        KARAT DP1                          Indexer Attn                         Indexer     Attn
+combining leaves the GPUs idle for a substantial fraction               KARAT DP1                         Indexer Attn                          Indexer     Attn
+                                                                                                                                                                            Time
+                                                                                                                                                                            Time
+                                                                                                                                                                            Time
+of the time (Fig. 8a). Moreover, this communication latency                                     (b) Proposed OFMS, GPU-bound scenario
+grows with the batch size, which itself scales with total system        GPU DP0,EP0
+                                                                        GPU DP0,EP0   Oproj
+                                                                                      Oproj
+                                                                                                         MoE
+                                                                                                         MoE
+                                                                                                         MoE
+                                                                                                                            QKV
+                                                                                                                            QKV     Oproj
+                                                                                                                                    Oproj            MoE
+                                                                                                                                                     MoE
+                                                                        GPU DP0,EP0   Oproj                                 QKV     Oproj            MoE
+                                                                        GPU DP1,EP1
+                                                                            DP1,EP1   Oproj             MoE                 QKV     Oproj             MoE
+memory capacity (§II-C). The idle time is especially waste-             GPU
+                                                                        GPU DP1,EP1
+                                                                        Network
+                                                                                      Oproj
+                                                                                      Oproj
+                                                                                              Dsp
+                                                                                                        MoE
+                                                                                                        MoE
+                                                                                                                    Cmb
+                                                                                                                            QKV
+                                                                                                                            QKV
+                                                                                                                                    Oproj
+                                                                                                                                    Oproj
+                                                                                                                                            Dsp
+                                                                                                                                                      MoE
+                                                                                                                                                      MoE
+                                                                                                                                                                  Cmb
+                                                                        Network               Dsp                   Cmb                     Dsp                  Cmb
+ful when the KARAT device finishes ATTEND early—either                  Network
+                                                                        KARAT DP0
+                                                                        KARAT  DP0
+                                                                                              Dsp
+                                                                                                       Indexer
+                                                                                                      Indexer
+                                                                                                                    Cmb
+                                                                                                                           Attn
+                                                                                                                           Attn
+                                                                                                                                            Dsp
+                                                                                                                                              Indexer
+                                                                                                                                             Indexer
+                                                                                                                                                                  Cmb
+                                                                                                                                                               Attn
+                                                                                                                                                               Attn
+                                                                        KARAT DP0                     Indexer              Attn              Indexer           Attn
+because severe expert skew prolongs the MoE stage on the                KARAT DP1
+                                                                        KARAT  DP1
+                                                                        KARAT DP1
+                                                                                                     Indexer
+                                                                                                    Indexer
+                                                                                                    Indexer
+                                                                                                                        Attn
+                                                                                                                        Attn
+                                                                                                                        Attn
+                                                                                                                                                 Indexer
+                                                                                                                                                Indexer
+                                                                                                                                                Indexer
+                                                                                                                                                                    Attn
+                                                                                                                                                                    Attn
+                                                                                                                                                                    Attn
+                                                                                                                                                                            Time
+                                                                                                                                                                            Time
+GPU, or because the current attention layer has no indexer as                                 (c) Proposed OFMS, KARAT-bound scenario                                       Time
+a result of cross-layer index reuse [25].                              Fig. 8. Timeline showing different micro-batch scheduling approaches with
+   To overcome this limitation, we propose opportunistic, fine-        two micro-batches (µB0, µB1).
+grained micro-batch scheduling (OFMS), illustrated in Fig. 8b.
+As soon as ATTEND completes for a micro-batch (µB0) and
+                                                                       Algorithm 1 CMR. M : the two micro-batches; D: KARAT
+its output reaches the GPUs, we launch its output projection,
+                                                                       devices; Rd : requests whose KV resides on d; L(r): context
+provided the GPUs are idle waiting on the MoE combining
+                                                                       length  of r; |m|: number of requests in m; ℓ(m, d) =
+of the other micro-batch (µB1). Its MoE dispatch then follows          P
+immediately, overlapping with the QKV projection that fol-                r∈m∩Rd L(r).
+
+lows the earlier combining (µB1). GPU idle time is thereby              1: m ← ∅ ∀m ∈ M                         ▷ empty every micro-batch
+                                                                        2: for all d ∈ D do
+substantially reduced.
+                                                                        3:     for all r ∈ S ORT D ESC(Rd , L) do   ▷ decreasing ctx. len.
+   Opportunistic overlapping is not always possible (Fig. 8c):          4:         m∗ ← arg minm∈M ℓ(m, d), |m|
+under a long context, the indexer scan and ATTEND may be                5:         m∗ ← m∗ ∪ {r}
+slow enough that the output of µB0 does not arrive before the           6:     end for
+QKV projection of µB1 begins. OFMS therefore reorders only              7: end for
+when the opportunity actually exists and otherwise falls back
+to the SCMS order, adapting to the runtime latency of each
+operation rather than committing to a fixed pattern in advance.        appended to the existing composition. The wide variance in
+It thus does not perform worse than SCMS, and our evaluation           context length across requests can therefore leave the two
+shows that this flexibility improves performance across a range        micro-batches unbalanced.
+of LLMs and workloads.
+                                                                          We propose context-length-aware micro-batch rebalancing
+   OFMS can be implemented in a fully decentralized manner.
+                                                                       (CMR), which repartitions the requests across the two micro-
+Each data-parallel rank schedules its own micro-batches, and
+                                                                       batches whenever a request finishes or is admitted. Let Rd
+within a rank each worker (a GPU or a KARAT) dispatches
+                                                                       denote the requests whose KV cache resides on KARAT
+operations from its own queue, switching micro-batches only
+                                                                       device d, let L(r) denote
+                                                                                               P the context length of request r,
+when the current operation blocks on a transfer. No global
+                                                                       and let ℓ(m, d) =         r∈m∩Rd L(r) denote the aggregate
+scheduler or shared state is needed, since each decision
+                                                                       context length that micro-batch m places on d. Algorithm 1
+inspects only the local queue head. Nor does the schedule add
+                                                                       empties every micro-batch (line 1) and partitions each Rd from
+any cross-rank synchronization beyond the all-to-all dispatch
+                                                                       scratch in order of decreasing context length (line 3), assigning
+and combine that expert parallelism already performs.
+                                                                       each request to the micro-batch of smallest ℓ(m, d) (line 4);
+F. Context-length-aware Micro-batch Rebalancing                        ties are resolved by micro-batch size |m|. CMR reassigns
+                                                                       every request rather than only the newly admitted one, which
+   Each batch is split into two micro-batches that pipeline
+                                                                       corrects imbalance that has already accumulated.
+the GPU and the KARAT devices. On the KARAT devices,
+the execution time of a micro-batch scales with its aggregate             CMR incurs little overhead. It moves no data between
+context length, so an imbalance in aggregate context length            KARAT devices, since it changes only the micro-batch a
+between the two micro-batches lengthens the interval during            request belongs to and not the device that holds its KV cache.
+which the GPU waits for the longer one. Prior approaches [31],         Its computation is one sort of Rd per device on each rebalance.
+[65], [101] balance the micro-batches by request count and             Between rebalances, ℓ(m, d) drifts by at most the difference in
+overlook the aggregate context length; moreover, they do               request count on d, negligible relative to contexts of hundreds
+not revise the partition, since newly admitted requests are            of thousands of tokens, so no further trigger is needed.
+
+
+
+                                                                   7
+G. Workload-Aware System Configuration Search                                                           TABLE VI
+                                                                                            E VALUATED DEVICE CONFIGURATION .
+   A KARAT system is heterogeneous: GPU and KARAT
+nodes have distinct characteristics, so combining them in the              Component                            Configuration
+right proportion is essential. The best proportion also depends                               132 SMs @ 1.98 GHz, 141 GB HBM3e @ 4.8 TB/s,
+                                                                         H200 GPU [1]
+                                                                                                    PCIe5/CXL ×16 (64 GB/s), TDP: 700 W
+on the model and on the degrees of parallelism it admits,                                     H200 + Logic-PIMs (×4 internal BW, 153 TFLOPS),
+                                                                          Duplex [94]
+which affect performance substantially. To explore this design                                                  TDP: 1000W
+space, we search for the system configuration that maximizes                                    80-channel HBM3-PIMs with 3.35TB/s, 67.2GB∗
+                                                                          AttAcc [68]
+                                                                                                     PCIe5/CXL ×4 (16 GB/s), TDP: 120W
+throughput under iso-power and SLO constraints, using a                                                   8 TFLOPS (BF16) @ 1 GHz
+                                                                          SPNM [37],
+workload profile and a measured operation-latency lookup                  [70]
+                                                                                                    LPDDR5X (1.2TB/s, 512GB from 64ch)
+table (LUT) for the model. The search space consists of (i)                                          PCIe5/CXL ×4 (16 GB/s), TDP: 150W
+                                                                                                         18 GPNM cores @ 1.83 GHz,
+the ratio of GPU to KARAT nodes, (ii) the expert parallelism                                   250 / 125 TFLOPS (FP8 / BF16), 15 MB L2 cache
+degree, and (iii) the attention tensor parallelism degree. For            KARAT
+                                                                                                    LPDDR5X (1.2TB/s, 512GB from 64ch)
+each configuration, we compute the throughput at the largest                                         PCIe5/CXL ×4 (16 GB/s), TDP: 175W
+                                                                         ∗
+batch size that meets the SLO constraint. The space is discrete            The AttAcc work [68] did not address the capacity impact of PIM, but we assume
+                                                                        the HBM DRAM die remains the same to preserve yield while bank area is reduced to
+and contains only hundreds of points, so an exhaustive grid             accommodate PIM units with a 14.59% area overhead. Assuming the banks occupy 90%
+search completes in minutes.                                            of the die (as TSVs use ∼10% [69]), the memory capacity is reduced by 16% from the
+                                                                        original 80 GB HBM3.
+
+                       IV. E VALUATION
+                                                                                                       TABLE VII
+A. Methodology                                                                                 W ORKLOAD CHARACTERISTICS .
+
+System configuration. We evaluated the decode pool un-                     Workload       Avg. turns     Avg. ctx.    Peak ctx.     Pref./Dec.    Reuse
+der prefill–decode disaggregation, where the two pools were                SWE-pro                30         63K      295K          324/263       97%
+                                                                           SWE-chat               39         81K      1.06M         387/47        97%
+provisioned independently, as in deployment practice [61],                 KVCT                   48        144K      894K          647/218       94%
+[72], [73], [99]. All workloads ran at 8-node scale; node                 Real agentic traces: SWE-pro [18] is a Codex trace [34]; SWE-chat [10] and
+and device configurations were as given in Tables VI and V.              KVCT [22] from Claude Opus. Ctx. is the context length in tokens, Pref./Dec. the
+                                                                         median prefill and decode tokens per turn, and Reuse the fraction of KV cache read
+The baseline used 64 H200 GPUs (8 nodes × 8 GPUs), and                   from earlier turns.
+for every other system under comparison we chose, among
+all valid node-type combinations, the configuration whose               Models. We evaluated three state-of-the-art models with
+aggregate TDP was closest to that of the baseline. Both                 model-native sparse attention, one from each mechanism fam-
+node types provided 400 GB/s of aggregate per-node inter-               ily classified in §II-B: GLM-5.2 [25], MiniMax-M3 [43],
+node bandwidth, matching DGX H200 [58]. For each system,                and DeepSeek-V3.2 [16] (Table II). Weights are FP8 for
+we then selected the expert-parallel (EP) and tensor-parallel           DeepSeek-V3.2 and BF16 for the other two, and the KV cache
+(TP) degrees per model and workload profile using the search            is BF16 throughout. Index keys follow each indexer’s defini-
+method in §III-G, following industry practice [59], [62], [89].         tion: FP8 for the two DSA models and BF16 for MiniMax-M3.
+Baselines. The baselines cover the alternatives examined in             For training-free sparse attention, we used LLaMA3-70B [26]
+§II-D. GPU-only serves all layers on H200 GPUs, so the KV               in BF16 as the base model.
+cache and index keys must fit in HBM. HiSparse [87] adds                Workloads. We used three real agentic traces (Table VII):
+capacity by offloading the KV cache to host DRAM (2 TB                  SWE-Bench-Pro (SWE-Pro) [18], SWE-chat [10], and KV-
+DDR5 per GPU node) and caching the selected entries in                  cache-tester (KVCT) [22]. Each run is closed-loop at a fixed
+HBM; we assumed its reported maximum hit rate of 95%                    concurrency N : N sessions are in flight at all times, a session
+and charged transfers at data size over PCIe bandwidth, both            issues its next turn only after the previous one completes,
+of which favor it. Duplex [94] and AttAcc [68] place special-           and a session that ends is immediately replaced by a new
+purpose compute in memory, the former by adding PIM units               one drawn from the trace with replacement, so the workload
+to the GPU and the latter as a PIM-based heterogeneous                  follows the trace distribution regardless of run length. The
+system. Neither supports MLA, so AttAcc appears only for                initial N sessions start at a random turn to avoid a cold-start
+MiniMax-M3, and Duplex accelerates only the MoE layers on               transient, while replacements start at their first turn. We swept
+the two MLA models. SPNM [37], [70] places special-purpose              N and report the highest decode throughput (tokens/s) after
+compute in LPDDR5X-based CXL memory; we enabled its                     warm-up that meets a 100 ms P99 TBT SLO, normalized by
+micro-batching wherever it improved throughput. Table VI                TDP as system power cannot be equalized.
+lists the parameters we used. For training-free sparse attention,       Simulator. We used an in-house event-driven simulator for
+we evaluated one method from each selection family in                   LLM serving, built following the approach of LLMServ-
+Table I: page-based Quest [83], clustering-based STARC [20],            ingSim [13]. The simulator obtained the latency of each
+and hash-based MagicPIG [12]. MagicPIG targets the CPU,                 operation from a lookup table populated by offline profiling.
+but the GPU outperformed it at this scale, so we used the GPU.          We profiled H200 operation latencies on real hardware. For
+When an evaluated device could not execute an operation                 KARAT we used an H200 MIG 1g.35gb instance [63],
+required by a workload, we ran that operation on the GPU.               which provides the same memory bandwidth, and scaled the
+
+
+
+                                                                    8
+                                    GPU-only (=1)                HiSparse                Duplex                                             AttAcc                                                            SPNM                                                               Proposed
+
+
+
+
+   Norm. throughput/TDP
+                                          Model-native sparse attention                 Training-free sparse attention (LLaMA3-70B)                                                                                           Dense attention
+                                             6.1                                                      4.8                                              4.5
+                          4
+
+                          3
+                                                                                                                                                                                                                                                                                                     2.23
+
+
+
+
+       (tokens/s/W)
+                          2                                                                                                                                                                                                                                                        1.09
+                                                                                                                                                                                                                                                                                   1.12
+                                                                                                                                                                                                                                                                                   1.19
+                          1
+
+                          0
+                                  ro    at VCT      ro    at VCT      ro    at VCT      ro    at VCT      ro    at VCT      ro    at VCT      ro    at VCT                                                                                                                                     N
+                               E-p E-ch    K     E-p E-ch    K     E-p E-ch    K     E-p E-ch    K     E-p E-ch    K     E-p E-ch    K     E-p E-ch    K                                                                                                                                EA
+                          SW                   SW SW             SW SW             SW SW             SW SW             SW SW             SW SW                                                                                                                                   GM
+                                 SW
+                                   GLM-5.2          MiniMax-M3      DeepSeek-V3.2         Quest                              STARC                                             MagicPIG                                             LLaMA3-70B
+
+Fig. 9. Throughput per TDP under a 100 ms P99 TBT SLO, normalized to GPU-only for the same model and trace. Model-native sparse attention uses
+GLM-5.2, MiniMax-M3, and DeepSeek-V3.2; training-free and dense attention use LLaMA3-70B. Bars above the axis limit are clipped and labeled. AttAcc
+does not support MLA, so it appears only for MiniMax-M3 among the model-native models and is excluded from the geometric mean.
+
+SM count [60]. We modeled communication latency with                                                               Dense FC                      MoE                   Attend                 Indexer                     Disp                   Comb                   KV transfer                         Stall
+
+ASTRA-sim [84], assuming CXL-switched inter-node links                                                                244        1.1k       294      888    3.9k       4.1k    293        673        251      164      2.5k   4.1k       3.9k     338        1.3k       353      726    3.5k       4.8k
+                                                                                                  Iteration time
+                                                                                                              100
+with a 600 ns round-trip latency [45], [100]. For MoE layers,                                                  75
+
+we assigned tokens to experts by uniform sampling; §IV-D                                            breakdown  50
+                                                                                                               25
+examines the effect of skew. For prior work, we used the                                                (%)     0
+
+                                                                                                                                            Duplex                     KARAT                         Duplex   AttAcc                     KARAT                          Duplex                     KARAT
+                                                                                                                      GPU-only                                                 GPU-only                                                           GPU-only
+                                                                                                                                                     SPNM                                                              SPNM                                                      SPNM
+                                                                                                                                 HiSparse                   w/o OFMS                      HiSparse                            w/o OFMS                       HiSparse                   w/o OFMS
+simulators released by the respective authors: AttAcc [78],
+Duplex and SPNM [79], and STARC [19]. Each run spanned
+                                                                                                                                      GLM-5.2                                                MiniMax-M3                                             DeepSeek-V3.2
+250K generated tokens or 300 s of simulated time, whichever
+occurred first, and we excluded the first 20% as warmup.                                          Fig. 10. Decode iteration time breakdown on the KVCT trace at the highest-
+                                                                                                  throughput operating point of each configuration under the 100 ms P99 TBT
+B. Performance Results                                                                            SLO. Numbers above the bars give the decode concurrency (k = 103 ).
+
+Model-native sparse attention. KARAT reached the highest
+                                                                                                  3.21×. The other platforms fell back to the GPU for operations
+throughput per TDP on every model and trace, 2.09–6.13×
+                                                                                                  they cannot perform, which left their PIM and PNM units
+that of GPU-only (Fig. 9). The gain came from larger batches:
+                                                                                                  underutilized. The S CORE operations of Quest and STARC
+offloading the KV cache and index keys to KARAT devices
+                                                                                                  are dot products followed by ranking, which SPNM supports,
+freed GPU HBM, so more sessions ran concurrently and the
+                                                                                                  and only the periodic re-clustering of STARC falls back to
+MoE and dense FC layers operated at a larger batch (Fig. 10).
+                                                                                                  the GPU. SPNM therefore achieved 2.00–4.80× speedups on
+The speedup grew with context length, from 2.09–2.42× on
+                                                                                                  these two methods, above KARAT. MagicPIG instead hashes
+SWE-pro to 2.98–6.13× on KVCT, whose sessions are the
+                                                                                                  each query with LSH, looks up the matching buckets, and
+longest. KARAT outperformed HiSparse by 1.14–2.18×. The
+                                                                                                  samples from them. SPNM can perform none of these, so all
+gap was narrowest on GLM-5.2, whose cross-layer index reuse
+                                                                                                  of its selection ran on the GPU, and KARAT achieved the
+fixes the selection for four layers at a time, letting the host-
+                                                                                                  highest improvement of 2.09–3.21×.
+side gather overlap with compute; on the other two models
+                                                                                                  Dense attention. For dense attention, KARAT achieved a
+the gather follows the indexer in every layer and cannot be
+                                                                                                  1.24–1.32× speedup. AttAcc was highest at 1.79–2.05×,
+hidden. KARAT also outperformed Duplex by 1.61–4.83×.
+                                                                                                  as dense attention is the low-OI GEMV it was built for,
+Duplex adds PIM compute to the GPU but no capacity, so its
+                                                                                                  and Duplex and SPNM achieved 1.38–1.46× and 1.43–1.47×,
+concurrency stayed at the GPU-only level, and its PIM units
+                                                                                                  respectively. HiSparse instead slowed down to 0.12–0.13×,
+are provisioned for an OI of 8, below the core attention of
+                                                                                                  because without sparsity every token crosses the host link.
+all three models (16 to 228). AttAcc supports only MiniMax-
+M3, where KARAT led by 2.46–9.03×. Its 2.2 TB capacity                                            Summary. Across all workloads and traces, KARAT achieved
+per node is well below the 16 TB of a KARAT node, so                                              a geometric mean speedup of 2.23× in throughput per TDP
+concurrency fell as context grew, and its PIM compute is                                          over GPU-only. SPNM, Duplex, and HiSparse achieved 1.19×,
+likewise provisioned for low OI. SPNM has the same LPDDR5X                                        1.12×, and 1.09×, respectively. SPNM has the same LPDDR5X
+capacity as KARAT, but fell below GPU-only on GLM-5.2 and                                         capacity as KARAT, so KARAT’s 1.87× advantage comes
+DeepSeek-V3.2 (0.14–0.57×). Its 8 TFLOPS slowed down the                                          from the compute placed next to that capacity.
+indexer scan of OI 64 or 128. On MiniMax-M3, whose indexer
+                                                                                                  C. Iteration Time Breakdown
+runs at OI 4, it reached 1.50–2.42×, and KARAT led by 1.23–
+1.39×. The SPNM results show that increasing capacity is not                                         Fig. 10 breaks down decode time on the KVCT trace at
+sufficient on its own. A device must satisfy both the capacity                                    the highest-throughput operating point under the SLO, with
+and the compute throughput the workload demands.                                                  the sustained concurrency above each bar. GPU-only sustained
+Training-free sparse attention. KARAT supported all three                                         253–339 sessions, and the dense FC and MoE layers accounted
+S ELECT variations and improved over GPU-only by 1.36–                                            for 58–74% of the iteration, as a small batch cannot amortize
+
+
+
+                                                                                              9
+                            w/o OFMS      w/o CMR     Proposed                   0.84                                        GLM-5.2       MiniMax-M3                           10 GPNM cores      26 GPNM cores
+     Norm.       1.0
+                                                                                   0.95                                      DeepSeek-V3.2                                      18 GPNM cores (default)
+                                                                                    1.00
+                                                                                                                                                                                                          1.08
+   K tokens/s
+                                                                                                                                            1.02                                     0.83                        0.73
+
+
+                                                                                                Norm. tokens/s                                                 Norm. tokens/s
+                                                                                                                            0.74     0.97
+                                                                                                                                     0.96   1.04          0.96                                0.71
+                                                                                                                 1.0          0.92
+                                                                                                                           0.68
+                                                                                                                                                          0.94             1.0         1.02      1.01   0.67        1.04
+                 0.5
+                      ro chat VCT -pro chat VCT -pro chat VCT EAN                                                0.5                                                       0.5
+                  E-p    -    K WE     E-    K WE    E-    K GM
+                SW SWE           S  SW         S  SW
+                         GLM-5.2      MiniMax-M3   DeepSeek-V3.2
+                                                                                                                 0.0                                                       0.0
+                  Fig. 11. Performance impact of disabling OFMS and CMR.                                                   ×0.25 ×0.5 ×2 ×10 ×100                                   GLMMiniMaexepSeekGMEAN
+                            GPU-only     GPUs    KARATs                                                                     Link bandwidth Link latency                                    D
+        Norm.Utilization
+                   90
+                                                                                                                                      (a)               (b)                                       (c)
+                           Uniform     Skew   Skew + EPLB
+                   60                                                                           Fig. 13. Sensitivity of KARAT to (a) GPU–KARAT link bandwidth, (b)
+   throughput/TDP(%)
+                     3
+                                                                                                GPU–KARAT link latency, and (c) KARAT core count, across three models
+                   302
+                             GLM-5.2            MiniMax-M3       DeepSeek-V3.2                  and the geometric mean of the three agentic traces. Throughput is normalized
+     (tokens/s/W)
+                     1
+                                                                                                to the default configuration.
+                     0
+                           ly   e       d       ly   e       d       ly   e      d
+                        -on pars ropose      -on pars ropose      -on pars ropose
+                     GPU HiS   P          GPU HiS   P          GPU HiS   P                                                     SWE-pro                 SWE-chat                          KVCT
+                              GLM-5.2               MiniMax-M3       DeepSeek-V3.2
+                                                                                                                      64                0.93                      0.72                            0.42           2.47
+
+
+
+
+                                                                                                  DeepSeek GLM MiniMax
+Fig. 12. Normalized throughput per TDP at each configuration’s best-                                                  32           1.68 0.77                 1.35 0.60                       0.83 0.35
+                                                                                                                                                                                                                 1.30
+throughput operating point. Each bar is the geometric mean over three agentic                                         16      2.47 1.66 0.48            1.99 1.34 0.37                  1.24 0.82 0.22
+traces.                                                                                                                8 1.37 2.03 1.65 0.16       1.30 1.91 1.34 0.16             1.10 1.20 0.81 0.13           0.13
+
+
+
+                                                                                                                                                                                                                        Tokens/s/W
+                                                                                                                      64                  0.75                   0.57                             0.32           2.58
+                                                                                                                      32             2.58 0.44              2.58 0.37                        2.48 0.19           1.31
+their weight reads. KARAT sustained 4,017–5,055 sessions,
+
+
+                                                                                                   MoE EP MoE EP MoE EP
+                                                                                                                      16        1.27 2.07 0.07         1.27 2.07 0.07                   1.20 1.94 0.05           0.05
+and those layers fell to 29–42%. The gain therefore came from                                                         64                1.31                      1.07                            0.60           2.28
+serving more sessions at once.                                                                                        32           2.28 1.16                 1.96 0.96                       1.38 0.52
+                                                                                                                                                                                                                 1.21
+                                                                                                                      16      1.74 2.28 0.80            1.74 1.96 0.61                  1.68 1.38 0.35
+   SPNM sustained 733–2,539 sessions despite having the same                                                           8 0.86 1.59 2.21 0.29       0.86 1.59 1.95 0.23             0.84 1.41 1.34 0.14           0.14
+LPDDR5X capacity as KARAT. The indexer and stall time                                                                      8   16 32 64
+                                                                                                                         224 192 128 0
+                                                                                                                                                     8   16 32 64
+                                                                                                                                                   224 192 128 0
+                                                                                                                                                                                     8   16 32 64
+                                                                                                                                                                                   224 192 128 0
+together accounted for 33–65% of its iteration, and the indexer                                                                             # of GPUs / # of KARATs
+alone for 42% on DeepSeek-V3.2, whose indexer runs at an                                        Fig. 14. Iso-power (44.8 kW) design space exploration over the GPU-to-
+OI of 128. The resulting iteration time leaves no room for a                                    KARAT device split (x-axis) and the MoE EP degree (y-axis). Cells report
+                                                                                                decode tokens/s/W under a 100 ms TBT SLO on a per-panel color scale, with
+larger batch under the TBT SLO, so its capacity cannot be                                       the red box marking the optimum. The rightmost column (64/0) is the all-
+translated into concurrency.                                                                    GPU baseline, and all other cells offload the indexer scan and attention to
+   Duplex offloaded the MoE layers to its PIM units, but                                        KARAT. GLM-5.2 omits EP 8, as its weights exceed HBM.
+its concurrency remained at 254–354 sessions, as it adds no
+capacity. AttAcc sustained only 164 sessions on MiniMax-M3,                                     their throughput under uniform routing on all three models.
+fewer than GPU-only. HiSparse sustained 674–1,340 sessions,                                     GPU-only recovered only on DeepSeek-V3.2 and reached
+held below KARAT by host memory capacity.                                                       0.75× on MiniMax-M3. On GLM-5.2 it dropped further, from
+                                                                                                0.80× under skewed routing to 0.72×, because the redundant
+D. Ablation and Sensitivity Analysis                                                            experts consume the HBM capacity that GPU-only lacks.
+Scheduling. Disabling OFMS, which reverts the schedule to                                       Link and core count. We swept the GPU–KARAT link
+the static, coarse-grained order of §III-E, reduced throughput                                  and the KARAT core count around the default configuration
+by 16% in geometric mean (Fig. 11). It also increased stall                                     (Fig. 13). For the link, we varied only the bandwidth and la-
+time (Fig. 10), and the throughput loss was largest where that                                  tency of the transfers between the GPU nodes and the KARAT
+increase was largest. On DeepSeek-V3.2 with KVCT, stall                                         nodes, leaving the expert all-to-all at its default setting, so that
+time grew from 4% of the iteration to 23% and throughput                                        the sweep only affects the path KARAT introduces. Halving
+fell to 0.67×. Disabling CMR reduced throughput by 5% in                                        the bandwidth cost at most 4% of the throughput, and doubling
+geometric mean, most pronounced on DeepSeek-V3.2 with                                           it resulted in a gain of at most 4%. Quartering it cost 8–
+KVCT at 21%, and the effect scales with the variance of                                         32%. Raising the latency by 10× had a negligible effect, and
+context length within a micro-batch. Both mechanisms raised                                     raising it by 100× cost at most 6% of the throughput. Adding
+the utilization of the GPU and the KARAT devices together.                                      8 cores to the default of 18 resulted in a 3.8% throughput
+Disabling OFMS reduced GPU utilization by 8.5–10.4% and                                         gain in geometric mean, and DeepSeek-V3.2 gained the most,
+KARAT utilization by 9.4–13.6%, and disabling CMR reduced                                       at 8%, as it runs at the highest OI (Table II). Reducing the
+them by at most 7.2% and 6.3%, respectively.                                                    core count by 8 cost 27% of the throughput in geometric mean,
+Expert load skew. So far we assumed uniform expert routing.                                     as 10 cores cannot sustain the retrieval indexer at its OI. The
+We now evaluated KARAT under the routing distribution mea-                                      resources within the device are therefore provisioned to match
+sured on the coding workload of a public trace dataset [93], the                                the intensity of the operations it runs.
+most skewed workload in that dataset (Fig. 12). Skewed rout-
+ing lowered throughput for every configuration, and KARAT                                       E. System Design Space Exploration
+still outperformed GPU-only by 2.4–3.9× and HiSparse by                                            We searched a grid of four GPU-to-KARAT device count
+1.2–1.8×. The Expert Parallelism Load Balancer (EPLB) [16]                                      splits and four MoE EP degrees for each model and workload
+replicates the popular experts and places one redundant ex-                                     under a 44.8 kW iso-power budget and the 100 ms TBT SLO,
+pert per EP rank. It restored KARAT and HiSparse to                                             following §III-G (Fig. 14). The all-GPU column reached its
+
+
+
+                                                                                           10
+highest throughput per TDP at EP 64 on every model and                 B. Sparse Attention Algorithms
+workload, as distributing the expert weights across more GPUs             Sparse attention reduces the work of a decoding step by
+is the only way to free HBM for the KV cache. Once KARAT               attending to a subset of the context. Eviction-based methods
+devices hold the KV cache, the best-performing configuration           bound the footprint by discarding KV pairs [46], [86], [95],
+moved to EP 16–32, where the expert all-to-all carries less            whereas retrieval-based methods retain the full cache and
+data, and delivered 1.7–7.8× the throughput per TDP of the             select the relevant tokens with an indexer at every step. The
+all-GPU column. On DeepSeek-V3.2 the best configuration                indexers differ in score function, selection granularity, and
+also shifted toward more KARAT devices as the average                  cadence (Table I). Training-free methods score pages with
+context length grew, from 32 GPUs with 128 KARAT devices               representative keys [83], cluster the keys [11], [20], or hash
+on SWE-pro and SWE-chat, whose average contexts are 63K                them [12]; MagicPIG and RetroInfer run the indexer on the
+and 81K, to 16 GPUs with 192 KARAT devices on KVCT                     CPU, whose bandwidth and compute limit the O(L) scan.
+at 144K. The other two models kept the same split across all           Model-native designs train the indexer with the model [16],
+three workloads.                                                       [25], [43] and differ from one another in all three axes. Further
+                                                                       variants keep appearing, including block attention trained into
+F. KARAT Device Area and Power Estimation                              the model [24], [50], switchable dense–sparse attention [97],
+                                                                       and cross-layer index reuse [9], [25], so new models keep
+Area. We estimated the area of the KARAT device from the               changing the operations that a serving system runs.
+GH100 die breakdown [49], assuming the same 4 nm process.
+The 18 KARAT cores (SMs) occupy 86.2 mm2 at 4.79 mm2                   C. Offloading the KV Cache
+each, the 15 MB L2 cache 31.2 mm2 , and the PCIe PHY                     LMCache [3] and Mooncake [73] place the KV cache
+2.85 mm2 . We estimated the LPDDR5X PHY and memory                     in host DRAM, whose capacity is bounded by the number
+controller at 166 mm2 from a die shot [71]. The device totals          of DIMM slots, and HiSparse [87] adds a hot buffer in
+286 mm2 , 35% of the 814 mm2 GH100 die, of which the                   HBM to reduce the resulting transfers. CXL-attached memory
+LPDDR5X PHY and memory controller account for 58%.                     expands capacity further at low latency [45], [52], and several
+Power. We measured the dynamic power of the attention                  systems place the KV cache there [51], [90], [92], [100], while
+and retrieval indexer kernels on an H200 MIG 1g.35gb                   Strata [88] extends the hierarchy to storage and LIA [39]
+instance with no other instance active, reading the power              moves model parameters instead. These systems add capacity
+with nvidia-smi and taking the difference between load and             but leave the computation on the GPU, so the O(L) index
+idle. We then replaced the HBM3e energy with LPDDR5X                   scan and the gather of the selected entries cross a bandwidth-
+energy using the measured memory traffic, the HBM energy               and latency-limited link on every decoding step.
+breakdown [64], the LPDDR5X JEDEC specification [36],
+and product data [54]. The LPDDR5X PHY adds ∼63% to                    D. Hardware Architecture for LLM Decode
+the energy per accessed bit [40]. For static power, we scaled             Since decode is memory-bound, many architectures place
+the measured H200 idle power by the die area ratio without             compute near memory. AttAcc [68] offloads attention to
+subtracting any H200-specific block, yielding an upper bound.          HBM-PIM beside a GPU, NeuPIMs [31] beside an NPU,
+The maximum power we measured was 147.7 W, and we                      and CHIME [48] offloads it to DIMM-PIM; NeuPIMs also
+conservatively assume 175 W TDP, a quarter of the H200 TDP.            interleaves sub-batches so that the two device types run con-
+                                                                       currently. Duplex [94] raises the logic-die operational intensity
+                                                                       to serve GQA attention and MoE, and IANUS [81] and
+                    V. R ELATED W ORK
+                                                                       CENT [27] distribute the model across PIM and PNM devices.
+A. LLM Serving Systems                                                 All are provisioned for the low operational intensity of dense
+                                                                       MHA and GQA, below the intensity of MLA and of the
+   Prefill–decode disaggregation provisions the two phases             retrieval indexer (Table II). Those built on HBM or GDDR
+on separate pools [72], [99], and DynamoLLM [82] further               also provide far less capacity per watt than LPDDR (§III-D),
+provisions them by request length class using an output-               and PIM designs give up part of the array to logic, reducing
+length predictor [74]; KARAT targets the decode pool, where            usable capacity [44].
+the capacity limit binds. For MoE models, expert parallelism              LPDDR-based PNM and PIM designs instead attach large
+shards the experts across devices: DeepEP [96] optimizes               capacity to enable larger batches and longer contexts [70].
+the all-to-all dispatch and combine, MegaScale-Infer [101]             Meridian [47] uses LPDDR-based PIM to decompose doc-
+disaggregates the attention and MoE layers into separate pools,        ument attention for RAG, and HybridSpec [33] splits the
+and serving frameworks run attention data-parallel while the           draft and target models across a hybrid-bonding stack and
+experts stay expert-parallel [2], [42], [98]. These systems            LPDDR5X for speculative decoding. M2 NDP [28] makes the
+partition work across homogeneous GPU pools, so every pool             compute general-purpose, but provisions far less of it than the
+carries the same balance of memory and compute, and the                retrieval indexer requires. Beyond LPDDR, Raptor [56] stacks
+KV cache and index keys compete with the model weights                 logic on DRAM to stream the KV cache, and SHyLA [30]
+for HBM capacity.                                                      stores it in a 3D-stacked NVM–DRAM hybrid. Stratum [67]
+
+
+
+                                                                  11
+pairs GPUs with near-memory processing on monolithic 3D                              [8] Anthropic, “Introducing claude opus 4.6,” https://www.anthropic.com/
+DRAM and tiers expert weights by predicted usage, targeting                              news/claude-opus-4-6, 2026, large language model. Accessed via An-
+                                                                                         thropic API, Jul. 2026.
+the MoE layers rather than the KV cache. Hybe [55] pairs                             [9] Y. Bai et al., “Indexcache: Accelerating sparse attention via cross-layer
+GPUs with NPUs sized to saturate their memory bandwidth,                                 index reuse,” arXiv preprint arXiv:2603.12201, 2026.
+running prefill on the GPUs and decode on the NPUs.                                 [10] J. Baumann et al., “Swe-chat: Coding agent interactions from real
+                                                                                         users in the wild,” arXiv preprint arXiv:2604.20779, 2026. [Online].
+   Some designs run the token selection in the memory device,                            Available: https://arxiv.org/pdf/2604.20779
+each specialized to a single algorithm. SPNM designs select                         [11] Y. Chen et al., “Retroinfer: A vector-storage approach for scalable
+token pages in a CXL device [37], STARC [20] selects clusters                            long-context LLM inference,” CoRR, vol. abs/2505.02922, 2025.
+                                                                                         [Online]. Available: https://doi.org/10.48550/arXiv.2505.02922
+with PIM, and LongSight [75] selects by dot-product top-                            [12] Z. Chen et al., “Magicpig: LSH sampling for efficient
+k on a compute-enabled CXL expander [76]. HILOS [35]                                     LLM generation,” in The Thirteenth International Conference
+runs attention on near-storage accelerators, but targets of-                             on Learning Representations, ICLR 2025, Singapore, April
+                                                                                         24-28, 2025.         OpenReview.net, 2025. [Online]. Available:
+fline inference. None of these provides compute that is both                             https://openreview.net/forum?id=ALzTQUgW8a
+general-purpose and sized to the intensity of a retrieval in-                       [13] J. Cho et al., “Llmservingsim: A hw/sw co-simulation infrastructure for
+dexer. KARAT places general-purpose compute next to large                                llm inference serving at scale,” in 2024 IEEE International Symposium
+                                                                                         on Workload Characterization (IISWC), 2024, pp. 15–29.
+LPDDR5X capacity, sized to the operational intensity of the                         [14] Y. Choi et al., “37.3 a 2nm all-digital 14.4gb/s/pin lpddr6 phy with
+operations it runs, so the indexers that models define execute                           quarter-rate clocking architecture and multi-level fifo-based speculative
+where the KV cache and index keys reside.                                                dfe,” in 2026 IEEE International Solid-State Circuits Conference
+                                                                                         (ISSCC), vol. 69, 2026, pp. 628–630.
+                                                                                    [15] DeepSeek-AI, “Deepseek-r1: Incentivizing reasoning capability in
+                         VI. C ONCLUSION                                                 llms via reinforcement learning,” 2025. [Online]. Available: https:
+                                                                                         //arxiv.org/abs/2501.12948
+   In this work, we presented a heterogeneous decode-phase                          [16] DeepSeek-AI, “Deepseek-v3.2: Pushing the frontier of open large
+serving system for million-token contexts in LLMs that use                               language models,” 2025.
+retrieval-based sparse attention. Its GPU nodes hold the model                      [17] DeepSeek-AI et al., “Deepseek-v3 technical report,” CoRR, vol.
+                                                                                         abs/2412.19437, 2024. [Online]. Available: https://doi.org/10.48550/
+weights and run the projections and MoE layers, while                                    arXiv.2412.19437
+KARAT nodes hold the KV cache and index keys and run                                [18] X. Deng et al., “Swe-bench pro: Can ai agents solve long-
+every operation that reads them. A KARAT device combines                                 horizon software engineering tasks?” 2025. [Online]. Available:
+                                                                                         https://arxiv.org/abs/2509.16941
+large LPDDR capacity with general-purpose compute sized                             [19] EPIC Lab, Rensselaer Polytechnic Institute, “STARC,” https://github.
+for the retrieval indexer. To reduce pipeline bubbles between                            com/EPIC-RPI/STARC, 2025, accessed: 2026-08-01.
+the two device types, Opportunistic, Fine-grained Micro-                            [20] Z. Fan et al., “Starc: Selective token access with remapping and
+                                                                                         clustering for efficient llm decoding on pim systems,” in Proceedings
+batch Scheduling (OFMS) hides the expert all-to-all behind                               of the 31st ACM International Conference on Architectural Support
+the GEMMs of the other micro-batch. Context-length-aware                                 for Programming Languages and Operating Systems, Volume 2,
+Micro-batch Rebalancing (CMR) then equalizes the token                                   ser. ASPLOS ’26, 2026, p. 1863–1879. [Online]. Available:
+                                                                                         https://doi.org/10.1145/3779212.3790226
+counts of the two micro-batches despite the variance in context
+                                                                                    [21] A. Firoozshahian et al., “Mtia: First generation silicon targeting
+length. Across three state-of-the-art models and real agentic                            meta’s recommendation systems,” in Proceedings of the 50th Annual
+traces, our system improves throughput per TDP by 2.09–                                  International Symposium on Computer Architecture, ser. ISCA ’23,
+6.13× over a GPU-only baseline, and it runs training-free                                2023. [Online]. Available: https://doi.org/10.1145/3579371.3589348
+                                                                                    [22] C. Fox, “kv-cache-tester: Inference server cache performance test-
+sparse attention methods without hardware change, improving                              ing suite,” https://github.com/callanjfox/kv-cache-tester, 2025, gitHub
+each by 1.36–3.21×. Because the KARAT compute is not                                     repository. Accessed: 2026-07-26.
+tied to one algorithm, the same device can support the sparse                       [23] A. Gangidi et al., “Rdma over ethernet for distributed training at
+                                                                                         meta scale,” in Proceedings of the ACM SIGCOMM 2024 Conference,
+attention mechanisms of later model generations.                                         ser. ACM SIGCOMM ’24, 2024, p. 57–70. [Online]. Available:
+                                                                                         https://doi.org/10.1145/3651890.3672233
+                            R EFERENCES                                             [24] Y. Gao et al., “Seerattention: Self-distilled attention gating for efficient
+                                                                                         long-context prefilling,” in The Thirty-ninth Annual Conference on
+ [1] “Nvidia h200 sxm 141 gb,” NVIDIA. [Online]. Available: https:                       Neural Information Processing Systems, 2025. [Online]. Available:
+     //www.nvidia.com/en-us/data-center/h200/                                            https://openreview.net/forum?id=Nf8yfPDFTl
+ [2] “TensorRT-LLM,” NVIDIA. [Online]. Available: https://github.com/               [25] GLM-5-Team et al., “Glm-5: from vibe coding to agentic engineering,”
+     NVIDIA/TensorRT-LLM.                                                                2026. [Online]. Available: https://arxiv.org/abs/2602.15763
+ [3] “Lmcache: Turboboosting vllm with 7x faster access to 100x more                [26] A. Grattafiori et al., “The llama 3 herd of models,” 2024. [Online].
+     kv caches,” [Online]. Available: https://blog.lmcache.ai/2024-09-17-                Available: https://arxiv.org/abs/2407.21783
+     release/, September 2024.                                                      [27] Y. Gu et al., “Pim is all you need: A cxl-enabled gpu-free
+ [4] “Gemini 2.5: Pushing the frontier with advanced reasoning,                          system for large language model inference,” in Proceedings of
+     multimodality, long context, and next generation agentic capabilities,”             the 30th ACM International Conference on Architectural Support
+     Google DeepMind, 2025. [Online]. Available: https://storage.                        for Programming Languages and Operating Systems, Volume
+     googleapis.com/deepmind-media/gemini/gemini_v2_5_report.pdf                         2, ser. ASPLOS ’25, 2025, p. 862–881. [Online]. Available:
+ [5] “Openai models,” 2025, accessed: 2025-07-13. [Online]. Available:                   https://doi.org/10.1145/3676641.3716267
+     https://platform.openai.com/docs/models                                        [28] H. Ham et al., “Low-overhead general-purpose near-data processing
+ [6] A. Agrawal et al., “Taming throughput-latency tradeoff in llm inference             in cxl memory expanders,” in 2024 57th IEEE/ACM International
+     with sarathi-serve,” in Proceedings of the 18th USENIX Conference on                Symposium on Microarchitecture (MICRO), 2024, pp. 594–611.
+     Operating Systems Design and Implementation, ser. OSDI’24. USA:                     [Online]. Available: https://doi.org/10.1109/MICRO61859.2024.00051
+     USENIX Association, 2024.                                                      [29] J. He et al., “Fastermoe: modeling and optimizing training of
+ [7] Anthropic, “Claude Opus 5,” https://www.anthropic.com/news/claude-                  large-scale dynamic pre-trained models,” in Proceedings of the 27th
+     opus-5, 2026, large language model. Accessed: Jul. 24, 2026.                        ACM SIGPLAN Symposium on Principles and Practice of Parallel
+
+
+
+
+                                                                               12
+     Programming, ser. PPoPP ’22, 2022, p. 120–134. [Online]. Available:                 [Online]. Available: https://proceedings.neurips.cc/paper_files/paper/
+     https://doi.org/10.1145/3503221.3508418                                             2024/file/28ab418242603e0f7323e54185d19bde-Paper-Conference.pdf
+[30] L. He et al., “Shyla: 3d-stacked nvm-dram hybrid llm-inference ar-             [47] C. Liu et al., “Meridian: In-memory acceleration for rag with document
+     chitecture exploiting data and memory heterogeneity,” in Proceedings                attention decomposition,” in Proceedings of the 2026 ACM/IEEE 53rd
+     of the 2026 ACM/IEEE 53rd Annual International Symposium on                         Annual International Symposium on Computer Architecture (ISCA).
+     Computer Architecture (ISCA). IEEE, 2026, pp. 654–670.                              IEEE, 2026, pp. 387–401.
+[31] G. Heo et al., “Neupims: Npu-pim heterogeneous acceleration for                [48] Q. Liu et al., “Chime: A case for efficient long-context attention-
+     batched llm inferencing,” in Proceedings of the 29th ACM International              fc disaggregated inference with dimm-pim,” in Proceedings of the
+     Conference on Architectural Support for Programming Languages and                   2026 ACM/IEEE 53rd Annual International Symposium on Computer
+     Operating Systems, Volume 3, ser. ASPLOS ’24, 2024, p. 722–737.                     Architecture (ISCA). IEEE, 2026, pp. 620–636.
+     [Online]. Available: https://doi.org/10.1145/3620666.3651380                   [49] Locuza, “Nvidia’s ad102 officially revealed, how close were the previ-
+[32] K. Hsieh et al., “Transparent offloading and mapping (tom): enabling                ous estimates?” https://locuza.substack.com/p/nvidias-ad102-officially-
+     programmer-transparent near-data processing in gpu systems,” in                     revealed, sep 2022, accessed: 2026-07-26.
+     Proceedings of the 43rd International Symposium on Computer                    [50] E. Lu et al., “MoBA: Mixture of block attention for long-
+     Architecture, ser. ISCA ’16. IEEE Press, 2016, p. 204–216. [Online].                context LLMs,” in The Thirty-ninth Annual Conference on Neural
+     Available: https://doi.org/10.1109/ISCA.2016.27                                     Information Processing Systems, 2025. [Online]. Available: https:
+[33] Z. Huang et al., “Hybridspec: Exploiting hybrid-bonding memory to                   //openreview.net/forum?id=RlqYCpTu1P
+     accelerate llm serving through heterogeneous architecture and specu-           [51] R. Ma et al., “Sac: Disaggregated kv cache system for sparse attention
+     lative decoding,” in Proceedings of the 2026 ACM/IEEE 53rd Annual                   llms with cxl,” 2026. [Online]. Available: https://arxiv.org/abs/2606.
+     International Symposium on Computer Architecture (ISCA). IEEE,                      19746
+     2026, pp. 588–603.                                                             [52] H. A. Maruf et al., “Tpp: Transparent page placement for cxl-enabled
+[34] Inferact Inc., “codex_swebenchpro_traces,” https://huggingface.co/                  tiered-memory,” in Proceedings of the 28th ACM International
+     datasets/Inferact/codex_swebenchpro_traces, 2026, accessed: 2026-08-                Conference on Architectural Support for Programming Languages and
+     01.                                                                                 Operating Systems, Volume 3, ser. ASPLOS 2023, 2023, p. 742–755.
+[35] H. Jang et al., “A cost-effective near-storage processing solution for              [Online]. Available: https://doi.org/10.1145/3582016.3582063
+     offline inference of long-context llms,” in Proceedings of the 31st ACM        [53] Micron Technology, Inc., “HBM3E product brief,” https:
+     International Conference on Architectural Support for Programming                   //assets.micron.com/adobe/assets/urn:aaid:aem:b710d8f2-7f66-44c1-
+     Languages and Operating Systems, Volume 2, ser. ASPLOS ’26, 2026,                   a234-456e2b986347/renditions/original/as/hbm3e-product-brief.pdf,
+     p. 5–24. [Online]. Available: https://doi.org/10.1145/3779212.3790119               2024, form factor 11 mm × 11 mm × 0.72 mm; bandwidth >1.2 TB/s.
+[36] JEDEC Solid State Technology Association, Low Power Double Data                     Accessed: 2026-07-31.
+     Rate (LPDDR) 5/5X, JEDEC Solid State Technology Association, Jun.              [54] Micron Technology, Inc., 315b: x32 Automotive LPDDR5X SDRAM,
+     2023, standard.                                                                     rev. g ed., May 2025, production Data Sheet.
+                                                                                    [55] S. Moon et al., “Hybe: Gpu-npu hybrid system for efficient llm
+[37] D. Kim et al., “Scalable processing-near-memory for 1m-token llm
+                                                                                         inference with million-token context window,” in Proceedings of the
+     inference: Cxl-enabled kv-cache management beyond gpu limits,” in
+                                                                                         52nd Annual International Symposium on Computer Architecture,
+     Proceedings of the 2025 International Conference on Parallel Archi-
+                                                                                         ser. ISCA ’25, 2025, p. 808–820. [Online]. Available: https:
+     tectures and Compilation Techniques, ser. PACT ’25, 2025.
+                                                                                         //doi.org/10.1145/3695053.3731051
+[38] G. Kim et al., “Toward standardized near-data processing
+                                                                                    [56] P. J. Nair et al., “Early silicon of raptor: The first 3d-dram accelerator
+     with unrestricted data placement for gpus,” in Proceedings of
+                                                                                         for generative inference,” in Proceedings of the 2026 ACM/IEEE 53rd
+     the International Conference for High Performance Computing,
+                                                                                         Annual International Symposium on Computer Architecture (ISCA).
+     Networking, Storage and Analysis, ser. SC ’17, 2017. [Online].
+                                                                                         IEEE, 2026, pp. 2632–2647.
+     Available: https://doi.org/10.1145/3126908.3126965
+                                                                                    [57] NVIDIA, “NVIDIA DGX B200 datasheet,” https://resources.nvidia.
+[39] H. Kim et al., “Lia: A single-gpu llm inference acceleration with                   com/en-us-dgx-systems/dgx-b200-datasheet, 2024.
+     cooperative amx-enabled cpu-gpu computation and cxl offloading,”               [58] NVIDIA, “NVIDIA DGX H200 datasheet,” https://resources.nvidia.
+     in Proceedings of the 52nd Annual International Symposium on                        com/en-us-dgx-systems/dgx-h200-datasheet, 2024.
+     Computer Architecture, ser. ISCA ’25, 2025, p. 544–558. [Online].              [59] NVIDIA, “SLA-based planner,” NVIDIA Dynamo Documenta-
+     Available: https://doi.org/10.1145/3695053.3731092                                  tion, https://docs.nvidia.com/dynamo/v-0-8-1/components/planner/sla-
+[40] J. H. Kim et al., “Samsung pim/pnm for transfmer based ai : Energy                  based-planner, 2026, accessed: 2026-08-01.
+     efficiency on pim/pnm cluster,” in 2023 IEEE Hot Chips 35 Symposium            [60] NVIDIA Corporation, “Multi-process service: Appendix: Tools and in-
+     (HCS), 2023, pp. 1–31.                                                              terface reference,” https://docs.nvidia.com/deploy/mps/appendix-tools-
+[41] M. Kwon et al., “A silicon-proven unified low-latency CXL controller                and-interface-reference.html, 2026, accessed: 2026-08-01.
+     and port-based routing switch for memory-centric fabrics,” in 2026             [61] NVIDIA Corporation. (2026) Overall architecture — NVIDIA
+     ACM/IEEE 53rd Annual International Symposium on Computer Archi-                     Dynamo documentation. [Online]. Available: https://docs.nvidia.com/
+     tecture (ISCA). IEEE, 2026, pp. 688–702.                                            dynamo/v1.3.0/design-docs/overall-architecture
+[42] W. Kwon et al., “Efficient memory management for large language                [62] NVIDIA Corporation, “Planner design,” NVIDIA Dynamo
+     model serving with pagedattention,” in Proceedings of the ACM                       Documentation,        Design      Docs      —      Component      Design.
+     SIGOPS 29th Symposium on Operating Systems Principles, 2023.                        https://docs.nvidia.com/dynamo/v1.3.0/design-docs/component-
+     [Online]. Available: https://doi.org/10.1145/3600006.3613165                        design/planner-design, 2026, v1.3.0 (stable). Accessed: 2026-08-01.
+[43] X. Lai et al., “Minimax sparse attention,” 2026. [Online]. Available:          [63] NVIDIA Corporation, “Supported MIG profiles — NVIDIA multi-
+     https://arxiv.org/abs/2606.13392                                                    instance GPU user guide,” https://docs.nvidia.com/datacenter/tesla/
+[44] S. Lee et al., “Hardware architecture and software stack for pim                    mig-user-guide/supported-mig-profiles.html#id7, 2026, table 11: GPU
+     based on commercial dram technology,” in Proceedings of the                         Instance Profiles on H200, v610. Accessed: 2026-08-01.
+     48th Annual International Symposium on Computer Architecture,                  [64] M. O’Connor et al., “Fine-grained dram: energy-efficient dram
+     ser. ISCA ’21. IEEE Press, 2021, p. 43–56. [Online]. Available:                     for extreme bandwidth systems,” in Proceedings of the 50th
+     https://doi.org/10.1109/ISCA52012.2021.00013                                        Annual IEEE/ACM International Symposium on Microarchitecture,
+[45] H. Li et al., “Pond: Cxl-based memory pooling systems for cloud                     ser. MICRO-50 ’17, 2017, p. 41–54. [Online]. Available: https:
+     platforms,” in Proceedings of the 28th ACM International Conference                 //doi.org/10.1145/3123939.3124545
+     on Architectural Support for Programming Languages and Operating               [65] H. Oh et al., “Exegpt: Constraint-aware resource scheduling for llm
+     Systems, Volume 2, ser. ASPLOS 2023, 2023, p. 574–587. [Online].                    inference,” in Proceedings of the 29th ACM International Conference
+     Available: https://doi.org/10.1145/3575693.3578835                                  on Architectural Support for Programming Languages and Operating
+[46] Y. Li et al., “Snapkv: Llm knows what you are                                       Systems, Volume 2, ser. ASPLOS ’24, 2024, p. 369–384. [Online].
+     looking for before generation,” in Advances in Neural                               Available: https://doi.org/10.1145/3620665.3640383
+     Information Processing Systems, A. Globerson et al., Eds.,                     [66] OpenAI, “ChatGPT (GPT-5),” https://chat.openai.com/, 2026, large
+     vol. 37.      Curran Associates, Inc., 2024, pp. 22 947–22 970.                     language model. Accessed: Jul. 15, 2026.
+
+
+
+
+                                                                               13
+[67] Y. Pan et al., “Stratum: System-hardware co-design with tiered                  [85] H. Wu et al., “Memexplorer: Navigating the heterogeneous memory
+     monolithic 3d-stackable dram for efficient moe serving,” in                          design space for agentic inference npus,” 2026. [Online]. Available:
+     Proceedings of the 58th IEEE/ACM International Symposium on                          https://arxiv.org/abs/2604.16007
+     Microarchitecture, ser. MICRO ’25, 2025, p. 1–17. [Online].                     [86] G. Xiao et al., “Efficient streaming language models with attention
+     Available: https://doi.org/10.1145/3725843.3756043                                   sinks,” arXiv, 2023.
+[68] J. Park et al., “Attacc! unleashing the power of pim for batched                [87] Z. Xie, Z. Huang, and T. Huang, “Hisparse: Turbocharging sparse
+     transformer-based generative model inference,” in Proceedings of                     attention with hierarchical memory,” https://www.lmsys.org/blog/2026-
+     the 29th ACM International Conference on Architectural Support                       04-10-sglang-hisparse/, Apr. 2026, lMSYS Org Blog. Accessed: 2026-
+     for Programming Languages and Operating Systems, Volume                              07-26.
+     2, ser. ASPLOS ’24, 2024, p. 103–119. [Online]. Available:                      [88] Z. Xie et al., “Strata: Hierarchical context caching for long context
+     https://doi.org/10.1145/3620665.3640422                                              language model serving,” CoRR, vol. abs/2508.18572, 2025. [Online].
+[69] M.-J. Park et al., “A 192-gb 12-high 896-gb/s hbm3 dram with a                       Available: https://doi.org/10.48550/arXiv.2508.18572
+     tsv auto-calibration scheme and machine-learning-based layout opti-             [89] T. Xu et al., “AIConfigurator: Lightning-fast configuration optimization
+     mization,” in 2022 IEEE International Solid-State Circuits Conference                for multi-framework LLM serving,” arXiv preprint arXiv:2601.06288,
+     (ISSCC), vol. 65, 2022, pp. 444–446.                                                 2026. [Online]. Available: https://arxiv.org/abs/2601.06288
+[70] S.-S. Park et al., “An lpddr-based cxl-pnm platform for tco-                    [90] X. Yang et al., “Beluga: A cxl-based memory architecture for
+     efficient inference of transformer-based large language models,” in                  scalable and efficient llm kvcache management,” Proc. ACM
+     2024 IEEE International Symposium on High-Performance Computer                       Manag. Data, vol. 4, no. 1, Apr. 2026. [Online]. Available:
+     Architecture (HPCA), 2024, pp. 970–982. [Online]. Available:                         https://doi.org/10.1145/3786627
+     https://doi.org/10.1109/HPCA57654.2024.00078                                    [91] S. Yao et al., “ReAct: Synergizing reasoning and acting in language
+[71] D. Patel, “Apple m2 die shot and architecture analysis – big cost                    models,” in International Conference on Learning Representations
+     increase and a15 based ip,” https://semianalysis.com/2022/06/10/apple-               (ICLR), 2023.
+     m2-die-shot-and-architecture, jun 2022, accessed: 2025-11-04.                   [92] D. Yoon et al., “Tract: Disaggregated llm serving with cxl
+[72] P. Patel et al., “Splitwise: Efficient generative llm inference using                shared memory kv cache at rack-scale,” 2025. [Online]. Available:
+     phase splitting,” in 2024 ACM/IEEE 51st Annual International                         https://arxiv.org/abs/2512.18194
+     Symposium on Computer Architecture (ISCA), 2024, pp. 118–132.                   [93] Z. Yu et al., “Patterns behind chaos: Forecasting data movement
+     [Online]. Available: https://doi.org/10.1109/ISCA59077.2024.00019                    for efficient large-scale moe llm inference,” in Proceedings of the
+                                                                                          2026 ACM/IEEE 53rd Annual International Symposium on Computer
+[73] R. Qin et al., “Mooncake: A kvcache-centric disaggregated architecture
+                                                                                          Architecture (ISCA). IEEE, 2026, pp. 68–84.
+     for llm serving,” ACM Trans. Storage, Nov. 2025, just Accepted.
+                                                                                     [94] S. Yun et al., “Duplex: A device for large language models
+     [Online]. Available: https://doi.org/10.1145/3773772
+                                                                                          with mixture of experts, grouped query attention, and continuous
+[74] H. Qiu et al., “Efficient interactive LLM serving with proxy
+                                                                                          batching,” in 2024 57th IEEE/ACM International Symposium on
+     model-based sequence length prediction,” CoRR, vol. abs/2404.08509,
+                                                                                          Microarchitecture (MICRO), 2024, pp. 1429–1443. [Online]. Available:
+     2024. [Online]. Available: https://doi.org/10.48550/arXiv.2404.08509
+                                                                                          https://doi.org/10.1109/MICRO61859.2024.00105
+[75] D. Quinn et al., “Longsight: Compute-enabled memory to accelerate               [95] Z. Zhang et al., “H2o: heavy-hitter oracle for efficient generative
+     large-context llms via sparse attention,” in Proceedings of the                      inference of large language models,” in Proceedings of the 37th
+     58th IEEE/ACM International Symposium on Microarchitecture,                          International Conference on Neural Information Processing Systems,
+     ser. MICRO ’25, 2025, p. 34–48. [Online]. Available: https:                          ser. NIPS ’23. Red Hook, NY, USA: Curran Associates Inc., 2023.
+     //doi.org/10.1145/3725843.3756062                                               [96] C. Zhao et al., “Deepep: an efficient expert-parallel communication
+[76] D. Quinn et al., “Drex: Accurate and scalable dense retrieval                        library,” https://github.com/deepseek-ai/DeepEP, 2025.
+     acceleration via algorithmic-hardware codesign,” in Proceedings of              [97] W. Zhao et al., “InfLLM-v2: Dense-sparse switchable attention for
+     the 52nd Annual International Symposium on Computer Architecture,                    seamless short-to-long adaptation,” in The Fourteenth International
+     ser. ISCA ’25, 2025, p. 1108–1124. [Online]. Available: https:                       Conference on Learning Representations, 2026. [Online]. Available:
+     //doi.org/10.1145/3695053.3731079                                                    https://openreview.net/forum?id=ZzF9V0H6Vi
+[77] L. Ribar et al., “Sparq attention: bandwidth-efficient llm inference,”          [98] L. Zheng et al., “Sglang: efficient execution of structured language
+     in Proceedings of the 41st International Conference on Machine                       model programs,” in Proceedings of the 38th International Conference
+     Learning, ser. ICML’24. JMLR.org, 2024.                                              on Neural Information Processing Systems, ser. NIPS ’24. Red Hook,
+[78] SCALE Lab, Seoul National University, “AttAcc simulator,” https://                   NY, USA: Curran Associates Inc., 2024.
+     github.com/scale-snu/attacc_simulator, 2024, accessed: 2026-08-01.              [99] Y. Zhong et al., “Distserve: disaggregating prefill and decoding
+[79] SCALE Lab, Seoul National University, “LLMSimulator,” https://                       for goodput-optimized large language model serving,” ser. OSDI’24.
+     github.com/scale-snu/LLMSimulator, 2024, accessed: 2026-08-01.                       USA: USENIX Association, 2024.
+[80] T. Schick et al., “Toolformer: Language models can                             [100] Y. Zhong et al., “Octopus: Enhancing CXL memory pods via
+     teach themselves to use tools,” in Advances in Neural                                sparse topology,” in 23rd USENIX Symposium on Networked
+     Information Processing Systems, A. Oh et al., Eds.,                                  Systems Design and Implementation (NSDI 26). Renton, WA:
+     vol. 36.      Curran Associates, Inc., 2023, pp. 68 539–68 551.                      USENIX Association, May 2026, pp. 1303–1322. [Online]. Available:
+     [Online]. Available: https://proceedings.neurips.cc/paper_files/paper/               https://www.usenix.org/conference/nsdi26/presentation/zhong
+     2023/file/d842425e4bf79ba039352da0f658a906-Paper-Conference.pdf                [101] R. Zhu et al., “Megascale-infer: Efficient mixture-of-experts model
+[81] M. Seo et al., “Ianus: Integrated accelerator based on npu-pim unified               serving with disaggregated expert parallelism,” in Proceedings of
+     memory system,” in Proceedings of the 29th ACM International                         the ACM SIGCOMM 2025 Conference, ser. SIGCOMM ’25, 2025,
+     Conference on Architectural Support for Programming Languages and                    p. 592–608. [Online]. Available: https://doi.org/10.1145/3718958.
+     Operating Systems, Volume 3, ser. ASPLOS ’24, 2024, p. 545–560.                      3750506
+     [Online]. Available: https://doi.org/10.1145/3620666.3651324
+[82] J. Stojkovic et al., “Dynamollm: Designing llm inference clusters
+     for performance and energy efficiency,” in 2025 IEEE International
+     Symposium on High Performance Computer Architecture (HPCA),
+     2025, pp. 1348–1362. [Online]. Available: https://doi.org/10.1109/
+     HPCA61900.2025.00102
+[83] J. Tang et al., “Quest: query-aware sparsity for efficient long-context
+     llm inference,” in Proceedings of the 41st International Conference on
+     Machine Learning, ser. ICML’24. JMLR.org, 2024.
+[84] W. Won et al., “Astra-sim2.0: Modeling hierarchical networks and
+     disaggregated systems for large-model training at scale,” in 2023 IEEE
+     International Symposium on Performance Analysis of Systems and
+     Software (ISPASS), 2023, pp. 283–294.
+
+
+
+
+                                                                               14
+

@@ -1,0 +1,15 @@
+family,questions,avg_matched_corpus,avg_matched_papers,avg_matched_patents,min_matched,max_matched
+bytes_energy,714,32.0,32.0,0.0,32,32
+cascade_energy,714,36.0,35.0,1.0,36,36
+cross_compare,714,24.3473,24.014,0.3333,6,45
+deltaB,714,35.0,35.0,0.0,35,35
+jroute_constraint,715,26.0,25.0,1.0,26,26
+jroute_select,714,38.0,36.0,2.0,38,38
+kv_bytes,714,47.0,47.0,0.0,47,47
+math_j_per_correct,715,18.0,18.0,0.0,18,18
+math_joule,715,38.0,37.0,1.0,38,38
+math_landauer,715,0.0,0.0,0.0,0,0
+paper_match,714,23.9986,23.9986,0.0,6,44
+patent_match,714,0.1106,0.0,0.1106,0,1
+prefix_reuse,714,20.0,20.0,0.0,20,20
+slo_feasible,714,49.0,49.0,0.0,49,49

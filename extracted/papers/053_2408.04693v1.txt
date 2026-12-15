@@ -1,0 +1,955 @@
+                                        Understanding the Performance and Estimating the
+                                                   Cost of LLM Fine-Tuning
+                                                 Yuchen Xia1               Jiho Kim2       Yuhan Chen1      Haojie Ye1                          Souvik Kundu3
+                                                                                Cong (Callie) Hao2     Nishil Talati1
+                                                        1                                       2                                               3
+                                                            University of Michigan                  Georgia Institute of Technology                 Intel Labs
+
+
+
+
+arXiv:2408.04693v1 [cs.CL] 8 Aug 2024
+                                           Abstract—Due to the cost-prohibitive nature of training Large      model to estimate the cost of fine-tuning on the cloud. Given
+                                        Language Models (LLMs), fine-tuning has emerged as an attrac-         our focus on cost-efficient LLM fine-tuning, we concen-
+                                        tive alternative for specializing LLMs for specific tasks using       trate on fine-tuning sparse Mixture-of-Expert (MoE) models.
+                                        limited compute resources in a cost-effective manner. In this
+                                        paper, we characterize sparse Mixture of Experts (MoE) based          Specifically, we employ an attention-based MoE model, Mix-
+                                        LLM fine-tuning to understand their accuracy and runtime              tral [4], and a state-space MoE model, BlackMamba [8]. Us-
+                                        performance on a single GPU. Our evaluation provides unique           ing these models and two domain-specific datasets for math-
+                                        insights into the training efficacy of sparse and dense versions of   ematics and common-sense question-answering, we conduct
+                                        MoE models, as well as their runtime characteristics, including       an in-depth profiling study to understand their performance
+                                        maximum batch size, execution time breakdown, end-to-end
+                                        throughput, GPU hardware utilization, and load distribution.          characteristics with a single GPU. We compare the dense
+                                        Our study identifies the optimization of the MoE layer as crucial     and sparse counterparts of the investigated MoE models to
+                                        for further improving the performance of LLM fine-tuning.             evaluate their learning rates and runtime performance. Our
+                                        Using our profiling results, we also develop and validate an          investigation covers memory consumption, maximum batch
+                                        analytical model to estimate the cost of LLM fine-tuning on           size supported within a single GPU memory budget, exe-
+                                        the cloud. This model, based on parameters of the model and
+                                        GPU architecture, estimates LLM throughput and the cost               cution time breakdown and bottlenecks, overall throughput,
+                                        of training, aiding practitioners in industry and academia to         microarchitectural performance counters, and runtime load
+                                        budget the cost of fine-tuning a specific model.                      distribution. The insights gained from our study are used to
+                                                                                                              develop and validate an analytical model to estimate the cost.
+                                                               I. I NTRODUCTION                                  Our characterization uncovers the following unique in-
+                                           Large Language Models (LLMs) are widely utilized in                sights. (1) Fine-tuning can be achieved in less than 10 epochs,
+                                        Natural Language Processing (NLP) [1]. Modern LLMs                    and sparse MoE model that activates a subset of experts
+                                        typically possess billions to trillions of parameters, neces-         can learn as well as its dense counterparts. (2) MoE layer
+                                        sitating extensive time and resources for training. For in-           consumes the highest fraction of execution time in LLM
+                                        stance, the estimated cost of training OpenAI’s GPT-4 model           fine-tuning; optimizing MoE layer performance is key to
+                                        exceeds $100 million, rendering it financially prohibitive            improving the overall cost of LLM fine-tuning. (3) Sparse
+                                        for most small-to-medium size enterprises and the academic            MoE model improves end-to-end throughput by supporting
+                                        community [2]. Given the open-sourcing of numerous pre-               a larger batch size. Given similar learning abilities of sparse
+                                        trained LLMs (e.g., LLAMA [3] and Mixtral [4]), fine-                 and dense models, it is desired to use a sparse MoE model
+                                        tuning has emerged as an attractive alternative for further           for cost-effective fine-tuning. (4) The workload becomes
+                                        specializing these models in a cost-effective manner [5].             compute bound by increasing batch size; improving compute
+                                        Given the learning ability of pre-trained models, it is feasible      resources will increase performance. (5) Fine-tuning sparse
+                                        to use a domain-specific dataset to align the desired behav-          model leads to more load imbalance.
+                                        iors of LLMs through supervised fine-tuning on instruction-              Based on these insights, we create an analytical model
+                                        following tasks [6]. Unlike pre-training, fine-tuning can be          to estimate the cost of LLM fine-tuning based on model
+                                        conducted in a resource-constrained environment, typically            size, dataset size, and GPU architecture. First, we estimate
+                                        using one or a few GPUs. Consequently, fine-tuning presents           the maximum batch size for a given GPU memory, then
+                                        a compelling case for applications such as specialized ques-          compute fine-tuning throughput. We validate this throughput
+                                        tion answering within enterprises, legal document analysis            with experimental results, showing an RMSE of less than
+                                        and drafting, healthcare/medical research, technical and IT           0.55. Using the estimated throughput, our model calculates
+                                        support, among others [7].                                            the fine-tuning cost for different cloud providers.
+                                           This paper characterizes LLM fine-tuning with two pri-                The contributions of this paper are as follows.
+                                        mary objectives: (1) understanding the performance charac-               • Make a case for LLM fine-tuning for specializing pre-
+                                        teristics of LLM fine-tuning, and (2) developing an analytical              trained models in a cost-effective manner.
+                                                                                                      TABLE I
+                                                                                                    LLM M ODELS
+
+                                                                                          #params    Mem consump.      #layers     #MoE layer
+                                                                               Mixtral      47B        23.35GB           32           8
+                                                                            BlackMamba     2.8B         5.6GB            18           8
+
+
+                                                                                                      TABLE II
+                                                                                                      DATASETS
+
+                                                                                                     #queries    m. seq len          type
+                                                                            Commonsense 15K (CS)       15K           79          Common Sense
+                                                                              Math 14K (MATH)          14K          174             Math
+                                                                               Hellaswag (HE)          10K          272          Common Sense
+Fig. 1. LLM model overview. We evaluate accuracy, throughput, runtime,          GSM8K (GS)            1.3K          148             Math
+and GPU characterization for different models, input datasets, and fine-
+tuning sparsity. The different colored expert boxes in MoE layer means
+different sets of experts are activated according to the input token.
+                                                                           amount of time [6]. This work uses case study of mathematics
+                                                                           and common-sense question-answer datasets to demonstrate
+   • A detailed accuracy and runtime performance analysis                  the fine-tuning process of LLMs.
+     to understand the LLM fine-tuning workload behavior.
+   • Design and validation of an analytical model to estimate              B. LoRA
+     the cost of LLM fine-tuning in the cloud.                                Low-Rank Adaption (LoRA) is a technique that freezes
+                        II. BACKGROUND                                     the pre-trained model weights and injects trainable rank de-
+                                                                           composition into layers of the transformer architecture [14].
+A. LLM and Finetuning                                                      LoRA significantly reduces the number of parameters,
+   The decoder-only Transformer is designed to handle tasks                thereby decreasing the GPU memory footprint. LoRA can
+where the output generation depends solely on the preceding                be used independently of the aforementioned fine-tuning
+tokens, making it particularly suited for auto-regressive tasks            techniques. In this work, we apply QLoRA [15] to the
+such as language modeling and text generation [9]. In the                  Mixtral-8x7B model [4]; more details are provided in §III.
+classic decoder-only Transformer design, multiple decoder
+layers are connected in sequence. Each decoder layer consists              C. Mixture of Experts (MoE)
+of a self-attention block followed by a feed-forward network                  The quality of an LLM is highly related to its scale. Given
+(FFN). Fig. 1 presents an overview of the decoder-only                     a fixed computation budget, it is often desirable to train
+Transformer model with a Mixture-of-Experts (MoE) design.                  a model with more parameters to achieve higher accuracy.
+In this model, the FFN layers are divided into several smaller             Mixture-of-Experts (MoE) is a technique that, instead of
+FFNs, referred to as experts, which are sparsely activated                 using one large model for all tasks, combines multiple
+by a gating mechanism. The self-attention block can also                   expert sub-networks into a single, large model. As shown
+be replaced with a Mamba layer to improve performance in                   in Fig. 1, with MoE, different sets of experts are selectively
+sequence modeling (a model known as state-space model).                    activated for different tokens. This approach can significantly
+LLMs like GPT [10], [11], LLaMA [3], Claude [12], Mis-                     reduce the amount of computation required for both training
+tral [13] have demonstrated their ability to excel in many                 and inference, enabling the scaling up of model size and
+natural language processing (NLP) tasks Training an LLM                    achieving better model accuracy [16].
+model from scratch requires a large amount of hardware
+resources and budget.                                                                      III. E XPERIMENTAL S ETUP
+   Fine-tuning LLMs allows organizations to harness the full                  Models. We fine-tune two pre-trained MoE models,
+potential of advanced AI systems by tailoring them to specific             Mixtral-8x7B (Mixtral for short) [4] and BlackMamba-
+tasks and domains. This customization involves training the                630M/2.8B (BlackMamba for short) [8]. The details of these
+model on domain-specific data, enabling it to understand                   models are shown in Table I. Both models incorporate eight
+and generate content that aligns closely with the unique                   experts in their MoE layers. For dense fine-tuning, all experts
+needs of the users. For instance, in the healthcare sector,                are activated, whereas for sparse fine-tuning, only the top two
+a fine-tuned LLM can assist in diagnosing conditions by                    experts are selected for each token.
+interpreting patient data and medical literature with high                    These models differ significantly in their transformer archi-
+precision. Another attractive feature of fine-tuning LLMs is               tectures and sizes. Mixtral is a conventional MoE transformer
+that it can be achieved at a cost-efficient manner. While pre-             model with a total of 47 billion parameters. In contrast,
+training LLMs require thousands of GPU hours, fine-tuning                  BlackMamba is a state-space model that replaces all at-
+can be achieved using a handful of GPUs in a relatively short              tention layers with mamba layers and has only 2.8 billion
+parameters. We fine-tune the full BlackMamba model (i.e.,                    500 CS                    Median=79
+                                                                             400
+original weight matrices), whereas employed QLoRA [15]                       300
+for parameter-efficient fine-tuning (PEFT) on Mixtral due to                 200
+                                                                             100
+GPU memory capacity budget. For QLoRA, we target the
+
+                                                                 Frequency
+                                                                               0
+MoE layers, including the routers, and set the rank of the                      0               50      100        150       200      250        300      350        400
+                                                                             120 MATH                                    Median=174
+LoRA modules to 16. We enable FlashAttention2 [17] during                    100
+                                                                              80
+Mixtral fine-tuning for enhanced efficiency. Moreover, we use                 60
+gradient checkpointing [18] to save memory usage.                             40
+                                                                              20
+   Datasets. Our fine-tuning process is implemented in Py-                     0
+                                                                                0               50      100        150     200      250          300      350        400
+Torch using the LLaMA-Factory framework [19], with a                                                                  Sequence Length
+
+learning rate of 5e-5 and 10 epochs. Both models were fine-
+tuned on two datasets focused on different tasks: common-                                 Fig. 2. Sequence length distribution for evaluated datasets.
+sense 15k (CS) and Math 14k (MATH), which address com-
+monsense reasoning and arithmetic reasoning respectively                                                   Mixtral-dense-HE               Mixtral-dense-GS
+                                                                                                           Mixtral-sparse-HE              Mixtral-sparse-GS
+(provided by LLM-adapters [20]). The details of datasets
+are used in Table II. For evaluation, we tested the models                                1.0
+on GSM8K [21] for arithmetic reasoning and HE [22] for                                    0.8
+commonsense reasoning. Each dataset consists of thousands                                 0.6
+of queries. We define a query as the concatenation of a                                   0.4
+prompt and its ground-truth answer, which is feed to LLMs                                 0.2
+for fine-tuning.                                                                            0
+                                                                                                 0            2          4            6            8            10
+
+
+                                                                               Accuracy
+   Profiling experiments. We evaluate the fine-tuning pro-                                            Blackmamba -dense-HE                Blackmamba -dense-GS
+cess from both software and hardware perspectives. The                                                Blackmamba -sparse-HE               Blackmamba -sparse-GS
+
+software evaluation includes an end-to-end assessment of                                  0.5
+
+the fine-tuning process and measures the performance of                                   0.4
+
+the two models on various tasks post-fine-tuning. Using                                   0.3
+PyTorch, we provide essential algorithm-level information                                 0.2
+such as test accuracy, training throughput, and layer-level                               0.1
+latency breakdown. The hardware evaluation offers a detailed                                0
+                                                                                                 0            2          4            6            8            10
+analysis of GPU performance. Utilizing NVIDIA Nsight                                                                         Epoch
+Compute [23], we gather kernel-level information, including
+SM utilization, memory utilization, and kernel latency. These    Fig. 3. Testing accuracy of Mixtral and BlackMamba. Both models are
+metrics collectively offer a comprehensive overview of the       evaluated on two datasets Hellaswag (HE) and GSM8K (GS), using dense
+models’ performance, capturing both high-level algorithmic       and sparse fine-tuning.
+efficiency and detailed hardware utilization. Software evalu-
+ation is dataset-dependent, and we will show the test accu-      NVIDIA A40 GPU with Ampere architecture. The GPU has
+racy and fine-tuning throughput by utilizing both datasets.      48GB memory. While our profiling study is based on this
+In contrast, hardware evaluation is dataset-independent as       particular GPU, we show the versatility of our analytical
+these workload characteristics do not depend on runtime          model by validating our model against three other GPU
+data. Because profiling is time-consuming (approximately         with different sizes of compute and memory resources: (1)
+10,000× costlier compared to a native run without the profiler   A100 GPU with 40GB memory, (2) A100 GPU with 80GB
+enabled), we manually set the batch size and sequence length     memory, and (3) H100 GPU with 80GB memory. We use
+to facilitate a more direct and efficient profiling process.     Python v3.8.10, PyTorch v2.1.0, and CUDA v11.8.
+   We present the sequence length distribution for the CS and
+MATH datasets in Fig. 2. The median sequence length is 79                                            IV. C HARACTERIZATION S TUDY
+for CS and 174 for MATH. Therefore, we select a sequence
+                                                                   Using the experimental setup discussed above, next, we
+length of 128 for the hardware evaluation section to achieve
+                                                                 conduct an in-depth characterization of LLM fine-tuning to
+an approximate profiling effect. We also show a sensitivity
+                                                                 understand both accuracy and runtime behaviors.
+study by varying sequence length to demonstrate its effect
+on performance.
+                                                                 A. Analysis of Model Trainability
+   GPU platform. Our study is focused on characterizing the
+LLM fine-tuning process on a resource-constrained environ-         We first evaluate if fine-tuning sparse LLM models can
+ment. Therefore, we focus on fine-tuning these models on a       achieve the desired accuracy levels. Pre-trained models show
+single GPU. Specifically, we conduct our experiments using       low accuracy: HE and GS have under 25% on Mixtral and
+under 10% on BlackMamba. We assess accuracy improve-                                              TABLE III
+ments post-fine-tuning and compare the learning capabilities             M AXIMUM BATCH SIZE SUPPORTED BY LLM FINE - TUNING ; D: DENSE
+                                                                                                AND S: SPARSE .
+of dense and sparse versions of both models.
+   Fig. 3 shows the testing accuracy of Mixtral and Black-                                          Mixtral-D     Mixtral-S     BlackMamba-D        BlackMamba-S
+Mamba on two datasets Hellaswag (HE) and GSM8K (GS).                        CS                         2             8                6                  20
+                                                                           MATH                        1             3                2                   8
+We fine-tune both models using the sparse and dense setups
+described in §III for 10 epochs, and test the accuracy of
+the fine-tuned model at each epoch. We make the following                                                     Forward         Backward        Optimizer
+observations in Fig. 3. (1) Fine-tuning converges relatively                             8.0
+                                                                                               Mixtral
+                                                                                         6.0
+quickly. Typically, 10 epochs are enough for fine-tune models
+
+                                                                     Execution Time
+                                                                                         4.0
+to stabilize at or close to their peak accuracy. On GS, both
+                                                                                         2.0
+models are close to their peak accuracy at the first epoch.                              0.0
+                                                                                               Dense(bsz=1) Dense(bsz=10) Sparse(bsz=1) Sparse(bsz=10) Sparse(bsz=32)
+(2) The smaller model BlackMamba takes relatively more
+                                                                   Breakdown (seconds)
+                                                                                         2.0
+                                                                                               Mamba
+epochs to reach its peak accuracy, as it took BlackMamba 5                               1.5
+epochs to converge on HE. (3) The larger model Mixtral has                               1.0
+
+better accuracy compared to BlackMamba on both datasets.                                 0.5
+
+(4) Both models perform better on the CS dataset HE than                                 0.0
+                                                                                               Dense(bsz=1) Dense(bsz=30) Sparse(bsz=1) Sparse(bsz=30) Sparse(bsz=84)
+on the GS dataset GS. This is because math is harder for
+smaller LLMs to learn [24]. The BlackMamba model is                                                         Fig. 4. Execution time breakdown.
+inadequate for fine-tuning GS. This is likely attributed to
+the complexity of mathematical tasks and the smaller model         occupies a certain amount of GPU memory, with the re-
+size of BlackMamba. Additionally, Mamba is specifically            mainder available for intermediate data during fine-tuning.
+engineered for long sequence modeling, potentially resulting       Longer sequence lengths consume more memory, and denser
+in unsatisfactory arithmetic reasoning ability [25]. Thus, in      MoE configurations require additional memory space. We
+our characterization study in later sections, we will not show     discuss the heuristic for determining the maximum batch size
+the results for BlackMamba fine-tuned on MATH. (5) The             in §V. Based on our experimental study on NVIDIA A40
+performance of sparse fine-tuning is close to that of dense        GPU with 48GB memory, we empirically find and report
+fine-tuning, with the exception of Mixtral on HE. However,         the maximum batch size supported by different model and
+even for this outlier, sparse fine-tuning achieves similar peak    dataset combinations in Table III.
+accuracy compared to dense; we see a drop of accuracy                 2) Execution Time Breakdown: We first analyze the high-
+between the epoch 4 and 5, and indicates sparse fine-tuning is     level execution time breakdown for Mixtral and Black-
+more vulnerable to over-fitting, especially for easy tasks [26].   Mamba. The purpose of this study is to understand where
+Following the above insights, the key take-away of this            does this workload spend most of its time. As discussed in
+analysis can be summarized as follows.                             §III, we conduct this study using a sequence length of 128.
+                                                                      At a high-level, the fine-tuning workload can be divided
+    Takeaway 1. Sparse model can be trained as well                into three stages: (1) forward, (2) backward, and (3) opti-
+    as its dense counterpart.                                      mizer. We use a batch size of 1 and the maximum batch size
+    Takeaway 2. Fine-tuning generally takes less ten               supported by a model-dataset combination to show workload
+    epochs to reach peak accuracy.                                 characteristics. Fig. 4 illustrates the following insights. (1)
+                                                                   The optimizer stage in BlackMamba fine-tuning takes a
+                                                                   considerable portion of the running time (up to 53% when
+B. Analysis of Runtime Performance                                 conducting sparse fine-tuning with batch size = 1), while
+   After confirming that both Mixtral and BlackMamba can           the execution time share of the optimizer stage in Mixtral
+be fine-tuned to achieve acceptable accuracy, we examine           fine-tuning is negligible. The running time of the optimizer
+their performance in a resource-constrained environment us-        stage depends only on the number of parameters that need
+ing a single GPU. This setup highlights unique runtime char-       to be updated during fine-tuning. This difference is primarily
+acteristics such as execution time breakdown, throughput,          due to the different fine-tuning strategies applied to these two
+maximum batch size, compute and memory utilization, load           models: only the parameters in the LoRA module are updated
+imbalance, and sensitivity analysis. We also compare sparse        for Mixtral fine-tuning, whereas BlackMamba undergoes full
+and dense models. Insights from this study will help develop       fine-tuning. (2) The runtime of the forward and backward
+a robust analytical model for estimating fine-tuning costs.        stages increases with sparsity and batch size due to the
+   1) Maximum Batch Size Support: The maximum batch                increased amount of computation. (3) The backward stage
+size in fine-tuning is determined by GPU memory size,              typically takes more time than the forward stage. In Black-
+model size, sequence length, and MoE sparsity. The LLM             Mamba, the backward stage demands more computation than
+                                               Input normalization          Attention          Post attention norm.         MoE
+                                  5.0 Mixtral
+                                  4.0
+                                  3.0
+
+
+
+  Execution Time
+                                  2.0
+                                  1.0
+                                  0.0
+                                        Dense(bsz=1)     Dense(bsz=10)        Sparse(bsz=1)       Sparse(bsz=10) Sparse(bsz=32)
+
+
+
+
+Breakdown (seconds)
+                                                                RMS layernorm           Mamba             MoE
+                                  1.5
+                                        Mamba
+                                  1.0
+
+                                  0.5
+
+                                  0.0
+                                         Dense(bsz=1)      Dense(bsz=30)       Sparse(bsz=1)       Sparse(bsz=30)       Sparse(bsz=84)
+
+
+
+                           Fig. 5. Execution time breakdown in terms of different model layers.
+
+                                                matmul(w2)             w3_dequant         softmax               matmul(router)
+                                                w2_dequant             matmul(w1)         topk                  router_dequant
+
+
+
+
+Execution Time Breakdown (μs)
+                                                matmul(w3)             w1_dequant
+                                6000 Mixtral
+
+                                4000
+
+                                2000
+                                                                                                                                         Fig. 7. Expert architectures for Mixtral (top) and BlackMamba (bottom).
+                                   0
+                                        Dense(bsz=1)    Dense(bsz=10)         Sparse(bsz=1)       Sparse(bsz=10) Sparse(bsz=32)
+                                              matmul(w1)             matmul(w2)                 top_k             matmul(router)         matrix (W3) in parallel with W1.
+                                              gelu                   elementwise_mult           sigmoid
+                                2000 Mamba                                                                                                  Fig. 6 shows the kernel-level MoE time breakdown. The
+                                1600
+                                1200                                                                                                     figure clearly shows that matrix multiplication (W1, W2,
+                                 800
+                                 400                                                                                                     and W3) is the largest component of the MoE layer for
+                                   0
+                                        Dense(bsz=1)       Dense(bsz=30)       Sparse(bsz=1)       Sparse(bsz=30)      Sparse(bsz=84)    both BlackMamba and Mixtral. As batch size and sparsity
+                                                                                                                                         increase, so does computational demand, prolonging matrix
+                                Fig. 6. Execution breakdown of the MoE layer for different kernels.
+                                                                                                                                         multiplication latency. The de-quantization operation in Mix-
+                                                                                                                                         tral fine-tuning also becomes significant, especially with low
+the forward stage due to the need for gradient calculation                                                                               sparsity and small batch sizes. While quantization reduces
+and propagation, resulting in two matrix multiplication op-                                                                              model size and memory footprint, it can increase computation
+erations. In Mixtral fine-tuning, gradient calculation adds                                                                              time due to de-quantization. This highlights the need to
+minimal computation as only a small portion of parameters                                                                                evaluate trade-offs between memory savings and computation
+need it. However, gradient checkpointing in Mixtral saves                                                                                time, particularly in scenarios with small batch sizes and
+memory but increases the backward stage runtime due to the                                                                               sequence lengths.
+re-computation of intermediate values.
+   We further investigate the execution breakdown based
+                                                                                                                                            Takeaway 3. Matrix multiplication operations in the
+on various layers in two LLM models. For Mixtral, these
+                                                                                                                                            MoE layer contribute significantly to the end-to-end
+layers include input normalization, attention, post-attention
+                                                                                                                                            execution time, making the MoE layer the costliest
+normalization, and MoE. In contrast, BlackMamba comprises
+                                                                                                                                            component in LLM fine-tuning.
+the Mamba layer, Root Mean Squared (RMS) layer nor-
+malization, and MoE. As shown in Fig. 5, the MoE layer
+is the most time-consuming, accounting for 85% of the                                                                                       3) Fine-Tuning Throughput: Next, we present the fine-
+overall execution time on average. The execution time for                                                                                tuning throughput of Mixtral and BlackMamba on the MATH
+the MoE layer encompasses both the forward and backward                                                                                  and CS datasets separately in Fig. 8. We use a throughput
+passes during fine-tuning. Consequently, MoE is the costliest                                                                            metric of queries/second processed, where a query includes a
+layer and a prime target for optimization to enhance the                                                                                 prompt and a ground-truth answer for fine-tuning. To obtain
+performance of LLM fine-tuning.                                                                                                          these results, we extract 1000 examples from each dataset
+   To concretely understand the opportunity for improving                                                                                and fine-tuned Mixtral and BlackMamba on them using the
+MoE layer performance, we also perform a kernel-level anal-                                                                              smallest batch size (batch size = 1) and the largest batch size
+ysis within the MoE layer. Fig. 7 illustrates the architecture                                                                           that would fill the GPU memory.
+of the MoE layer in both Mixtral and BlackMamba models.                                                                                     As illustrated in Fig. 8, sparse fine-tuning achieves higher
+Each expert in BlackMamba consists of a standard Feed-                                                                                   throughput than dense fine-tuning. This is because the sparse
+Forward Network (FFN) layer with two serially connected                                                                                  fine-tuning baseline consumes less memory to store interme-
+weight matrices (W1 and W2) and a Gelu activation layer                                                                                  diate values, which allows for higher batch sizes compared
+between. In contrast, experts in Mixtral are FFN layers with                                                                             to its dense counterpart. Additionally, with the same batch
+Swish-Gated Linear Units, involving an additional weight                                                                                 size, sparse fine-tuning achieves higher throughput because
+                                                 Dense(bsz=1)             Sparse(bsz=2)
+                                                 Dense(bsz=2)             Sparse(bsz=8)                                      Dense(bsz=1)              Sparse(bsz=3)
+                                                 Sparse(bsz=1)                                                               Sparse(bsz=1)
+
+
+
+
+Throughput (quries/second)
+                             2.0                                                             1.7       2.0
+                             1.5                                                                       1.5
+                                                                                                                                                             1.0
+                             1.0                                              0.7                      1.0
+                                    0.3          0.5             0.3                                                                        0.3
+                             0.5                                                                       0.5                   0.3
+                             0.0                                                                       0.0
+                                                            Mixtral-CS                                                                 Mixtral-MATH
+                                                 Dense(bsz=1)             Sparse(bsz=6)                                      Dense(bsz=1)              Sparse(bsz=2)
+                                                 Dense(bsz=6)             Sparse(bsz=20)                                     Dense(bsz=2)              Sparse(bsz=8)
+                                                 Sparse(bsz=1)                                                               Sparse(bsz=1)
+                             20                                                                         20
+                             15
+                                                                                            14.9        15
+                                                                              10.5                                                                                         11.6
+                             10                  7.9                                                    10                                                   6.5
+                                                                                                                             5.3
+                              5     2.3                          2.4                                     5      2.2                         2.2
+                              0                                                                          0
+                                                        Blackmamba-CS                                                             Blackmamba-MATH
+
+                                                                         Fig. 8. Query throughput of Mixtral and BlackMamba.
+
+
+                                                                       Dense(bsz=1)               Sparse(bsz=1)           Sparse(bsz=32)
+                                                                       Dense(bsz=10)              Sparse(bsz=10)
+                                   Mixtral
+                             100
+                              75
+                              50
+
+
+
+
+SM Utilization (%)
+                              25
+                               0
+                                              2)      ant       w3)       ant        w1)        ant oftmax                   topk               uter
+                                                                                                                                                       )           nt              ted
+                                       m  ul(w    dequ     mul(       dequ      mul(       dequ     s                                     ul(ro               equa            eigh
+                                   mat         w2_      mat       w3_       mat        w1_                                              m              t er_d             e_w
+                                                                                                                                    mat          r o u              t i m
+                                                                       Dense(bsz=1)               Sparse(bsz=1)           Sparse(bsz=84)
+                                                                       Dense(bsz=30)              Sparse(bsz=30)
+
+                                   Mamba
+                             100
+                              75
+                              50
+                              25
+                               0
+                                               w1)        gelu                    2)                  ult          k             oid                      r)               hted
+                                           mul(                            mul(
+                                                                                w
+                                                                                               ise_m          top_         sigm                       oute             weig
+                                    mat                                 mat                entw                                               ul_(r                  _
+                                                                                       elem                                             mat
+                                                                                                                                            m                   time
+
+
+                                                       Fig. 9. GPU SM utilization of different kernels in the MoE layer for different batch sizes.
+
+
+
+it involves fewer computational demands, resulting in lower                                                  Takeaway 4. Sparse model significantly improves
+latency. This is evident when comparing the throughput of                                                    throughput, reducing end-to-end cost of fine-tuning.
+batch size of 2 in Mixtral-CS for dense (0.5 qps) vs. sparse
+(0.7 qps) models.
+                                                                                                          4) Hardware characterization: As shown in Fig. 4, the
+   Fig. 8 also shows that throughput does not increase linearly                                        execution time of LLM fine-tuning is dominated by the MoE
+with batch size. For instance, sparse fine-tuning of Mixtral-                                          layer. To offer further insights, we use detailed microarchi-
+CS improves throughput by 1.9× when increasing the batch                                               tecture hardware metrics on the GPU to further understand
+size from 1 to 2, but only by 4.8× when increasing from                                                execution bottlenecks in the MoE layer. The goal of this
+1 to 8. With smaller batch sizes, the SM utilization rate                                              study is to identify whether various kernels in the MoE layers
+is lower, providing enough computational resources to feed                                             are bound by compute or memory resources, and how future
+more operations in parallel. However, as the batch size con-                                           GPU designs can further scale performance.
+tinues to increase, the SMs become saturated (more details in                                             Compute resource utilization study. Fig. 9 shows the
+§IV-B4), and we can no longer hide latency by better utilizing                                         kernel-level breakdown of GPU Streaming Multi-processor
+computational resources.                                                                               (SM) utilization for the MoE layer. This utilization is
+                                                                   Dense(bsz=1)                 Sparse(bsz=1)                                           Sparse(bsz=32)
+                                                                   Dense(bsz=10)                Sparse(bsz=10)
+
+
+
+
+DRAM Bandwidth Utilization (%)
+                                  Mixtral
+                            100
+                             75
+                             50
+                             25
+                              0
+                                             2)      ant       w3)       ant        w1)        ant oftmax                                                   topk                      er)          nt            ed
+                                       ul(w      dequ     mul(       dequ      mul(       dequ                                                                                   rout         equa       _we
+                                                                                                                                                                                                             ight
+                                  mat
+                                      m
+                                              w2_      mat       w3_       mat        w1_
+                                                                                                   s                                                                      mul(           er_d       time
+                                                                                                                                                                    mat             rout
+                                                                   Dense(bsz=1)                 Sparse(bsz=1)                                           Sparse(bsz=84)
+                                                                   Dense(bsz=30)                Sparse(bsz=30)
+
+                                  Mamba
+                            100
+                             75
+                             50
+                             25
+                              0
+                                              w1)        gelu                   2)                                  ult                     k                   oid                            r)                  ed
+                                          mul(                          mul(
+                                                                             w
+                                                                                             ise_m                                      top_             sigm                             oute                 ight
+                                   mat                               mat                 entw                                                                                     ul_(r                   _we
+                                                                                     elem                                                                               mat
+                                                                                                                                                                            m                         time
+
+
+                                              Fig. 10. GPU DRAM bandwidth utilization of different kernels in the MoE layer for different batch sizes.
+
+
+                                                                                                                                                     Expert 0         Expert 2            Expert 4       Expert 6
+weighted by the amount of time each kernel takes. We                                                                                                 Expert 1         Expert 3            Expert 5       Expert 7
+use a sequence length of 128 (§III). Sequence length will                                                                              Mixtral                                                                var=79.2
+
+
+
+
+                                                                                                   Avg Num. of Token Per Query
+                                                                                                                                 100                                                      var=21.2
+influence the choice of batch size, and we discuss the effects                                                                    75       var=55.5
+                                                                                                                                                                var=112.3
+of sequence length on runtime, throughput, SM utilization,                                                                        50
+and memory utilization in §IV-B6. For dense fine-tuning, we                                                                       25
+show the SM utilization of batch size 1 and the maximum                                                                            0
+                                                                                                                                                HE                 HE_tuned                   GS              GS_tuned
+batch size that fits into memory; for sparse fine-tuning,                                                                              Mamba
+                                                                                                                                 100                                                      var=186.5           var=187.9
+we use the two batch sizes for dense fine-tuning, and the
+                                                                                                                                  75       var=150.7            var=93.3
+maximum batch size that fits into memory.                                                                                         50
+   Fig. 9 shows the SM utilization of different kernels in the                                                                    25
+                                                                                                                                   0
+MoE layer, which offers the following insights. (1) For both                                                                                    HE                 HE_tuned                   GS              GS_tuned
+
+sparse and dense fine-tuning, SM utilization increases with
+                                                                                                                                                Fig. 11. Token distribution to different experts.
+batch size due to higher parallelism and GPU activity. (2)
+Sparse fine-tuning has lower SM utilization than dense fine-
+                                                                                                                          (2) For the same batch size, sparse fine-tuning achieves
+tuning at the same batch size because it activates only 2
+                                                                                                                          higher memory bandwidth utilization than dense fine-tuning
+out of 8 experts, reducing parallelism. Consequently, sparse
+                                                                                                                          due to shorter execution times. (3) Dequant layers’ memory
+fine-tuning supports a higher maximum batch size. Both
+                                                                                                                          utilization is batch-size-independent, while matmul layers’
+achieve similar maximum SM utilization at their peak batch
+                                                                                                                          utilization decreases with larger batch sizes. To maximize
+sizes. (3) The de-quantization kernel maintains high SM
+                                                                                                                          GPU memory usage, a sufficiently large batch size should be
+utilization regardless of batch size. (4) Matrix multiplication
+                                                                                                                          used. With large batch sizes, fine-tuning becomes compute-
+kernels achieve higher SM utilization with larger batch sizes,
+                                                                                                                          bound, indicating a need for improved compute resources in
+leveraging the GPU’s parallel processing capabilities.
+                                                                                                                          future hardware to better utilize memory bandwidth.
+   Memory resource utilization study. Fig. 10 shows the
+kernel-level breakdown of GPU memory bandwidth utiliza-
+tion. We use the same experimental setup as in the evalua-                                                                             Takeaway 5. As the batch size increases, LLM
+tion of SM utilization, and find the following insights. (1)                                                                           fine-tuning transitions from being memory-bound to
+For both sparse and dense fine-tuning, the time-weighted                                                                               compute-bound.
+memory utilization decreases with increasing batch size.
+This is because the model parameters are loaded once and                                                                     5) Effect of Load Imbalance Due to Fine-Tuning: Recent
+shared by all queries in a batch. However, a larger batch                                                                 trends in deploying expert parallelism in MoE models have
+increases the execution time (as discussed in §IV-B6),                                                                    highlighted load-imbalanced computation among experts as
+leading to a lower average memory bandwidth utilization.                                                                  a significant issue impacting inference and training effi-
+                                                                     Takeaway 6. The effect of fine-tuning on expert
+                                                                     load imbalance in the MoE layer is LLM model and
+                                                                     dataset dependent.
+
+
+               Fig. 12. Pseudo code for MoE layers.                  6) Sensitivity Study on Sequence Length: To further ana-
+                                                                  lyze the effect of sequence length on the fine-tuning process,
+                                                                  we chose the batch size that would maximize the memory
+ciency [27]. During the training process of MoE models,           for each sequence length (64, 128, 256, 512, and 1024) and
+each token is dynamically assigned to the top-k experts based     compared the latency, SM utilization, and DRAM utiliza-
+on routing scores. This strategy often leads to most tokens       tion. Our evaluation (the figure is omitted from the paper
+being assigned to a small number of experts, resulting in load    due to page limitation) shows that the latency for Mixtral
+imbalance and slower training. Additionally, some experts         remains almost constant across different sequence lengths,
+receive insufficient training, which degrades overall model       while BlackMamba fine-tuning exhibited a slight reduction
+performance [28]. A naı̈ve approach to address this imbalance     in latency as sequence length increased, with approximately
+is to use token dropping and padding to ensure that the           19% and 25% decreases for sparse and dense fine-tuning,
+number of tokens assigned to each expert is equal [29].           respectively. This is due to the varying maximum batch sizes
+However, this method sacrifices model quality or leads to         supported by each sequence length, resulting in a similar
+wasted computation. In this section, we analyze how fine-         number of tokens in each batch. Because latency remains
+tuning influences the token distribution among experts. We        consistent with increasing sequence length and we can use
+compare the token distribution of Mixtral and BlackMamba          larger batch sizes, throughput is higher for shorter sequences.
+before and after fine-tuning to understand the impact of this       V. A NALYTICAL M ODEL TO E STIMATE THE C OST OF
+process.                                                                          F INE -T UNING LLM S
+   We extract 1,000 examples from both the CS and MATH               While training LLMs from scratch is a cost-prohibitive
+datasets to test the original models without tuning and the       process, fine-tuning LLMs offers an attractive solution to
+models after 10 epochs of tuning on these datasets. Fig. 12       align LLMs to desired behaviors. One such example is fine-
+provides the pseudo code for MoE layers with top-k gating.        tuning LLMs to a domain-specific use-cases, for example, to
+In this process, the hidden states are first sent to the router   answer math questions. §IV-A shows that it is possible to
+of the MoE layer, which generates router logits. These logits     fine-tune pre-trained LLMs on domain-specific tasks to sig-
+determine the priority of each expert for each token. Based on    nificant improve accuracy. While this is a desired approach,
+the router score for each token, tokens are grouped together      currently, no model exists that can predict the cost of fine-
+and sent to their assigned experts. This top-k routing strategy   tuning LLMs.
+can lead to load imbalance if the model has not been pre-            Fine-tuning LLMs is complex, influenced by factors like
+trained for balance.                                              model size, GPU memory, dataset sequence length, and MoE
+                                                                  sparsity, all affecting batch size and throughput. By integrat-
+   Fig. 11 evidently shows that fine-tuning causes load im-       ing these factors with GPU costs, we can identify the most
+balance in Mixtral for both datasets. Comparing variance          cost-efficient GPU for pre-tuning tasks. This section presents
+before and after fine-tuning (e.g., HE vs. HE tuned), the         an analytical model based on previous characterization.
+token assignment variance increased from 55 to 112 for               This model estimates cloud-based fine-tuning costs for a
+CS and from 21 to 79 for GS. Expert 3 became the                  given dataset and LLM. Developed from previous sections,
+most frequently used and important expert post fine-tuning.       it can be adapted for other LLMs by adjusting parameters. It
+Conversely, there is a decrease in the variance of token          assumes using the maximum batch size supported by GPU
+distribution for BlackMamba on the CS dataset, dropping           memory to optimize cost. We first estimate this batch size,
+from 150 to 93. For the GS dataset, the token distribution        then use it to evaluate throughput and fine-tuning costs.
+variance for BlackMamba remains almost unchanged after
+fine-tuning. This suggests that load-imbalance has a less         A. Estimating Maximum Batch Size
+disruptive impact on fine-tuning for BlackMamba compared             The maximum batch size is the maximum number of
+to Mixtral. From Fig. 11, we can also observe that Mixtral        queries that can fit in GPU memory at once. Our analytical
+demonstrates better load balance in both tasks compared to        model for maximum batch size is shown in (1).
+BlackMamba, despite the increased load imbalance after fine-                                 GP U mem − model mem
+tuning. The increased level of imbalance after fine-tuning        M ax BSZ = ⌊C0 ∗                                             ⌋
+                                                                                         seq len ∗ ((1 − C1 ) + C1 ∗ sparsity)
+suggests GPU load balancing techniques can be helpful.                                                                       (1)
+Both single GPU load balancing [30] and multi-GPU load               Intuitively, larger GPU memory allows for higher batch
+balancing [31] have been proposed to address this issue.          sizes. In the meantime, the LLM model will take up a certain
+                               Ground Truth          Projection                                                 TABLE IV
+                 40                                                                E STIMATED COST OF FINE - TUNING M IXTRAL ON GS WITH SPARSE M O E
+                 35                                                  bsz=35                        BASED ON OUR ANALYTICAL MODEL
+                 30                           A100-80GB     bsz=28
+
+
+Max batch size
+                 25
+                                                  H100                                GPU     Mem     MBS     Throughput   Cost ($/hr)   Cost ($)
+                                                                                      A40     48GB     4         1.01        0.79         32.7
+                 20                                                                   A100    80GB     17        2.74        1.67         25.4
+                 15                 A40                                               H100    80GB     17        4.90         2.1         17.9
+                 10         A100-40GB
+                  5
+                                                          Projected GPU capacity
+                  00   20        40           60      80          100      120     B. Estimating Throughput
+                                      GPU DRAM capacity
+                                                                                      As discussed in §IV-B4, when the batch size increases, the
+         Fig. 13. Projected maximum batch size of Mixtral for different GPUs.      LLM fine-tuning gradually switches from memory bound to
+                                                                                   compute bound. When the compute resources are abundant,
+                                                                                   the throughput increases almost linearly with batch size.
+   amount of GPU memory, and need to be subtracted in the                          However, when compute resources become constrained, the
+   analytical model. Fig. 8 supports this by showing that on the                   throughput improvement gradually saturates. We model this
+   same dataset, BlackMamba can support larger batch size than                     behavior using a logarithmic relation between batch size and
+   Mixtral because of its smaller model size.                                      throughput. Our analytical model for maximum batch size is
+      Moreover, the sequence length and sparsity also affect the                   shown in (2).
+   maximum batch size. Because the sparsity only affects the                                                          batch size
+   MoE part of the LLM, we multiply its influence by C1 ,                                T hroughput = C2 ∗ log(                   ) + C4           (2)
+                                                                                                                     sparsity ∗ C3
+   which we call MoE coefficient. We apply the sequence length
+   and the sparsity in the denominator as they are inversely                       In the equation, in addition to the basic logarithmic part, we
+   related to batch size. Then, we multiply the result by C0 ,                     have three coefficients C2 , C3 , and C4 . C2 is the scaling
+   the scaling coefficient, which scales the batch size by a                       coefficient, which depends on the LLM model, GPU archi-
+   constant. The scaling coefficient is different across LLM                       tecture, and the dataset. The higher the compute capability a
+   models, because different models have different architecture                    GPU can provide, and the lower the LLM model and dataset
+   (§III), and generate different amounts of intermediate data                     compute requirement is, the higher the scaling coefficient will
+   for each query. The scaling coefficient for BlackMamba is                       be. C3 is the MoE attenuation coefficient, which tunes how
+   higher than that of Mixtral because it is a smaller model.                      much the MoE sparsity affects the throughput. MoE sparsity
+   Finally, we use floor to round it to the maximum integer.                       only affects the MoE part in LLM model, and thus should
+                                                                                   be attenuated to avoid over compensation. This coefficient is
+      The MoE coefficient and scaling coefficient vary across                      only LLM model dependent, because once the model is fixed,
+   models. These coefficients are independent of GPU microar-                      the influence of sparsity is determined. C4 is the intercept,
+   chitectural parameters. We find the maximum batch size for                      conceptually it equals to the throughput when batch size
+   both LLM models on NVIDIA A40 (48GB), A100 (40GB),                              equals one, because the logarithmic part in (2) is zero when
+   A100 (80GB), and H100 (80GB), and apply our model to                            batch size is one. Using scipy [32] to fit the model and
+   find the optimal coefficients. For Mixtral, C0 = 82 and                         generate four sets (C2 , C3 , C4 ), for each model and dataset
+   C1 = 0.95, and for BlackMamba, C0 = 83 and C1 = 0.88.                           combination.
+   While we showcase these parameters for the models eval-                            To estimate the accuracy of this model, we correlate the
+   uated, §V-D discusses how to generalize this approach for                       model output with experimental data from our study. Fig. 14
+   other models.                                                                   shows this correlation study, where discrete data points (dots)
+      Using our analytical model, we demonstrate the maximum                       represent experimental values, and the line represents output
+   batch sizes for fine-tuning on four different NVIDIA GPUs:                      of our analytical model. We use both dense and sparse
+   A40, A100-40GB, A100-80GB and H100 with memory                                  Mixtral and BlackMamba for both datasets used in our study.
+   capacities of 48GB, 40GB, 80GB, and 80GB, respectively.                         The figure clearly shows that our model accurately predicts
+   Fig. 13 shows our projected maximum batch size and corre-                       LLM fine-tuning throughput with a Root Mean Squared Error
+   late it with experimented ground truth. While the maximum                       (RMSE) of less than 0.8. Fig. 15 shows the correlation study
+   memory capacity available in NVIDIA GPUs today is 80GB,                         of the analytical model of three other GPUs, A100 (40GB),
+   we use our analytical model to project the maximum batch                        A100 (80GB), and H100. The RMSE is less than 0.6, close
+   size that future GPUs might support. For GPU memory                             to that of A40.
+   capacities of 100GB and 120GB, our model predicts that
+   the maximum batch sizes supported for fine-tuning Mixtral                       C. Estimating the Total Fine-Tuning Cost
+   will be 28 and 35, respectively. Due to space limitations, we                     Using the throughput estimation, we calculate the cost
+   only show the projection of Mixtral model.                                      of fine-tuning LLMs for different GPUs. The cost of GPU
+                                                     Dense         Sparse                      needed per batch. In throughput estimation, based on the
+                                        Mixtral-CS                      Mixtral-MATH
+                                                             1.2 RMSE=0.02
+                                                                                               observation we made (§IV-B4 Takeaway 5), GPU shifts from
+                           1.75 RMSE=0.05                                                      memory-bound to compute-bound as batch size increases.
+                           1.50                           1.0
+                           1.25                           0.8                                  This characteristic generally applies to all GPUs due to the
+
+
+
+
+Throughput (queries/sec)
+                           1.00                           0.6                                  resource constraint, so the logarithmic relation between batch
+                           0.75                           0.4
+                           0.50                                                                size and throughput persists. The sparsity in (2) is model
+                           0.25                           0.2                                  dependent, the influence of GPU, LLM model, and dataset
+                           0.00 0   2    4   6    8    10 0.0 0   1    2   3   4 5             are embedded in the coefficients C2 , C3 , and C4 in (2).
+                                       Mamba-CS
+                             16 RMSE=0.79
+                                                                    Mamba-MATH                    The coefficients in (1) and (2) are dependent on GPU,
+                             14                           12  RMSE=0.42
+                                                          10                                   LLM model, and dataset; however, the underlying models
+                             12
+                             10                             8                                  are generalizable to unseen GPU, LLM model, and datasets.
+                              8                             6                                  Although it takes some effort to sweep batch sizes and collect
+                              6                             4
+                              4                                                                throughput data points to fit our models, the benefits greatly
+                              2                             2
+                              0 0                           0 0 2 4 6 8 10 12
+                                                                                               outweigh the cost. Once the models are fit, our model can
+                                     5    10   15   20                                         help choose the most cost-efficient GPU for fine-tuning LLM
+                                                         Batch size
+                                                                                               models, greatly saving resources and money.
+      Fig. 14. Estimation and validation of LLM fine-tuning throughput for                                        VI. R ELATED W ORKS
+      different models, datasets for A40 GPU. Dots represent ground truth and
+      lines present the estimation.                                                               Parameter-Efficient Fine-Tuning (PEFT) has been widely
+                                                                                               adopted to fine-tune LLM model for specialized tasks [15],
+                                                     Dense            Sparse                   [38]–[43]. MoE additioally train specialized experts for dif-
+
+
+
+
+Throughput (queries/sec)
+                           1.6Mixtral-CS-A100-40GB3.0Mixtral-CS-A100-80GB
+                                                       RMSE=0.09
+                                                                             Mixtral-CS-H100
+                                                                          5 RMSE=0.55
+                                                                                               ferent areas and the dynamic selection of experts makes
+                           1.4 RMSE=0.03          2.5                                          it possible to scale the fine-tuning workload to different
+                           1.2                                            4
+                           1.0                    2.0                                          experts in parallel. [44]–[47] show that MoE models can
+                                                                          3
+                           0.8                    1.5                                          improve the ability to process knowledge for specific tasks,
+                           0.6                    1.0                     2
+                           0.4                                            1                    while maintaining the world knowledge in LLM. Kim et
+                           0.2                    0.5
+                           0.0 0 1 2 3 4 5 0.0 0 5 10 15 20 0 0 5 10 15 20                     al. [48] construct an analytical model to estimate GPU
+                                                        Batch size                             memory consumption for distributed fine-tuning. The model
+                                                                                               also provides insights into optimizing memory usage through
+      Fig. 15. Estimation and validation of fine-tuning throughput for Mixtral GS              tensor, model, and pipeline parallelism.
+      for different GPUs: A100 and H100.
+                                                                                                                   VII. C ONCLUSIONS
+      resource renting per hour is calculated based on CUDO                                       Fine-tuning LLMs is an attractive technique for tailoring
+      compute [33], as other popular cloud providers do not offer                              modern language models using domain-specific knowledge in
+      cost/hour rates for the NVIDIA A40 GPU. However, one                                     a cost-effective manner. This paper delved into understanding
+      can easily adjust the GPU renting cost per hour to estimate                              the performance of fine-tuning MoE LLM models on a single
+      the cost on other clouds such as Amazon AWS [34] or                                      GPU. Our profiling demonstrated that sparse MoE layers
+      Lambda [35]. Table IV estimates the cost for fine-tuning                                 offer the best bang-for-buck trade-off. Using our profiling
+      Mixtral on the MATH dataset with a sparse setup, using                                   results, we developed and validated an accurate analytical
+      10 epochs on different GPUs for a realistic cost estimate.                               model to estimate the cost of LLM fine-tuning. Using this
+      Enterprises may use larger datasets for fine-tuning, such as,                            model, we showed the dollar amount that needs to be
+      OpenOrca [36] and LaMini-instruction [37] containing more                                budgeted for fine-tuning LLMs, which is much lower than
+      than 2M queries. For OpenOrca, by scaling the cost by                                    pre-training. For example, our model predicted that fine-
+      number of queries, our model predicts that the most cost-                                tuning a sparse Mixtral model using a realistic data size of
+      effective option to rent GPU resources on CUDO compute                                   2M queries can be done with NVIDIA H100 GPU with a cost
+      is NVIDIA H100 with a net cost of $3460.                                                 of $3460. A way to further reduce cost based on our study
+                                                                                               is to add compute resources to accelerate the MoE layers.
+      D. Generalization of the Analytical Model
+                                                                                               While we showcase our study on fine-tuning LLMs using a
+         The analytical models for estimating maximum batch size                               single GPU, extending this model to multi-GPU systems is
+      and throughput can be generalized to various LLM models                                  left for future exploration.
+      and datasets. These models consider the characteristics of
+      the LLM, dataset, and GPU. Specifically, the maximum                                                        ACKNOWLEDGMENTS
+      batch size model combines GPU memory and LLM model                                         This work was supported in part by Semiconductor Re-
+      size to determine available memory for input data, while                                 search Corporation (SRC). We thank all the anonymous
+      dataset sequence length and LLM sparsity determine space                                 reviewers for their valuable comments and suggestions.
+                             R EFERENCES                                            Training verifiers to solve math word problems. arXiv preprint
+                                                                                    arXiv:2110.14168, 2021.
+ [1] Jason Wei, Yi Tay, Rishi Bommasani, Colin Raffel, Barret Zoph,            [22] Rowan Zellers, Ari Holtzman, Yonatan Bisk, Ali Farhadi, and Yejin
+     Sebastian Borgeaud, Dani Yogatama, Maarten Bosma, Denny Zhou,                  Choi. Hellaswag: Can a machine really finish your sentence? In
+     Donald Metzler, Ed H. Chi, Tatsunori Hashimoto, Oriol Vinyals, Percy           Proceedings of the 57th Annual Meeting of the Association for Com-
+     Liang, Jeff Dean, and William Fedus. Emergent abilities of large               putational Linguistics, 2019.
+     language models, 2022.
+                                                                               [23] Nvidia nsight compute. https://developer.nvidia.com/nsight-compute.
+ [2] Longteng Zhang, Xiang Liu, Zeyu Li, Xinglin Pan, Peijie Dong, Ruibo
+     Fan, Rui Guo, Xin Wang, Qiong Luo, Shaohuai Shi, and Xiaowen              [24] Janice Ahn, Rishu Verma, Renze Lou, Di Liu, Rui Zhang, and
+     Chu. Dissecting the runtime performance of the training, fine-tuning,          Wenpeng Yin. Large language models for mathematical reasoning:
+     and inference of large language models, 2023.                                  Progresses and challenges, 2024.
+ [3] Hugo Touvron, Thibaut Lavril, Gautier Izacard, Xavier Martinet,           [25] Albert Gu and Tri Dao. Mamba: Linear-time sequence modeling with
+     Marie-Anne Lachaux, Timothée Lacroix, Baptiste Rozière, Naman                selective state spaces, 2024.
+     Goyal, Eric Hambro, Faisal Azhar, Aurelien Rodriguez, Armand              [26] Fuzhao Xue, Xiaoxin He, Xiaozhe Ren, Yuxuan Lou, and Yang You.
+     Joulin, Edouard Grave, and Guillaume Lample. Llama: Open and                   One student knows all experts know: From sparse to dense, 2022.
+     efficient foundation language models, 2023.                               [27] Changho Hwang, Wei Cui, Yifan Xiong, Ziyue Yang, Ze Liu, Han Hu,
+ [4] Albert Q. Jiang, Alexandre Sablayrolles, Antoine Roux, Arthur Men-             Zilong Wang, Rafael Salas, Jithin Jose, Prabhat Ram, Joe Chau, Peng
+     sch, Blanche Savary, Chris Bamford, Devendra Singh Chaplot, Diego              Cheng, Fan Yang, Mao Yang, and Yongqiang Xiong. Tutel: Adaptive
+     de las Casas, Emma Bou Hanna, Florian Bressand, Gianna Lengyel,                mixture-of-experts at scale. CoRR, abs/2206.03382, June 2022.
+     Guillaume Bour, Guillaume Lample, Lélio Renard Lavaud, Lucile            [28] Noam Shazeer, Azalia Mirhoseini, Krzysztof Maziarz, Andy Davis,
+     Saulnier, Marie-Anne Lachaux, Pierre Stock, Sandeep Subramanian,               Quoc Le, Geoffrey Hinton, and Jeff Dean. Outrageously large neural
+     Sophia Yang, Szymon Antoniak, Teven Le Scao, Théophile Gervet,                networks: The sparsely-gated mixture-of-experts layer, 2017.
+     Thibaut Lavril, Thomas Wang, Timothée Lacroix, and William El            [29] Dmitry Lepikhin, HyoukJoong Lee, Yuanzhong Xu, Dehao Chen,
+     Sayed. Mixtral of experts, 2024.                                               Orhan Firat, Yanping Huang, Maxim Krikun, Noam Shazeer, and
+ [5] Hyung Won Chung, Le Hou, Shayne Longpre, Barret Zoph, Yi Tay,                  Zhifeng Chen. Gshard: Scaling giant models with conditional compu-
+     William Fedus, Yunxuan Li, Xuezhi Wang, Mostafa Dehghani, Sid-                 tation and automatic sharding, 2020.
+     dhartha Brahma, Albert Webson, Shixiang Shane Gu, Zhuyun Dai,
+                                                                               [30] Long Chen, Oreste Villa, Sriram Krishnamoorthy, and Guang R. Gao.
+     Mirac Suzgun, Xinyun Chen, Aakanksha Chowdhery, Alex Castro-
+                                                                                    Dynamic load balancing on single- and multi-gpu systems. In 2010
+     Ros, Marie Pellat, Kevin Robinson, Dasha Valter, Sharan Narang,
+                                                                                    IEEE International Symposium on Parallel & Distributed Processing
+     Gaurav Mishra, Adams Yu, Vincent Zhao, Yanping Huang, Andrew
+                                                                                    (IPDPS), pages 1–12, 2010.
+     Dai, Hongkun Yu, Slav Petrov, Ed H. Chi, Jeff Dean, Jacob Devlin,
+     Adam Roberts, Denny Zhou, Quoc V. Le, and Jason Wei. Scaling              [31] Mohamed Wahib, Muhammet Abdullah Soytürk, and Didem Unat.
+     instruction-finetuned language models, 2022.                                   Elastic load balancing for dynamic LLMs, 2024.
+ [6] Vladislav Lialin, Vijeta Deshpande, and Anna Rumshisky. Scaling           [32] Pauli Virtanen, Ralf Gommers, Travis E. Oliphant, Matt Haberland,
+     down to scale up: A guide to parameter-efficient fine-tuning, 2023.            Tyler Reddy, David Cournapeau, Evgeni Burovski, Pearu Peterson,
+ [7] Jiaao Chen, Aston Zhang, Xingjian Shi, Mu Li, Alex Smola, and Diyi             Warren Weckesser, Jonathan Bright, Stéfan J. van der Walt, Matthew
+     Yang. Parameter-efficient fine-tuning design spaces, 2023.                     Brett, Joshua Wilson, K. Jarrod Millman, Nikolay Mayorov, Andrew
+ [8] Quentin Anthony, Yury Tokpanov, Paolo Glorioso, and Beren Millidge.            R. J. Nelson, Eric Jones, Robert Kern, Eric Larson, C J Carey, İlhan
+     Blackmamba: Mixture of experts for state-space models, 2024.                   Polat, Yu Feng, Eric W. Moore, Jake VanderPlas, Denis Laxalde,
+ [9] Alec Radford, Karthik Narasimhan, Tim Salimans, Ilya Sutskever, et al.         Josef Perktold, Robert Cimrman, Ian Henriksen, E. A. Quintero,
+     Improving language understanding by generative pre-training. 2018.             Charles R. Harris, Anne M. Archibald, Antônio H. Ribeiro, Fabian
+[10] Introducing chatgpt. https://openai.com/index/chatgpt.                         Pedregosa, Paul van Mulbregt, and SciPy 1.0 Contributors. SciPy 1.0:
+[11] Josh Achiam et.al. Gpt-4 technical report, 2024.                               Fundamental Algorithms for Scientific Computing in Python. Nature
+[12] Introducing the next generation of claude. https://www.anthropic.com/          Methods, 17:261–272, 2020.
+     news/claude-3-family.                                                     [33] CUDO compute: https://www.cudocompute.com.
+[13] Albert Q. Jiang, Alexandre Sablayrolles, Arthur Mensch, Chris Bam-        [34] Amazon AWS: https://aws.amazon.com.
+     ford, Devendra Singh Chaplot, Diego de las Casas, Florian Bressand,       [35] Lambda: https://www.gpus.com.
+     Gianna Lengyel, Guillaume Lample, Lucile Saulnier, Lélio Renard          [36] Subhabrata Mukherjee, Arindam Mitra, Ganesh Jawahar, Sahaj Agar-
+     Lavaud, Marie-Anne Lachaux, Pierre Stock, Teven Le Scao, Thibaut               wal, Hamid Palangi, and Ahmed Awadallah. Orca: Progressive learning
+     Lavril, Thomas Wang, Timothée Lacroix, and William El Sayed.                  from complex explanation traces of gpt-4, 2023.
+     Mistral 7b, 2023.
+                                                                               [37] Minghao Wu, Abdul Waheed, Chiyu Zhang, Muhammad Abdul-
+[14] Edward J. Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi
+                                                                                    Mageed, and Alham Fikri Aji. Lamini-lm: A diverse herd of distilled
+     Li, Shean Wang, Lu Wang, and Weizhu Chen. Lora: Low-rank
+                                                                                    models from large-scale instructions, 2024.
+     adaptation of large language models, 2021.
+[15] Tim Dettmers, Artidoro Pagnoni, Ari Holtzman, and Luke Zettlemoyer.       [38] Edward J Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi
+     Qlora: Efficient finetuning of quantized llms, 2023.                           Li, Shean Wang, Lu Wang, and Weizhu Chen. Lora: Low-rank
+[16] Amin Vahdat. Societal infrastructure in the age of artificial general          adaptation of large language models. arXiv preprint arXiv:2106.09685,
+     intelligence. ASPLOS 2024 Keynote, 2024.                                       2021.
+[17] Tri Dao. Flashattention-2: Faster attention with better parallelism and   [39] Neil Houlsby, Andrei Giurgiu, Stanislaw Jastrzebski, Bruna Morrone,
+     work partitioning, 2023.                                                       Quentin De Laroussilhe, Andrea Gesmundo, Mona Attariyan, and
+[18] Tianqi Chen, Bing Xu, Chiyuan Zhang, and Carlos Guestrin. Training             Sylvain Gelly. Parameter-efficient transfer learning for nlp. In Inter-
+     deep nets with sublinear memory cost, 2016.                                    national conference on machine learning, pages 2790–2799. PMLR,
+[19] Yaowei Zheng, Richong Zhang, Junhao Zhang, Yanhan Ye, Zheyan                   2019.
+     Luo, and Yongqiang Ma. Llamafactory: Unified efficient fine-tuning        [40] Shwai He, Liang Ding, Daize Dong, Jeremy Zhang, and Dacheng
+     of 100+ language models. arXiv preprint arXiv:2403.13372, 2024.                Tao. SparseAdapter: An easy approach for improving the parameter-
+[20] Zhiqiang Hu, Lei Wang, Yihuai Lan, Wanyu Xu, Ee-Peng Lim, Lidong               efficiency of adapters. In Yoav Goldberg, Zornitsa Kozareva, and
+     Bing, Xing Xu, Soujanya Poria, and Roy Ka-Wei Lee. Llm-adapters:               Yue Zhang, editors, Findings of the Association for Computational
+     An adapter family for parameter-efficient fine-tuning of large language        Linguistics: EMNLP 2022, pages 2184–2190, Abu Dhabi, United Arab
+     models, 2023.                                                                  Emirates, December 2022. Association for Computational Linguistics.
+[21] Karl Cobbe, Vineet Kosaraju, Mohammad Bavarian, Mark Chen,                [41] Shih-Yang Liu, Chien-Yi Wang, Hongxu Yin, Pavlo Molchanov, Yu-
+     Heewoo Jun, Lukasz Kaiser, Matthias Plappert, Jerry Tworek, Jacob              Chiang Frank Wang, Kwang-Ting Cheng, and Min-Hung Chen. Dora:
+     Hilton, Reiichiro Nakano, Christopher Hesse, and John Schulman.                Weight-decomposed low-rank adaptation, 2024.
+[42] Jiawei Zhao, Zhenyu Zhang, Beidi Chen, Zhangyang Wang, Anima
+     Anandkumar, and Yuandong Tian. Galore: Memory-efficient llm
+     training by gradient low-rank projection, 2024.
+[43] Ting Jiang, Shaohan Huang, Shengyue Luo, Zihan Zhang, Haizhen
+     Huang, Furu Wei, Weiwei Deng, Feng Sun, Qi Zhang, Deqing Wang,
+     and Fuzhen Zhuang. Mora: High-rank updating for parameter-efficient
+     fine-tuning, 2024.
+[44] Bowen Pan, Yikang Shen, Haokun Liu, Mayank Mishra, Gaoyuan
+     Zhang, Aude Oliva, Colin Raffel, and Rameswar Panda. Dense
+     training, sparse inference: Rethinking training of mixture-of-experts
+     language models. arXiv preprint arXiv:2404.05567, 2024.
+[45] Shihan Dou, Enyu Zhou, Yan Liu, Songyang Gao, Jun Zhao, Wei Shen,
+     Yuhao Zhou, Zhiheng Xi, Xiao Wang, Xiaoran Fan, Shiliang Pu, Jiang
+     Zhu, Rui Zheng, Tao Gui, Qi Zhang, and Xuanjing Huang. Loramoe:
+     Alleviate world knowledge forgetting in large language models via
+     moe-style plugin, 2024.
+[46] Yanqi Zhou, Tao Lei, Hanxiao Liu, Nan Du, Yanping Huang, Vincent
+     Zhao, Andrew Dai, Zhifeng Chen, Quoc Le, and James Laudon.
+     Mixture-of-experts with expert choice routing, 2022.
+[47] Damai Dai, Chengqi Deng, Chenggang Zhao, R. X. Xu, Huazuo Gao,
+     Deli Chen, Jiashi Li, Wangding Zeng, Xingkai Yu, Y. Wu, Zhenda
+     Xie, Y. K. Li, Panpan Huang, Fuli Luo, Chong Ruan, Zhifang Sui, and
+     Wenfeng Liang. Deepseekmoe: Towards ultimate expert specialization
+     in mixture-of-experts language models, 2024.
+[48] Taeho Kim, Yanming Wang, Vatshank Chaturvedi, Lokesh Gupta,
+     Seyeon Kim, Yongin Kwon, and Sangtae Ha. Llmem: Estimating gpu
+     memory usage for fine-tuning pre-trained llms, 2024.
+                         A PPENDIX                                 #create a new conda environment
+A. Abstract                                                        conda create --name=ft python=3.8
+                                                                   conda activate ft
+  This artifact reproduces the results presented in the Char-
+acterization Study. It includes a detailed three-level runtime
+                                                                   #install pytorch2.1.0+cu118
+breakdown, analysis of SM and MEM utilization, and a
+                                                                   conda install pytorch==2.1.0 \
+comprehensive study of throughput.
+                                                                   torchvision==0.16.0 torchaudio==2.1.0 \
+B. Artifact check-list (meta-information)                          pytorch-cuda=11.8 -c pytorch -c nvidia
+  • Compilation: PyTorch
+  • Model: Mixtral-8x7B and BlackMamba-630M/2.8B                   #download the source code
+  • Data set: Hellaswag, GSM8k, MATH 14k and common-               git clone https://github.com/stsxxx
+    sense 15k (provided in GitHub reopsitory)                      /finetune.git
+  • Run-time environment: Ubuntu 20.04.6
+                                                                   cd finetune
+  • Hardware: NVIDIA A40 (48GB) GPU
+  • Output: Nsight Compute
+  • Experiments: Fine-tune both models using different batch       #install all other dependencies
+    sizes and conduct a GPU characterization study                 pip install -r requirements.txt
+  • How much disk space required (approximately)?: 100GB
+  • How much time is needed to prepare workflow (approxi-          E. Experiment workflow
+    mately)?: 1 hour
+  • How much time is needed to complete experiments (ap-
+                                                                     First make sure the working directory is the LLaMA-
+    proximately)?: Throughput and Runtime Breakdown experi-        Factory directory:
+    ments can be completed within 2 hours, while Nsight Compute    cd LLaMA-Factory
+    profiling for SM and MEM utilization will take approximately
+    80 hours
+  • Publicly available?: Yes                                         Before running experiments, you should download both
+  • Workflow framework used?: LLaMA-Factory                        two models from Huggingface:
+                                                                   #Add Blackmamba directory to your pythonpath
+C. Description
+                                                                   export PYTHONPATH=$PYTHONPATH:../BlackMamba
+   1) How to access: Our source code can be found at
+https://github.com/stsxxx/finetune                                 #specify where you want to store models
+   2) Hardware dependencies:                                       export HF_HOME="path"
+   • We conducted all experiments on a server equipped with
+      an Intel® Xeon® Platinum 8380 CPU @ 2.30GHz and              #download models, huggingface access token
+      an NVIDIA A40 (48GB) GPU                                     should be entered in the terminal
+   • Supported GPUs should have at least 48GB of memory            python3 model_download.py
+      and feature an Ampere architecture or newer
+   3) Software dependencies:                                          Make sure you change the transformers library path and
+   • A recent Linux release                                        model config file path before running each experiment bash
+   • Python 3.8.10                                                 script, you can find an example in the README file:
+   • CUDA 11.8                                                     # change it to your transformers library path
+   • PyTorch 2.1.0 compatible with CUDA 11.8                       transformers_path="xxxxx"
+   • CUDA toolkit 11.8
+
+   4) Data sets: Hellaswag, GSM8k, MATH 14k and com-               # change it to your model config path
+monsense 15k. We provide all of them in our GitHub repos-          config_file_path="xxxxx"
+itory.
+   5) Models:       Mixtral-8x7B      and     BlackMamba-            To reproduce the fine-tuning throughput results shown in
+630M/2.8B. We provide the python script to download                Fig. 8, you can run the following scripts:
+them from Huggingface. Mixtral-8x7B is a gated                     ./mixtral_tp.sh
+model, access request should be submitted here                     python3 throughput.py ./profile_data/mixtral
+https://huggingface.co/mistralai/Mixtral-8x7B-v0.1.                /throughput > mixtral_throughput.txt
+D. Installation
+                                                                   ./mamba_tp.sh
+   For the Python environment, simply clone our repository         python3 throughput.py ./profile_data
+and use conda to set up a new environment by running the           /blackmamba/throughput > mamba_throughput.txt
+following command:
+  High-level and layer-level latency breakdown results
+shown in Fig. 4 and 5 can be obtained by running:
+./mixtral_lt.sh
+
+python3 mixtral_latency.py ./profile_data
+/mixtral/latency > mixtral_latency_breakdown.txt
+
+./mamba_lt.sh
+python3 mamba_latency.py ./profile_data
+/blackmamba/latency > mamba_latency_breakdown.txt
+
+   You can also use Nsight Compute to profile and generate
+kernel-level latency breakdown, SM and MEM utilization
+results shown in Fig. 6, 9 and 10 by running:
+./mixtral_pf.sh
+python3 sm_mixtral.py ./profile_data/mixtral
+/ncu > mixtral_sm.txt
+python3 mem_mixtral.py ./profile_data/mixtral
+/ncu > mixtral_mem.txt
+
+./mamba_pf.sh
+python3 sm_mamba.py ./profile_data/blackmamba
+/ncu > mamba_sm.txt
+python3 mem_mamba.py ./profile_data/blackmamba
+/ncu > mamba_mem.txt
+python3 sm_mamba_back.py ./profile_data
+/blackmamba/ncu_back > mamba_sm_backward.txt
+python3 mem_mamba_back.py ./profile_data
+/blackmamba/ncu_back > mamba_mem_backward.txt
+
+F. Evaluation and expected results
+  The generated results are stored in specific text files as
+indicated in the commands above, such as mixtral sm.txt for
+SM utilization data of the Mixtral model.
+G. Experiment customization
+  Customized experiments can be conducted with varying
+batch sizes and query sequence lengths, both of which can
+be adjusted in each bash script.
+H. Methodology
+  Submission, reviewing and badging methodology:
+  • https://www.acm.org/publications/policies/
+    artifact-review-and-badging-current
+  • https://cTuning.org/ae
+

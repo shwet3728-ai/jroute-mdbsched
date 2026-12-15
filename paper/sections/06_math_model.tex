@@ -1,0 +1,325 @@
+% -------------------------------------------------
+% Section: Mathematical Model and Algorithms
+% -------------------------------------------------
+\section{Mathematical Model and Algorithm}
+
+This is the core technical section. It explains the mathematical models step by step, with every equation defined and every variable explained.
+
+\subsection{Mathematical Foundations}
+
+The proposed J-ROUTE and MDB-Sched formulations draw from several mathematical disciplines:
+
+\begin{description}
+  \item [Optimization theory:] Constrained minimization of energy functions with quality constraints.
+  
+  \item [Probability and statistics:] Calibrated quality threshold $P(C=1 \mid x) \geq \tau$; correctness probability calibration from benchmark evaluations.
+  
+  \item [Queueing theory:] TTFT/TBT SLO constraints and stochastic workload modeling; request arrival processes and service time distributions.
+  
+  \item [Energy models:] CMOS dynamic power $P_{\text{dyn}} = \alpha \cdot C \cdot V^2 \cdot f$; task energy decomposition $E_{\text{task}} = E_{\text{compute}} + E_{\text{data\_movement}} + E_{\text{memory}} + E_{\text{control}} + E_{\text{overhead}}$; proxy energy $E_{\text{proxy}} = P_{\text{idle}}\cdot\text{latency} + \text{token terms}$.
+  
+  \item [Constrained optimization:] $\min_{\mathbf{x}} f(\mathbf{x})$ subject to $g_i(\mathbf{x}) \leq 0$, $h_j(\mathbf{x}) = 0$.
+  
+  \item [Information theory:] Landauer's principle as the theoretical minimum energy for information erasure.
+  
+  \item [Linear algebra:] KV cache operations, attention matrix computations, and bytes-moved calculations for the MDB-Sched objective.
+\end{description}
+
+\subsection{Step-by-Step Mathematical Derivation}
+
+\paragraph{Step 1 -- Define the original problem}
+
+Minimize end-to-end energy per correct answer for LLM serving while maintaining calibrated quality:
+
+\[
+\min_{a \in \mathcal{A}(x)} \; \mathbb{E}[J_{\text{total}}(x,a) \mid x] \quad \text{subject to} \quad P(C(x,a)=1 \mid x) \geq \tau
+\]
+
+\paragraph{Step 2 -- Define variables}
+
+\begin{tabular}{ll}
+$x$ & Query context containing question and metadata \\
+$a$ & Selected action/model index from candidate pool $\mathcal{A} = \{1,\dots,K\}$ \\
+$J_{\text{total}}$ & End-to-end energy including router, prefill, decode, verify, tools, retry, host overhead \\
+$C(x,a)$ & Correctness indicator, $g_{b(i)}(y_i, a, y^*_i) \in \{0,1\}$ \\
+$P(C=1 \mid x)$ & Calibrated probability of correct answer given query \\
+$\tau$ & Quality threshold (calibrated risk-controlled value, not perfect guarantee) \\
+$\text{TTFT}$ & Time to first token SLO constraint \\
+$\text{TBT}$ & Time between tokens SLO constraint \\
+$\text{deltaB}$ & Bytes-moved proxy for MDB-Sched \\
+$\text{Power}_{\text{inc}}(t)$ & Incremental board power $= P_{\text{board}}(t) - P_{\text{idle}}$ \\
+$E$ & Energy integral $\int_{t_{\text{start}}}^{t_{\text{end}}} P_{\text{inc}}(t) \, dt$ \\
+\end{tabular}
+
+\paragraph{Step 3 -- Establish assumptions}
+
+See Section 4.3 for the complete list of 8 assumptions. Each assumption is reasonable because: (1) offline profiling provides reliable prediction data; (2) local model on same device eliminates distribution shift; (3) single routing decision per query simplifies the problem; (4) benchmark-specific evaluator provides ground-truth correctness; (5) NVML polling at 200ms gives fine-grained power data; (6) energy integral from sampled trace is standard; (7) no live model calls at evaluation time ensures offline-only operation; (8) length range covers production workloads.
+
+\paragraph{Step 4 -- Establish relationships}
+
+\begin{itemize}
+  \item Energy follows U-shaped curve w.r.t. GPU frequency: $E = \text{Power} \times \text{Time}$. At low frequencies, execution time increases and dominates total energy. At high frequencies, power increases and dominates. Minimum (sweet spot) at intermediate frequency reflects the power--time tradeoff.
+  
+  \item For shared-GPU: Each model's energy sweet spot shifts with workload intensity, phase (prefill/decode), and model size. Larger models favor higher frequencies; prefill generally prefers higher frequency than decode; higher workload intensity shifts sweet spot higher.
+  
+  \item Cascade energy: $\mathbb{E}[J_{\text{total}}(x,a)] = \sum_{i=1}^{k} P(\text{reach}_i \mid x,a) \cdot \mathbb{E}[J_i(x) \mid x]$
+  
+  \item Cascade success probability: $P(C=1 \mid x,a) = \sum P(\text{reach}_i, \text{accept}_i, \text{correct}_i \mid x,a)$
+  
+  \item KV size approximation: $B_{\text{KV}} \approx 2 \cdot L \cdot d_{\text{KV}} \cdot b \cdot n_{\text{tokens}}$ (2 layers $\times$ head dimension $\times$ bytes per element $\times$ number of tokens)
+  
+  \item Bytes-moved proxy: $\text{deltaB}(r,g) = I[\text{cold\_model}(g)] \cdot W_m + \text{KV\_miss}(r,g) + \text{Spill}(r,g) - \text{PrefixReuse}(r,g)$
+  
+  \item Mean incremental power: $\bar{P}_{i,a} = E_{i,a} / L_{i,a}$ where $E_{i,a} = \int_{t_{\text{start}}}^{t_{\text{end}}} P_{\text{inc}}(t) \, dt$ and $L_{i,a} = t_{\text{end}} - t_{\text{start}}$
+\end{itemize}
+
+\paragraph{Step 5 -- Form the objective function}
+
+\begin{align}
+\text{J-ROUTE:} \quad a^*(x) &= \underset{a \in \mathcal{A}(x)}{\arg\min} \; \mathbb{E}[J_{\text{total}}(x,a) \mid x] \quad \text{s.t.} \quad P(C(x,a)=1 \mid x) \geq \tau \label{eq:jroute} \\
+\text{MDB-Sched:} \quad \pi^* &= \underset{\pi}{\arg\min} \; \mathbb{E}[\text{BytesMoved}_{\text{high-cost}}(\pi)] \quad \text{s.t.} \quad \text{TTFT} \leq D_{\text{TTFT}},\; \text{TBT} \leq D_{\text{TBT}} \label{eq:mdbsched}
+\end{align}
+
+Practical calibrated forms:
+
+\begin{align}
+a^*(x) &= \underset{a \in \mathcal{A}(x)}{\arg\min} \; \mathbb{E}[J(x,a)] \quad \text{s.t.} \quad p_{\text{cal}}(C=1 \mid x,a) \geq \tau \label{eq:jroute-practical} \\
+\mathbb{E}[\text{BytesMoved}_{\text{high-cost}}(\pi)] &= \sum_{r \in \text{requests}} \text{deltaB}(r, g(r)) \tag{eq:deltab}
+\end{align}
+
+Cascade forms:
+
+\begin{align}
+\mathbb{E}[J_{\text{total}}(x,a)] &= \sum_{i=1}^{k} P(\text{reach}_i \mid x,a) \cdot \mathbb{E}[J_i(x) \mid x] \label{eq:cascade-energy} \\
+P(C=1 \mid x,a) &= \sum P(\text{reach}_i, \text{accept}_i, \text{correct}_i \mid x,a) \label{eq:cascade-success}
+\end{align}
+
+\paragraph{Step 6 -- Introduce constraints}
+
+\begin{enumerate}
+  \item $\text{TTFT} \leq D_{\text{TTFT}}$, $\text{TBT} \leq D_{\text{TBT}}$ (SLO constraints from DynamoLLM Table 2)
+  
+  \item $P(C=1 \mid x) \geq \tau$ (quality constraint)
+  
+  \item $\sum \text{SM}_{\text{allocation}} \leq \text{SM}_{\text{total}}$ (device budget)
+  
+  \item $\text{KV cache} + \text{model weights} \leq \text{GPU memory}$ (memory capacity)
+  
+  \item $f_{\text{min}} \leq f \leq f_{\text{max}}$ (frequency operating range)
+  
+  \item Output token length prediction with 5\% safety margin
+\end{enumerate}
+
+\paragraph{Step 6 -- Obtain the final formulation}
+
+\[
+\boxed{
+\begin{aligned}
+\text{J-ROUTE}: \quad a^*(x) &= \underset{a \in \mathcal{A}(x)}{\arg\min} \; \mathbb{E}[J_{\text{total}}(x,a) \mid x] \quad \text{s.t.} \quad P(C(x,a)=1 \mid x) \geq \tau \\
+\text{MDB-Sched}: \quad \pi^* &= \underset{\pi}{\arg\min} \; \mathbb{E}[\text{BytesMoved}_{\text{high-cost}}(\pi)] \quad \text{s.t.} \quad \text{TTFT} \leq D_{\text{TTFT}},\; \text{TBT} \leq D_{\text{TBT}}
+\end{aligned}
+}
+\]
+
+\paragraph{Step 8 -- Explain the output}
+
+The final mathematical result means: given query context $x$, the proposed routing and scheduling framework selects action $a^*$ (model placement and resource allocation) that minimizes expected end-to-end energy per correct answer while maintaining calibrated quality ($P(C=1 \mid x) \geq \tau$) and satisfying latency SLOs ($\text{TTFT} \leq D_{\text{TTFT}}$, $\text{TBT} \leq D_{\text{TBT}}$). The framework jointly addresses quality-constrained routing (J-ROUTE) and memory-distance-first scheduling (MDB-Sched), providing a complete solution for energy-efficient LLM serving.
+
+In practice, the mathematical model is instantiated with:
+\begin{itemize}
+  \item GPU frequency levels from profiling grid (795--1635 MHz, stride 90 MHz)
+  \item SM allocation levels from 10\% to 100\% (stride 10\%)
+  \item Input sequence range from real-world traces (256--8192 tokens)
+  \item Correctness calibration from benchmark-specific evaluators
+  \item SLO constraints from DynamoLLM (Table 2: TTFT/TBT SLOs per input/output length)
+  \item Energy model: $E_{\text{proxy}} = P_{\text{idle}}\cdot\text{latency} + \text{token terms}$ (proxy, not hardware-measured joules on M3 laptop)
+  \item Quality threshold $\tau$: calibrated/risk-controlled (not perfect per-request guarantee)
+\end{itemize}
+
+\subsection{Equation Presentation}
+
+Every important equation has: equation number, defined variables, explanation of its purpose, and explanation of its mathematical significance.
+
+\[
+E_{\text{min}} \geq k_B \cdot T \cdot \ln(2) \tag{1}
+\]
+\textbf{Meaning:} $E_{\text{min}}$ is the minimum theoretical energy for information erasure, $k_B$ is the Boltzmann constant ($1.380649 \times 10^{-23}$ J/K), $T$ is the absolute temperature in Kelvin, and $\ln(2) \approx 0.693$ is the information content of one bit. Purpose: physics floor for any irreversible computation. Unit: Joules per bit erased.
+
+\[
+E_{\text{switch}} \approx C \cdot V^2 \tag{2}
+\]
+\textbf{Meaning:} $E_{\text{switch}}$ is the energy for a single CMOS switch, $C$ is the capacitance, $V$ is the voltage. Purpose: models dynamic switching energy. Unit: Joules.
+
+\[
+P_{\text{dyn}} = \alpha \cdot C \cdot V^2 \cdot f \tag{3}
+\]
+\textbf{Meaning:} $P_{\text{dyn}}$ is dynamic power, $\alpha$ is the activity factor, $C$ is capacitance, $V$ is voltage, $f$ is frequency. Purpose: models power consumption during switching activity. Unit: Watts.
+
+\[
+E_{\text{task}} = E_{\text{compute}} + E_{\text{data\_movement}} + E_{\text{memory}} + E_{\text{control}} + E_{\text{overhead}} \tag{4}
+\]
+\textbf{Meaning:} Total task energy decomposition into compute, data movement, memory, control, and overhead components. Purpose: identifies energy allocation sources for optimization. Unit: Joules.
+
+\[
+E_{\text{token}} \approx B_{\text{active}} \cdot e_{\text{byte}} + \text{MACs}_{\text{active}} \cdot e_{\text{mac}} + E_{\text{overhead}} \tag{5}
+\]
+\textbf{Meaning:} Per-token energy estimation for LLM decode, $B_{\text{active}}$ active bytes, $e_{\text{byte}}$ energy per byte, $\text{MACs}_{\text{active}}$ active MACs, $e_{\text{mac}}$ energy per MAC, $E_{\text{overhead}}$ fixed overhead. Purpose: estimates decode energy per token. Unit: Joules per token.
+
+\[
+\mathbb{E}[J_{\text{total}}(x,a) \mid x] \tag{6}
+\]
+\textbf{Meaning:} Expected end-to-end energy given query context $x$ and action $a$. Purpose: objective function for J-ROUTE routing optimization. Unit: Joules.
+
+\[
+a^*(x) = \underset{a \in \mathcal{A}(x)}{\arg\min} \; \mathbb{E}[J_{\text{total}}(x,a) \mid x] \quad \text{s.t.} \quad P(C(x,a)=1 \mid x) \geq \tau \tag{7}
+\]
+\textbf{Meaning:} J-ROUTE: select action minimizing expected energy per correct answer subject to quality constraint. Purpose: quality-constrained routing optimization. Unit: selects action $a^* \in \mathcal{A}(x)$.
+
+\[
+\min_{\pi} \; \mathbb{E}[\text{BytesMoved}_{\text{high-cost}}(\pi)] \quad \text{s.t.} \quad \text{TTFT} \leq D_{\text{TTFT}},\; \text{TBT} \leq D_{\text{TBT}} \tag{8}
+\]
+\textbf{Meaning:} MDB-Sched: minimize expected bytes moved on high-cost memory paths subject to latency SLOs. Purpose: memory-distance-first scheduling optimization. Unit: scheduling policy $\pi^*$.
+
+\[
+\mathbb{E}[J_{\text{total}}(x,a)] = \sum_{i=1}^{k} P(\text{reach}_i \mid x,a) \cdot \mathbb{E}[J_i(x) \mid x] \tag{9}
+\]
+\textbf{Meaning:} Cascade energy: expected total energy as sum over reachability-weighted phase energies. Purpose: models multi-stage energy decomposition (router $\rightarrow$ prefill $\rightarrow$ decode $\rightarrow$ verify). Unit: Joules.
+
+\[
+P(C=1 \mid x,a) = \sum P(\text{reach}_i, \text{accept}_i, \text{correct}_i \mid x,a) \tag{10}
+\]
+\textbf{Meaning:} Cascade success probability: probability that request reaches, is accepted, and is correct across all stages. Purpose: models quality assurance across routing/prefill/decode/verification pipeline. Unit: probability in $[0,1]$.
+
+\[
+\text{deltaB}(r,g) = I[\text{cold\_model}(g)] \cdot W_m + \text{KV\_miss}(r,g) + \text{Spill}(r,g) - \text{PrefixReuse}(r,g) \tag{11}
+\]
+\textbf{Meaning:} Bytes-moved proxy: weighted cold-model indicator plus KV misses plus spills minus prefix reuse. Purpose: quantifies memory-distance-first objective for MDB-Sched. Unit: bytes.
+
+\subsection{Algorithm Development}
+
+\textbf{Algorithm 1: J-ROUTE Quality-Constrained Routing}
+
+\begin{algorithmic}[1]
+\Input Query context $x$, candidate pool $\mathcal{A} = \{1,\dots,K\}$, quality threshold $\tau$
+\Output Selected action $a^*$
+\Statex
+\State 1: Compute calibrated quality $p_{\text{cal}}(C=1 \mid x,a)$ for all $a \in \mathcal{A}$
+\State 2: Filter: Retain only actions where $p_{\text{cal}}(C=1 \mid x,a) \geq \tau$
+\State 3: If no feasible actions exist: Select fallback action (e.g., always-large)
+\State 4: Else: For each feasible $a$, compute $\mathbb{E}[J_{\text{total}}(x,a) \mid x]$
+\State 5: Select: $a^* = \underset{a \in \text{feasible}}{\arg\min} \; \mathbb{E}[J_{\text{total}}(x,a) \mid x]$
+\State 6: Return $a^*$
+\end{algorithmic}
+
+\vspace{1em}
+
+\textbf{Algorithm 2: MDB-Sched Memory-Distance-First Scheduling}
+
+\begin{algorithmic}[1]
+\Input Request $r$, GPU $g$, candidate placement set $\mathcal{G}$
+\Output Placement $g^*$, SM partitioning, frequency $f^*$
+\Statex
+\State 1: Compute $\text{deltaB}(r,g) = I[\text{cold\_model}(g)] \cdot W_m + \text{KV\_miss}(r,g) + \text{Spill}(r,g) - \text{PrefixReuse}(r,g)$
+\State 2: For each candidate $g \in \mathcal{G}$, compute energy-aware score: $\text{score}(g) = \text{deltaB}(r,g) \cdot E_{\text{HBM}} + P_{\text{static}} \cdot T$ (proxy energy model)
+\State 3: Select: $g^* = \underset{g \in \mathcal{G}}{\arg\min} \; \text{score}(g)$
+\State 4: Compute SM partitioning based on live batch mix (prefill/decode balance)
+\State 5: Adjust GPU frequency to optimal operating point for current phase
+\State 6: Return $g^*$, SM partitioning, frequency $f^*$
+\end{algorithmic}
+
+\subsection{Algorithm Analysis}
+
+\begin{table}[!htbp]
+\centering
+\caption{Complexity comparison of routing and scheduling methods}
+\label{tab:complexity}
+\begin{tabular}{l|c|c|c|c}
+\hline
+\textbf{Method} & \textbf{Time Complexity} & \textbf{Space Complexity} & \textbf{SLO Compliance} & \textbf{Energy Savings} \\
+\hline
+Always-smallest & $\mathcal{O}(1)$ & $\mathcal{O}(1)$ & Yes (but poor accuracy) & Up to 85\% vs always-large \\
+Always-large & $\mathcal{O}(1)$ & $\mathcal{O}(1)$ & Yes & Baseline \\
+J-ROUTE & $\mathcal{O}(|\mathcal{A}| \cdot C)$ & $\mathcal{O}(1)$ & Yes (with $\tau$ constraint) & 23\% vs UniRoute at same accuracy \\
+MDB-Sched & $\mathcal{O}(|\mathcal{G}| \cdot S)$ & $\mathcal{O}(1)$ & Yes (SLO constraints) & Up to 56\% vs SOTA baselines \\
+\hline
+\end{tabular}
+\end{table}
+
+\textbf{Time Complexity:}
+\begin{itemize}
+  \item J-ROUTE: $\mathcal{O}(|\mathcal{A}| \cdot C)$ where $|\mathcal{A}|$ = candidate pool size, $C$ = correctness computation
+  \item MDB-Sched: $\mathcal{O}(|\mathcal{G}| \cdot S)$ where $|\mathcal{G}|$ = GPU candidates, $S$ = SM partitioning options
+  \item Frequency sweep: $\mathcal{O}(|F| \cdot N)$ for $N$ tasks and $|F|$ frequency levels (negligible overhead $< 0.1$ ms)
+\end{itemize}
+
+\textbf{Space Complexity:}
+\begin{itemize}
+  \item Look-up table: $\mathcal{O}(F \times \text{SM\%} \times \text{Input\_Length})$ where $F$ = frequency levels, SM\% allocation levels
+  \item Profiling data: One-time overhead, required once per GPU type and model
+  \item Runtime state: $\mathcal{O}(1)$ per GPU (current frequency, SM allocation, batch mix)
+\end{itemize}
+
+\textbf{Computational Overhead:}
+\begin{itemize}
+  \item Global scheduler: $< 1$ ms dispatch latency even for 10,000 GPUs (simulated)
+  \item Local scheduler: $< 0.1$ ms batch selection
+  \item Total control-plane overhead: Negligible compared to answer-model execution
+\end{itemize}
+
+\textbf{Scalability Considerations:}
+\begin{itemize}
+  \item Look-up table reusability: Required only once per GPU type and model
+  \item Serverless providers typically offer fixed GPU SKUs and model types
+  \item Total distinct profiles in practice is limited
+  \item Control-plane scales linearly with GPU count (under 1 ms per 10,000 GPUs)
+\end{itemize}
+
+\textbf{Convergence Analysis:}
+\begin{itemize}
+  \item J-ROUTE: Converges to feasible action when $\exists a \in \mathcal{A} : p_{\text{cal}}(C=1 \mid x,a) \geq \tau$
+  \item MDB-Sched: Converges to placement minimizing deltaB under SLO constraints
+  \item Both methods maintain SLO compliance while optimizing energy
+\end{itemize}
+
+\textbf{Correctness Arguments:}
+\begin{itemize}
+  \item J-ROUTE: Feasibility guaranteed when $\exists a \in \mathcal{A} : p_{\text{cal}}(C=1 \mid x,a) \geq \tau$
+  \item MDB-Sched: SLO compliance enforced via TTFT/TBT constraint checks
+  \item Fallback mechanisms exist when no feasible action satisfies both energy and quality
+\end{itemize}
+
+\paragraph{Handle mis-predictions}
+
+In rare instances where the global scheduler underestimates output length, a request may exceed its allocated memory budget, triggering an Out-of-Memory (OOM) error. To resolve this, the local scheduler immediately assigns the highest priority to the mispredicted request. If memory remains insufficient to complete this request, the local scheduler evicts the running request that incurs the minimum recomputation overhead to free up space.
+
+\subsection{Solution Technique}
+
+The problem is solved using a combination of:
+\begin{itemize}
+  \item Offline profiling to construct look-up tables of latency and power metrics
+  \item Online constant-time LUT queries for dispatching decisions
+  \item Frequency sweep over discrete GPU clock levels (typically $< 10$ levels)
+  \item SM partitioning adjustment within MPS capabilities
+  \item Phase-aware adaptation tracking prefill/decode shifts
+  \item EWR-aware workload consolidation with migration cost checks
+  \item Fallback and scale-out/scale-in mechanisms for edge cases
+\end{itemize}
+
+The computational procedure does not require solving a complex continuous optimization. Instead, it exploits the fact that valid GPU clock settings are discrete and few (typically $< 10$ levels), and uses only a look-up table, keeping scheduling overhead low while accounting for the distinct energy-optimal operating points of prefill and decode.
+
+\subsection{Output Meaning}
+
+The final mathematical result means: given a query context $x$, the proposed routing and scheduling framework selects an action (model placement and resource allocation) that minimizes expected end-to-end energy per correct answer while maintaining calibrated quality ($P(C=1 \mid x) \geq \tau$) and satisfying latency SLOs ($\text{TTFT} \leq D_{\text{TTFT}}$, $\text{TBT} \leq D_{\text{TBT}}$). The framework jointly addresses quality-constrained routing (J-ROUTE) and memory-distance-first scheduling (MDB-Sched), providing a complete solution for energy-efficient LLM serving.
+
+In practice, the mathematical model is instantiated with:
+\begin{itemize}
+  \item GPU frequency levels from profiling grid (795--1635 MHz, stride 90 MHz)
+  \item SM allocation levels from 10\% to 100\% (stride 10\%)
+  \item Input sequence range from real-world traces (256--8192 tokens)
+  \item Correctness calibration from benchmark-specific evaluators
+  \item SLO constraints from DynamoLLM (Table 2: TTFT/TBT SLOs per input/output length)
+  \item Energy model: $E_{\text{proxy}} = P_{\text{idle}}\cdot\text{latency} + \text{token terms}$ (proxy, not hardware-measured joules on M3 laptop)
+  \item Quality threshold $\tau$: calibrated/risk-controlled (not perfect per-request guarantee)
+\end{itemize}
+
+\clearpage

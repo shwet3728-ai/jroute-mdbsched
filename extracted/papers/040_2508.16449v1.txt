@@ -1,0 +1,868 @@
+                                         GreenLLM: SLO-Aware Dynamic Frequency Scaling for
+                                                    Energy-Efficient LLM Serving
+                                                                   Qunyou Liu                                                        Darong Huang
+                                                            qunyou.liu@epfl.ch                                                  darong.huang@epfl.ch
+                                            Embedded Systems Laboratory (ESL), École Polytechnique               Embedded Systems Laboratory (ESL), École Polytechnique
+                                                        Fédérale de Lausanne (EPFL)                                          Fédérale de Lausanne (EPFL)
+                                                        Lausanne, Vaud, Switzerland                                          Lausanne, Vaud, Switzerland
+
+                                                                 Marina Zapater                                                      David Atienza
+                                                           marina.zapater@heig-vd.ch                                            david.atienza@epfl.ch
+
+
+
+
+arXiv:2508.16449v1 [cs.PF] 22 Aug 2025
+                                            Institute of Reconfigurable & Embedded Digital Systems               Embedded Systems Laboratory (ESL), École Polytechnique
+                                             (REDS), School of Engineering and Management Vaud,                              Fédérale de Lausanne (EPFL)
+                                            HES-SO University of Applied Sciences and Arts Western                           Lausanne, Vaud, Switzerland
+                                                                   Switzerland
+                                                          Yverdon-les-Bains, Switzerland
+                                         Abstract                                                                 1   Introduction
+                                         Large Language Models (LLMs) are rapidly becoming the                    Generative Large Language Models (LLMs) have experienced
+                                         backbone of modern cloud services, yet their inference costs             explosive adoption in recent years, driving a surge in demand
+                                         are dominated by energy consumption on GPUs. Unlike tradi-               for GPU clusters to support inference workloads [4, 14, 15,
+                                         tional GPU workloads, LLM inference consists of two distinct             40]. To keep up with user requests for chatbots, virtual assis-
+                                         stages with different characteristics: the prefill phase, which          tants, and other generative services, enterprises are rapidly
+                                         is latency-sensitive and scales quadratically with prompt                scaling up dedicated LLM inference clusters [4–7, 14, 16, 37].
+                                         length, and the decode phase, which progresses token by                  However, a central challenge in this expansion is the sub-
+                                         token with undetermined length. Current GPU power gover-                 stantial power consumption of modern AI accelerators [46].
+                                         nors (for example, NVIDIA default) overlook this asymmetry,              Recent studies estimate that OpenAI’s GPT-4o consumes
+                                         treating both phases uniformly. The result is mismatched                 nearly 1.8 Wh per long query [11]. At scale, the energy are
+                                         voltage/frequency settings, leading to suboptimal voltage/fre-           staggering: with GPT-4o projected to handle about 772 bil-
+                                         quency configurations, head-of-line blocking, and excessive              lion queries in 2025, the total electricity demand could reach
+                                         energy consumption.                                                      391–463 GWh, comparable to the annual consumption of
+                                            We introduce GreenLLM, a service-level objectives (SLO)               35,000 U.S. households [11].
+                                         aware serving framework that minimizes GPU energy by                         GPUs are the primary workhorses for LLM inference, but
+                                         explicitly separating prefill and decode control. At ingress, re-        they are also the dominant source of power consumption
+                                         quests are routed into length-based queues so short prompts              in serving these models. For instance, NVIDIA’s H100 con-
+                                         avoid head-of-line blocking, tightening TTFT. For prefill,               sumes up to 700 W per GPU [21], with high-density AI
+                                         GreenLLM collects short traces on a GPU node, fits com-                  racks demanding 30–40 kW [1]. However, conventional GPU
+                                         pact latency–power models over SM frequency, and solves a                power management and scheduling techniques are often
+                                         queueing-aware optimization to pick energy-minimal clocks                ill-suited for LLM inference. Default GPU frequency scal-
+                                         per class. During decode, a lightweight dual-loop controller             ing governors (e.g., NVIDIA’s) typically drive accelerators at
+                                         tracks throughput (tokens-per-second) and adjusts frequency              high clock speeds to maximize throughput, with little regard
+                                         with hysteretic, fine-grained steps to hold tail TBT within tar-         for workload-specific characteristics or latency SLOs [35].
+                                         get bounds. Across Alibaba and Azure trace replays, Green-               As shown in Fig. 1a, under a sinusoidal decode workload,
+                                         LLM achieves up to 34% reduction in total energy consump-                NVIDIA’s default governor (defaultNV) fails to adjust fre-
+                                         tion compared to the default DVFS baseline in Alibaba/Azure              quency in response to workload intensity. In contrast, Fig. 1b
+                                         trace replays, with no loss of throughput and only less than             illustrates our proposed method, which successfully tracks
+                                         3.5% SLO violations increase, demonstrating its effectiveness            the workload dynamics.
+                                         in the efficient LLM service.                                                Similarly, cluster-level power and thermal management
+                                                                                                                  mechanisms, such as power capping or throttling, treat all
+                                                                                                                  GPU tasks uniformly and usually activate only in emergency
+                                                                                                                  conditions, resulting in suboptimal efficiency [28, 47, 51].
+                                         Keywords: GPU, LLM, SLO, Energy Optimization, Perfor-                    To address these shortcomings, researchers have explored
+                                         mance, DVFS
+                                                                                                             1
+                                                                               Qunyou Liu, Darong Huang, Marina Zapater, and David Atienza
+
+
+
+
+                                                                           Figure 2. LLM Inference Serving: Prefill and Decode.
+
+
+                                                                       then applies fine-grained frequency adjustments in 15 MHz
+Figure 1. GPU Frequency vs. Decode TPS under defaultNV                 frequency steps (with hysteresis) to precisely maintain the
+and GreenLLM                                                           95th-percentile time-between-tokens (TBT) within the tar-
+                                                                       get bound, all while minimizing energy consumption. In
+                                                                       essence, GreenLLM uses a fast TPS-feedback loop to throttle
+more adaptive strategies, such as fine-grained frequency
+                                                                       down the GPU when full speed is not needed during decod-
+scaling across different AI operators [42] and SLO-aware
+                                                                       ing, and to ramp up when needed to avoid violating latency
+methods [13]. Wilkins et al. [43] develop offline energy mod-
+                                                                       SLOs (shown as Figure 1(b)GreenLLM, detail explained in
+els of LLM inference (parameterized by input/output tokens)
+                                                                       Sect. 5.1.3).
+to guide scheduling across heterogeneous systems, while
+                                                                          By decoupling the two phases and tailoring the voltage-
+throttLL’eM [12] predicts the per-query load and dynam-
+                                                                       frequency settings of the GPU to the needs of each phase
+ically scales GPU frequencies, saving energy under strict
+                                                                       and each category of prompt length, GreenLLM substantially
+latency constraints. However, these approaches operate at
+                                                                       reduces node-level energy consumption for LLM inference.
+coarse granularity (e.g., cluster-level or offline scheduling)
+                                                                       Our prototype implementation on A100 GPUs demonstrates
+or depend on complex forecasting for each query.
+                                                                       up to 34% reduction in total energy consumption compared
+   Importantly, none explicitly exploits a fundamental prop-
+                                                                       to NVIDIA’s default DVFS policy on real LLM traffic traces
+erty of LLM service: inference follows a two-phase execution
+                                                                       (from Alibaba and Azure), with less than 3.5% queries missing
+pattern, as illustrated in Figure 2, with different characteris-
+                                                                       their latency targets.
+tics [3, 27, 50], creating new opportunities for fine-grained,
+workload-specific power management.
+   In this work, we propose GreenLLM, an energy-aware
+                                                                       2     Background and Motivation
+LLM serving framework that applies phase-specific GPU fre-             To optimize LLM serving, it is necessary to first understand
+quency control to reduce energy consumption under strict               its serving pipeline and how it interacts with modern GPU
+SLO constraints. At the prefill phase, GreenLLM first classi-          power management.
+fies incoming requests into separate queues by prompt length
+(e.g. short vs. long prompts). This length-based routing iso-          2.1   LLM Inference: Prefill vs. Decode
+lates short prompts from long ones, preventing head-of-line            As illustrated in Figure 2, LLM inference comprises two
+blocking and significantly improving the time-to-first-token           distinct phases with different characteristics [50]. When
+(TTFT) latency for short queries. Then, for each prompt-               a request arrives, the model first processes the entire in-
+length class, we profile the LLM’s prefill execution on an             put prompt in a prefill phase, then generates output tokens
+NVIDIA DGX-A100 (8× A100 GPUs) server and fit a compact                one-by-one in a decode phase. Prefill is compute-bound and
+latency–power model as a function of the GPU Streaming                 ∼ 𝑂 (𝑛 2 ) in prompt length; it largely determines TTFT. This
+Multiprocessor (SM) frequency. Using this model, at runtime,           phase is typically latency-sensitive, since users await the
+GreenLLM can solve a queueing-aware optimization prob-                 model’s first response token. In contrast, the decode phase
+lem to select the optimal SM frequency to execute prefill              unfolds as an iterative, stepwise generation: the model pro-
+phases, maximizing energy efficiency while ensuring incom-             duces one token at a time, appending it to the context and
+ing requests meet latency SLO.                                         repeating until completion. The runtime of the decode phase
+   During the decode phase, GreenLLM employs a light-                  is proportional to the (unpredictable) length of the generated
+weight dual-loop feedback controller that dynamically ad-              sequence, introduces a streaming aspect, the user gradually
+justs the GPU frequency in real time. Every 20 ms, the con-            receives tokens, and the service often has a target time be-
+troller measures the current tokens-per-second (TPS) output            tween tokens (TBT) to keep the output responsive.
+rate and consults a TPS-to-frequency table (profiled offline)             These inherent differences mean that the optimal execu-
+to first narrow down to a coarse-grained frequency band. It            tion strategy can differ between prefill and decode. Prefill
+                                                                   2
+GreenLLM: SLO-Aware Dynamic Frequency Scaling for Energy-Efficient LLM Serving
+
+
+benefits from aggressive resource usage to minimize one-                 shifts the curves upward but the energy-minimizing fre-
+time latency, whereas decode might afford more relaxed                   quency remains in a narrow band around 0.95–1.05 GHz,
+pacing as long as token stream timing stays smooth. Un-                  about 70–80% of the 1.41 GHz max (check detail explanation
+fortunately, traditional power managers do not distinguish               and math-metical analysis in Sect. 3.2).
+between these phases [12, 13, 26, 33, 34, 42, 43], treating an
+inference query as one monolithic task. This overlooks op-
+portunities to specialize the scheduling and frequency of the              Takeaway #1
+GPU for the real needs of each phase.                                      Prefill Energy shows a convex trend with a broad mini-
+2.2   GPU Frequency, Power, and Performance                                mum around 0.95–1.05 GHz (≈70–80% of 1.41 GHz), indi-
+      Trade-offs                                                           cating the headroom for frequency-energy optimization.
+Modern GPUs employ dynamic voltage and frequency scal-
+ing (DVFS) to balance performance and power consumption.
+                                                                            Figure 3b reports normalized decode energy (𝐸/𝐸 min ) ver-
+GPU power consumption increases with both supply voltage
+                                                                         sus SM frequency. The curves are convex: increasing fre-
+and operating frequency, following the relation 𝑃 ∝ 𝑉 2 𝑓 [9].
+                                                                         quency from low to moderate values reduces energy, but
+Since voltage scales approximately linearly with frequency,
+                                                                         beyond ∼1.2 GHz the energy rises again. Decode is largely
+power can be approximated as 𝑃 ∝ 𝑓 3 , providing substantial
+                                                                         memory-bound due to intensive key–value (KV) cache reads,
+potential for energy reduction through frequency scaling.
+                                                                         so at high clocks GPU SMs spend more time stalled on the
+   To characterize these relationships for LLM inference, we
+                                                                         HBM/L2/NvLink fabric rather than on arithmetic units [13,
+profile Qwen3-14B on an A100-40GB DGX node using con-
+                                                                         30, 48]. As a result, the time per token saturates with fre-
+trolled microbenchmarks across varying frequencies and
+                                                                         quency, while the power grows superlinearly with the clock
+workload intensities (detailed in Section 4).
+                                                                         (roughly 𝑃 ∝ 𝑓 𝑉 2 [39]). The limited latency improvement
+2.2.1 Profiling with microbenchmark. For a better pro-                   coupled with higher power yields the observed U-shaped
+filing, we construct two trace-based microbenchmarks. Each               energy curve. Past the knee, decode energy increases more
+replays short traces at fixed aggregate TPS targets, while we            steeply than prefill, which remains more compute-bound and
+sweep the GPU SM clock via NVML app-clocks [22]; mem-                    still gains meaningful speedups at higher clocks. Therefore,
+ory clocks are pinned and autoboost is disabled to isolate               also, the optimal frequency point for decode worker shows
+SM-frequency effects (details described in Sect. 4).                     a obvious lower value compared to the prefill worker.
+    For Prefill microbenchmark, each trace runs prefill and
+then emits exactly one decoded token to terminate gener-
+ation. Prompts are length-randomized within 256−1024 to-                   Takeaway #2
+kens. We set the TPS range from a 200 TPS to 30000 TPS, and                The decode stage also shows a convex energy trend, sug-
+for each TPS level, we vary the SM frequency from lowest                   gesting room for optimization. However, its optimal fre-
+210MHz to highest 1410MHz.                                                 quency band is clearly lower than that of prefill, indicating
+    For Decode microbenchmark, each trace begins with                      that optimization should begin with a different strategy.
+a very short prefill (32 tokens) and then decodes with per-
+stream generated lengths sampled from [256, 1024] tokens.
+We maintain the target TPS (200–3000) by adjusting concur-
+                                                                            Furthermore, Figure 3c profiles total energy consumption
+rency and report the TBT versus the SM frequency. Traces
+                                                                         from practical traces (chat traces with 5 queries per second
+are executed end-to-end (no pre-warmed KV cache).
+                                                                         from Alibaba, explained in Sect. 4) under different fixed fre-
+    Using these two microbenchmarks, we sweep SM clocks to
+                                                                         quency settings. The energy-frequency curve is also convex:
+quantify phase-specific frequency–power–latency trade-offs;
+                                                                         running too slow (left side) prolongs execution (due to the
+Figures 3a–3c report the resulting U-shaped energy profiles
+                                                                         SLO-violate latency) and inflates energy, while running at the
+and distinct knees for prefill and decode.
+                                                                         highest frequency (right side) also increases energy due to
+2.2.2 System Profiling. Figure 3a shows normalized pre-                  disproportionate power draw, with an optimal sweet spot in
+fill energy (𝐸/𝐸 min ) versus SM frequency for the prefill stage         between. In our measurements, an intermediate DVFS level
+at different TPS levels. Most of the TTFT curves are convex:             minimized energy, for example, capping the GPU clocks
+performance improves dramatically from low to mid-range                  around 0.75 GHz reduced total inference energy by ∼47%
+frequencies, then flattens at higher frequencies. Energy drops           compared to the default performance governor (which drives
+sharply from very low clocks (≤400 MHz) to ∼0.9–1.0 GHz,                 frequencies near peak). The lower optimal frequency com-
+reaches a broad minimum, and then rises again beyond                     pared to Fig.3a–3b stems from the trace’s low decode TPS,
+∼1.1–1.2 GHz, yielding a clear U-shaped (convex) curve. This             which shifts the decode knee toward lower frequencies (e.g.,
+shape holds across loads (color-coded by TPS): higher TPS                Fig.3b at TPS ≈ 200).
+                                                                     3
+                                                                             Qunyou Liu, Darong Huang, Marina Zapater, and David Atienza
+
+
+
+
+(a) Normalized Prefill Energy vs. SM Fre- (b) Normalized Decode Energy vs. SM Fre- (c) Normalized Total Energy from Practical
+quency                                    quency                                   Trace vs. SM Frequency
+                        Figure 3. System Energy/Frequency Profiling experiments with different traces
+
+                                                                      telemetry, including throughput (TPS) and token-level la-
+                                                                      tency SLOs—such as time-to-first-token (TTFT) and time-
+                                                                      between-tokens (TBT)—is sampled and streamed to Green-
+                                                                      LLM’s 5 Perf–Energy Profile block. The GreenLLM solves
+                                                                      a queueing-based problem to select per-pool SM frequencies.
+                                                                      GreenLLM issues DVFS updates to the decode 6 and prefill
+                                                                       7 pools, minimizing energy while meeting SLO constraints.
+
+                                                                      3.1   Adaptive Prompt Routing
+                                                                      Mixing short and long prompts in the same serving queue
+Figure 4. System Overview: Queue-aware prefill optimizer              severely hurts latency due to head-of-line (HoL) blocking [29,
+and dual-loop dynamic decode optimizer.                               49]. When a lengthy prompt precedes shorter queries, those
+                                                                      short requests get stuck waiting, resulting in a heavy long-
+                                                                      tail latency distribution where many requests exceed their
+ Takeaway #3                                                          SLOs due to queueing delays rather than processing time.
+                                                                         To address this issue, we apply a simple length-based rout-
+    On practical traces, total energy is convex with a clear          ing mechanism that partitions requests by prompt size and
+    minimum, motivating SLO-aware power management.                   sends them to different specialized LLM workers. Instead of
+                                                                      waiting for all queries in one queue, we configure (𝑛 − 1)
+   These measurements reveal a consistent U-shaped rela-              threshold cut-off points on the prompt length to divide traffic
+tion between energy and frequency across prefill, decode,             among 𝑛 workers based on the size of the input (n is 2 in
+but with different knees for the two phases (Fig. 3a-b). Run-         our design). The intuition is straightforward: short prompts
+ning prefill near a mid-frequency band minimizes energy               go to a worker optimized for speed on small inputs, while
+while meeting TTFT, whereas decode should track the token             extremely long prompts go to a separate worker designed
+stream and stay at a lower clock that just satisfies TBT. Con-        for heavy, long-sequence processing. To analytically explain
+sequently, any single governor is intrinsically suboptimal            the impact from mixed and separate prefill, we classify the
+for LLM serving. This motivates GreenLLM: a dual-stage,               prompts into two classes short-medium prompts (SM) and
+SLO-aware optimization strategy that (i) isolates short and           the long prompts (L). For example, with two prefill workers:
+long prompts to protect TTFT, (ii) solves a queueing-aware            • Short-Context Model: Optimized for low-latency pro-
+optimization to pick prefill clocks per class, and (iii) uses a         cessing of SM inputs (up to approximately 1024 tokens).
+lightweight TPS/TBT feedback loop to hold decode latency                This worker can rapidly handle the common, shorter queries
+while biasing clocks downward.                                          without being bogged down by extremely long tasks.
+                                                                      • Long-Context Model: Equipped to support much larger
+3     GreenLLM: SLO-Aware Dual-Stage LLM                                prompts and optimized for L-sequence processing. This
+      energy optimization                                               worker handles the infrequent but expensive long queries
+Figure 4 depicts GreenLLM’s control planes. 1 Inference re-             on a separate track, so they don’t block the short ones.
+quests arrive at the serving framework, which tokenizes and              This simple length-based partitioning avoids the need for
+dispatches them to two execution pools. 2 A Prefill pool              complex scheduling logic. By isolating long requests away
+(two workers, each using 2 GPUs) computes the KV-cache.               from the main short-request queue, we eliminate most HoL
+ 3 Outputs are handed to a Decoding pool (four workers,               blocking between dissimilar query lengths. The Orange his-
+1 GPU each) for autoregressive generation. 4 Per-worker               togram in Figure 5(a) shows the profiling experiment running
+                                                                  4
+GreenLLM: SLO-Aware Dynamic Frequency Scaling for Energy-Efficient LLM Serving
+
+
+                                                                         that predicts both latency and energy as a function of prompt
+                                                                         length and GPU frequency.
+                                                                            To do that, we first profile the serving stack across a range
+                                                                         of prompt lengths on a reference SM clock 𝑓ref (typically the
+                                                                         maximum clock). The prefill pass of a decoder-only Trans-
+                                                                         former has two dominant components per layer: (i) linear
+                                                                         terms from QKV/output projections and the FFN, and (ii) a
+                                                                         quadratic term from causal attention. The prefill FLOPs per
+                                                                         layer can be summarized as
+
+                                                                                       FLOPsprefill/ℓ (𝐵, 𝑛) = 𝐴 𝑛 + 𝐶 𝑛 2,                   (1)
+
+                                                                         with
+                                                                                      2
+                                                                             𝐴 = 8𝐵 𝑑 model + 4𝐵 𝑑 model 𝑑 ff ,
+                                                                             𝐶 = 4𝛼𝐵𝐻𝑞 𝑑𝑘 ≈ 4𝛼𝐵𝑑 model            (since 𝐻𝑞 𝑑𝑘 = 𝑑 model ).
+                                                                         Interpretation: the linear term 𝐴𝑛 comes from QKV/output
+Figure 5. TTFT distribution before routing (a) and after                 projections and the FFN; the quadratic term 𝐶𝑛 2 comes from
+length-based routing (b). Routing separates workloads by                 causal attention [38]. Here 𝑑 model is the hidden size, 𝑑 ff the
+prompt length, lowering latency for short/medium queries                 FFN width, 𝐻𝑞 the number of query heads, 𝑑𝑘 the head di-
+while keeping long queries within their SLO.
+                                                                         mension (typically 𝐻𝑞 𝑑𝑘 = 𝑑 model ), and 𝛼 ≈ 21 if the kernel
+                                                                         computes only the causal triangle; otherwise 𝛼 ≈ 1. Eq. (1)
+                                                                         makes explicit that projections+FFN scale as 𝑂 (𝑛) while at-
+                                                                         tention scales as 𝑂 (𝑛 2 ).
+                                                                            To model the prefill-stage latency, we simplify Eq. (1) into
+                                                                         an interpretable quadratic in input length and profile the
+                                                                         system at 𝑓ref using a sweep of prompt lengths. Let 𝐿𝑘 be the
+                                                                         tokens of job 𝑘. We fit
+Figure 6. Prefill queue and control: prefill optimizer sets SM
+frequency to meet TTFT with lower energy                                                      𝑡𝑘ref ≈ 𝑎 𝐿𝑘2 + 𝑏 𝐿𝑘 + 𝑐,                       (2)
+                                                                         where 𝑎 captures the attention cost, 𝑏 captures projections+FFN,
+the Alibaba’s chat trace with 8 queries-per-second on our                and 𝑐 absorbs fixed overheads (e.g., tokenization and launches).
+system (check Sect. 4 for detail) with default method and the               With real measurements of Qwen-14B, we therefore fit a
+adaptive prompt routing. This length-aware routing dramati-              second-order polynomial to the measured prefill latencies as
+cally reduces the SLO violations. The bulk of requests, which            a function of prompt length, as shown in Figure 7.
+tend to have short or medium prompts, now achieve consis-                   We then incorporate the effect of DVFS by modeling la-
+tently low SLO violations because these short queries are                tency is inversely proportional to frequency (a reasonable
+no longer delayed by rare long requests in the same queue,               first-order assumption since lower clock speeds linearly slow
+so their tail latency drops significantly. Meanwhile, the long           down compute-bound workloads). Thus, for a general fre-
+prompts are still processed in a reasonable time on their                quency 𝑓 , the prefill latency for job 𝑘 is
+dedicated worker, but crucially their slower processing no                                                          𝑓ref
+longer interferes with the vast majority of traffic. By align-                                  𝑡𝑘 (𝑓 ) = 𝑡𝑘ref ·        .                    (3)
+                                                                                                                     𝑓
+ing each request to an appropriate execution path, we better
+satisfy divergent latency objectives across mixed workloads:             In practice, when 𝑡𝑘ref is not directly measured for a new
+fast service for short prompts and efficient handling of long            𝐿𝑘 , we use the fitted model in (2) as a surrogate. Using this
+prompts, with minimal mutual impact. In total, the percent-              per-job model, we can predict the total prefill busy time for
+age of the requests meeting the SLO increase sharply from                a set of jobs as a function of frequency. Suppose that a batch
+89.9% to 96.4%.                                                          of jobs (or all pending requests in a scheduling interval) is
+                                                                         indexed by 𝑘 = 1, 2, . . . , 𝑁 . The total busy time (cumulative
+3.2   Prefill Modeling and Optimization                                  time the GPU is actively running prefill computation for all
+As mentioned in Figure 6 and Section 3.1, the queue is an                these jobs) at frequency 𝑓 is
+important source of delay. We treat the observed queueing                                                      𝑁
+                                                                                                              ∑︁
+as direct information to start the optimization for the prefill                                busy(𝑓 ) =           𝑡𝑘 (𝑓 ).                  (4)
+stage. To act on this signal, we need a service-time model                                                    𝑘=1
+                                                                     5
+                                                                                   Qunyou Liu, Darong Huang, Marina Zapater, and David Atienza
+
+
+
+
+Figure 7. Prefill latency vs prompt length for Qwen3-14B;                Figure 8. Power modeling with Qwen3-14B inference prefill
+quadratic fit t = aL2 + bL + c to measurements                           with varying frequency; measured curve with cubic fit P(f)
+                                                                         capturing DVFS scaling.
+Substituting (3) gives
+                𝑁                          𝑁
+                                                                         assuming the GPU draws 𝑃 (𝑓 ) whenever it is busy. If busy(𝑓 ) ≤
+                                  
+               ∑︁            𝑓ref     𝑓ref ∑︁ ref   𝑓ref
+   busy(𝑓 ) =        𝑡𝑘ref ·        =          𝑡𝑘 =      𝑇ref ,          𝐷, the remaining time 𝐷 − busy(𝑓 ) is idle, yielding idle en-
+                              𝑓        𝑓             𝑓
+               𝑘=1                         𝑘=1
+                                                                         ergy
+                                                               (5)
+               Í𝑁 ref
+where 𝑇ref ≜ 𝑘=1 𝑡𝑘 denotes the total prefill execution                   𝐸 idle (𝑓 ) = 𝑃idle [ 𝐷 − busy(𝑓 ) ],
+                                                                                                              when busy(𝑓 ) ≤ 𝐷,
+time for these jobs at the reference frequency.                                                                                   (9)
+   In our SLO-aware setting, we have a latency target 𝐷 (e.g.,           otherwise the SLO is violated and such 𝑓 is infeasible. The
+the maximum allowable time to finish all prefills, derived               total energy within the SLO window is
+from the SLO). To meet the SLO, the chosen frequency must                                   𝐸 total (𝑓 ) = 𝐸 active (𝑓 ) + 𝐸 idle (𝑓 ).                   (10)
+satisfy the requisite:
+                                                                                                                                                 𝑓ref
+                         busy(𝑓 ) ≤ 𝐷,                        (6)           Using the prefill busy-time model busy(𝑓 ) =                              𝑇ref with
+                                                                                                                                                  𝑓
+i.e., the total prefill work is completed by the deadline. Higher
+                                                                                                       𝑁                      𝑁
+frequencies reduce busy time but consume more power,                                                  ∑︁                     ∑︁
+                                                                                                               𝑡𝑘ref ≈             𝑎𝐿𝑘2 + 𝑏𝐿𝑘 + 𝑐 ,
+                                                                                                                                                 
+                                                                                        𝑇ref ≜                                                            (11)
+while lower frequencies save energy but increase runtime;
+                                                                                                       𝑘=1                   𝑘=1
+our goal is to find the optimal balance with the following
+power model.                                                             we obtain
+   We model the power draw and energy consumption of the                                                                 𝑓ref
+                                                                                                                                          
+                                                                                                                                                  𝑓ref
+                                                                                                                                                            
+GPU as functions of frequency. From system profiling, the                𝐸 total (𝑓 ) = (𝑘 3 𝑓 3 + 𝑘 2 𝑓 2 + 𝑘 1 𝑓 + 𝑘 0 )    𝑇ref + 𝑃idle 𝐷 −         𝑇ref
+                                                                                                                          𝑓                        𝑓
+active power (while executing prefill) increases superlinearly                                                                                       
+                                                                                                                          𝑘0                 𝑓ref
+with frequency, consistent with CMOS DVFS where dynamic                              = 𝑓ref 𝑇ref 𝑘 3 𝑓 2 + 𝑘 2 𝑓 + 𝑘 1 +        + 𝑃 idle 𝐷 −       𝑇ref .
+power grows roughly cubically with frequency [39] (via joint                                                               𝑓                  𝑓
+                                                                                                                                  (12)
+voltage–frequency scaling). We thus fit a cubic polynomial
+                                                                           Because 𝐸 total (𝑓 ) in (12) is non-monotonic, at runtime,
+to active power over frequency:
+                                                                         GreenLLM selects the clock by solving a optimization prob-
+             𝑃 (𝑓 ) = 𝑘 3 𝑓 3 + 𝑘 2 𝑓 2 + 𝑘 1 𝑓 + 𝑘 0,                   lem under the constrain:
+                                                              (7)
+             𝑃idle = 𝑃 0 .
+                                                                                             min              𝐸 total (𝑓 )     s.t. busy(𝑓 ) ≤ 𝐷.
+   where 𝑘 3, 𝑘 2, 𝑘 1, 𝑘 0 are regression coefficients. When the                       𝑓 ∈ [ 𝑓min , 𝑓max ]
+
+GPU is actively running prefill at frequency 𝑓 , we use 𝑃 (𝑓 )           At runtime, the Queue Optimizer solve the optimization prob-
+as the instantaneous power draw. 𝑃idle is the background                 lem dynamically and applies the best feasible frequencies on
+power when the GPU is powered but idle. Note 𝑃0 ≠ 𝑘 0 . To               workers to achieve the optimal energy consumption under
+build the model, we drive the prefill tier with fixed-length             the SLO constrains.
+prompts (e.g., 1,024 tokens) at a high request rate (40 QPS)
+to saturate the SMs, then sweep the SM clock and record                  3.3     Decode-Stage optimization
+GPU power. Figure 8 reports the measured power–frequency                 To minimize energy consumption during autoregressive de-
+curve. We model average power with a low-order polynomial                coding without degrading user-visible performance, we de-
+plus a frequency-independent baseline flat.                              sign a decode stage controller that operates in two coordi-
+   Consider an SLO interval of length 𝐷. Let busy(𝑓 ) de-                nated loops, as shown in Figure 9. We will introduce these
+note the total prefill busy time (sum of per-job runtimes) at            two loops in the following subsections. Note that all decisions
+frequency 𝑓 . The active energy is                                       are made outside the GPU execution path by an asynchro-
+                 𝐸 active (𝑓 ) = 𝑃 (𝑓 ) busy(𝑓 ),             (8)        nous process that stays outside the critical path.
+                                                                     6
+GreenLLM: SLO-Aware Dynamic Frequency Scaling for Energy-Efficient LLM Serving
+
+
+                                                                                    Table 1. Hardware and software configuration.
+
+                                                                               Component            Setting
+                                                                               Node                 NVIDIA DGX–A100 (1 node) [19]
+                                                                               GPUs                 8× A100–SXM4 40 GB; intra-node
+                                                                                                    NVLink/NVSwitch
+Figure 9. Decode control: TPS determines coarse
+                                                                               CPU                  AMD EPYC 7302, 16 cores @
+frequency-band and fine frequency adjustment with
+                                                                                                    3.0 GHz [2]
+hysteresis to meet P95 TBT.
+                                                                               Framework            Dynamo v0.3.1 [20]
+                                                                               Inference kernel     NVIDIA TensorRT / TensorRT-
+                                                                                                    LLM [23]
+3.3.1 Coarse-Grain Frequency Band Selection. The                               DVFS control         NVML application clocks (SM); mem-
+goal of the coarse-grain loop is to estimate decoding load and                                      ory clocks pinned [22, 24]
+swiftly select a suitable GPU frequency range that maintains
+TBT targets with minimal energy consumption.
+    We track TPS using a sliding window of the past 200 ms of
+emitted tokens. This window smooths out momentary bursts                         Each fine-grain adjustment is rate-limited to 15-30 MHz
+and provides a stable estimate of overall decode throughput.                  per control tick to preserve stability. The set point is con-
+To determine optimal frequencies, we conduct an offline pro-                  strained to the frequency band selected by the coarse-grain
+filing sweep using microbenchmark with varying TPS value                      loop (Figure 9 3 ), based on the current TPS, and its two
+from 200 to 3000TPs (Sect. 2.2.1 and Figure 3b) across a range                neighboring bands. The coarse- and fine-grain loops operate
+of GPU SM clocks. For each TPS bucket, we identify the low-                   in concert: the coarse loop chooses the band, and the fine
+est frequency that satisfies two criteria, namely, maintains                  loop determines the optimal frequency within it.
+P95 TBT below 100 ms and minimizes energy per token (i.e.,
+                                                                              3.3.3 TBT Tracker and Coarse-Grain Frequency Band
+power/TPS). These values form a static lookup table: TPS
+                                                                              Update. To address performance drift and workload vari-
+bucket → optimal frequency. At runtime, the controller:
+                                                                              ability, we update the coarse lookup table using feedback
+    1. Map the current TPS to its corresponding bucket, as                    from the fine-grain controller. Every 6 seconds, we sample
+       shown in Figure 9 1 , 2 .                                              adjusted frequency events and compute TBT across the win-
+    2. Select the frequency band as the triplet: the optimal                  dow. We apply adaptation logic to shift frequency bands
+       frequency plus its two neighbors (e.g., [𝑓lo, 𝑓mid, 𝑓hi ])( 3 ).       upward or downward when sustained bias is detected (>80%
+    3. Apply hysteresis: the band is updated only if the TPS                  of adjustments exceed band bounds). This dual-loop mecha-
+       remains in the new bucket for at least three consec-                   nism enables fine-grained, SLO-aware control that responds
+       utive 200 ms intervals. This mechanism balances re-                    to decoding dynamics in real time.
+       activity with stability, preventing unnecessary fre-
+       quency jitter.                                                         4     Experimental Setup
+3.3.2 Fine-Grain TBT Tracker and Frequency Con-                               4.1   Hardware and Software Setup
+trol. The fine-grain loop makes fine adjustments to GPU                       As shown in Table 1, all experiments run on a NVIDIA DGX-
+frequency every 20 ms based on real-time token latency ob-                    A100 node, using NVIDIA Dynamo as deployment frame-
+servations(Figure 9 4 ). Its role is to track the target TBT                  work.
+(100 ms P95) and conserve energy by reducing the frequency
+whenever possible. For every 20 ms, we compute the P95                        4.2   Models and Inference Traces
+TBT in a sliding window of recent tokens. Let                                 4.2.1 Models. We evaluate using a dense model (Qwen3-
+                                                                              14B) and a mixture-of-experts model (Qwen3-30B-MoE) [31,
+                         P95 TBT                                              32, 36], shown in Table 2. The system uses two execution
+        TBTmargin =              ,        𝑇SLO = 100 ms.        (13)
+                           𝑇SLO                                               pools: a Prefill pool (2 workers, 2 GPUs each) and a Decode
+                                                                              pool (4 workers, 1 GPU each).
+The update rule is(Figure 9( 5 , 6 ):
+• If TBTmargin > 1.0: increase GPU frequency by 15 MHz (up                    4.2.2 Traces and Evaluation Methods. We evaluate us-
+  to the band upper bound).                                                   ing: (i) phase-specific microbenchmarks that isolate prefill
+• If TBTmargin < 0.65: decrease frequency by 15 MHz (not                      and decode performance across frequency ranges, and (ii)
+  below the band lower bound).                                                production traces from Alibaba ServeGen [44] (QPS: 1,3,5,8,10)
+• Else: hold the frequency.                                                   and Azure 2024 [17] (downsampled to 1/8, 1/5, 1/4 rates of
+                                                                          7
+                                                                                                  Qunyou Liu, Darong Huang, Marina Zapater, and David Atienza
+
+
+Table 2. Models: Qwen3-14B and Qwen3-30B, datatype:
+BF16.
+
+                                  Params                           Experts
+Model                 Type        (total / active)          Layers (active)
+Qwen3–14B             Dense       14.8B / 14.8B                 40           —
+Qwen3–30B             MoE         30.5B / 3.3B                  48         128 (8)
+    Note: “Active” parameters are used per token (for dense models, active = total).
+
+
+
+
+its original rate to match single-node capacity (the origi-
+nal targets a GPU cluster) while preserving the inter-arrival
+structure).
+   We compare three configurations: DefaultNV (NVIDIA
+default), PrefillSplit (length-based routing only), and Green-
+LLM (length-based routing + prefill/decode optimizer). SLOs
+target TTFT < 400ms for Short/Medium prompts, < 2s for
+Long, and P95 TBT ≤ 100ms during decode by following
+Azure targets [34].
+
+5      Results
+We evaluated GreenLLM’s energy–performance tradeoffs
+through a set of targeted experiments. Our evaluation follows
+three steps:
+   (1) Phase-level profiling: We use microbenchmarks to mea-                               Figure 10. Prefill microbenchmarks (TTFT vs TPS) with
+sure the two main inference stages separately: prompt pro-                                 defaultNV and GreenLLM. (a) Short; (b) Medium; (c) Long.
+cessing (prefill) and token generation (decode). This step
+clearly demonstrates the different principles, strategies, and
+benefits for different phases of LLM serving.
+                                                                                           falls to ∼0%, then collapses near saturation when the con-
+   (2) End-to-end validation: We then run complete work-
+                                                                                           troller returns to high clocks to protect the SLO. For long
+loads to check whether GreenLLM can meet service-level
+                                                                                           prompts (bottom; 2s SLO), the larger prefill cost creates more
+objectives (SLOs) under realistic conditions at the system
+                                                                                           usable slack: energy savings rise toward ∼25–30% at mid load,
+level.
+                                                                                           and GreenLLM increases the TTFT much higher to save the
+   (3) Margin analysis: Furthermore, we study how latency
+                                                                                           energy consumption; as TPS climbs further, the slack shrinks.
+slack affects the balance between energy use and SLO com-
+                                                                                           Across all three, TTFT stays within the class SLO through
+pliance, showing the adaptability of our design across a wide
+                                                                                           most of the range and energy savings diminish when the
+range of scenarios.
+                                                                                           system nears saturation. The microbenchmarks reveal that
+                                                                                           the defaultNV often achieves TTFT well below the SLO, leav-
+5.1     Phase-level profiling
+                                                                                           ing substantial SLO slack. This slack represents performance
+5.1.1 Prefill-Stage Evaluation. We first evaluate Green-                                   headroom that can be traded for energy savings. For instance,
+LLM’s prefill optimization under varying prompt lengths                                    on an A100 GPU a moderate-sized request might yield a first-
+and input rates. Figure 10a–c present the average time-to-                                 token latency of only ∼75ms against a 400 ms SLO, implying
+first-token (TTFT) for the Short, Medium, and Long prompt                                  325 ms of slack for possible energy saving.
+classes across increasing synthetic load (TPS), comparing
+GreenLLM’s adaptive frequency tuning method against NVIDIA’s 5.1.2 Decode-Stage Evaluation. Next, we examine the
+default DVFS governor (“defaultNV”). We sweep through-       decoding performance under stable token generation de-
+put (TPS) to simulate different load levels, measuring P90   mand, to evaluate GreenLLM’s runtime controller. In this
+TTFT and energy at each point using the microbenchmark       experiment, a fixed number of concurrent decode streams
+as Sect. 4. As shown by the line markers in Fig. 10a–b, for  yields a constant aggregate token rate (TPS), which we vary
+short/medium prompts (400 ms SLO), GreenDVFS intention-      from 200 up to 3000 tokens/s. GreenLLM’s token-tracking
+ally save energy by exploiting the slack from SLO: TTFT      DVFS controller is enabled to dynamically adjust the SM
+is slightly higher than the default at low–mid TPS, and the  frequency every 20 ms, and we compare its results to the
+energy-saving curve (green) starts ∼10−20% and gradually     “defaultNV”.
+                                                                                       8
+GreenLLM: SLO-Aware Dynamic Frequency Scaling for Energy-Efficient LLM Serving
+
+
+                                                                         available. Across the run, p99 TBT stays ≤ 100 ms under
+                                                                         both policies (GreenLLM 83.2 ms vs. defaultNV 84.6 ms),
+                                                                         demonstrating SLO-compliant tracking with lower clocks
+                                                                         when demand allows. In the same experiment, GreenLLM
+                                                                         achieves 8.9% lower decode energy while achieving similar
+                                                                         or slightly better tail latency (p99 TBT 83.2 ms vs. 84.6 ms).
+
+                                                                           Takeaway #5
+
+Figure 11. Decode microbenchmarks (TBT vs TPS) with                        GreenLLM’s dual-loop decode controller design can suc-
+defaultNV and GreenLLM.                                                    cessfully traces workload intensity and SLO dynamically,
+                                                                           modulating SM clocks in real time to save energy.
+
+   Figure 11 reports P90 time-between-tokens (TBT) across a
+decode TPS sweep together with GreenLLM’s GPU energy re-                 5.2     Trace Evaluation with Intensity Scaling
+duction. Across 200–3000 TPS, GreenLLM’s P90 TBT closely                 We assess GreenLLM on two production traces, Alibaba
+tracks the defaultNV and remains within the 100 ms SLO at                and Azure, under multiple intensity levels to capture re-
+all points. The gap is most visible only at very light load: at          alistic burstiness and prompt-length skew. We replay the
+200–400 TPS GreenLLM shows ∼60–66 ms versus ∼40–46                       Alibaba trace at {1, 3, 5, 8, 10} QPS for at least 30 minutes per
+ms for the defaultNV, still comfortably below the SLO. As                run, and We downsample the May 2024 Azure trace to {1/8,
+load increases, the difference shrinks—around 1000 TPS we                1/5} of its original rate to match single-node capacity (the
+observe ∼65 ms (GreenLLM) vs. ∼58 ms (defaultNV)—and                     original targets a GPU cluster) while preserving the inter-
+from 1800 TPS onward the bars are nearly indistinguishable;              arrival structure. SLOs target TTFT < 400 ms for S/M and
+at 3000 TPS both converge near ∼85–86 ms. The energy sav-                < 2 s for L, and TBT < 100 ms during decoding [34]. We
+ings are highest at low TPS (∼20–25%) and decrease with                  collect the pass rates (TTFT%, TBT%), together with energy
+load, reaching ∼8–12% at 2400–3000 TPS, with a modest re-                for prefill and decode. We compare three configurations: De-
+bound around 1600–1800 TPS due to the controller’s band                  faultNV, PrefillSplit, and GreenLLM introduced in Sect. 4.2.
+selection. In short, the decode-phase controller maintains               All experiments are run with two representative LLMs: a
+SLO-compliant token latency while cutting GPU energy by                  dense model Qwen3-14B and a mixture-of-experts model,
+8–25%, with the greatest gains when the workload offers                  Qwen3-30B-MoE, introduced in Table 2.
+more headroom.                                                              Table 3 shows results with Qwen3-14B. Energy savings of
+                                                                         GreenLLM drop from 27.5% at 1 QPS to 6.8% at 10 QPS as
+ Takeaway #4
+                                                                         higher decode clocks and power are needed to sustain TBT.
+ GreenLLM reduces power while staying close to the SLO                   On Azure, however, GreenLLM consistently saves 28–34%,
+ target by using a lower frequency. Its scheduler ensures                mainly from reduced decode energy (0.62–0.73× defaultNV).
+ TTFT always meets, but does not exceed, the SLO.                        Similar trends hold for Qwen3-30B-MoE in Table 4: total
+                                                                         energy falls by 19.7–31% on Azure and 10–21% on Alibaba,
+5.1.3 Dynamic-Tracing Evaluation. Furthermore, we                        with decode energy at 0.73–0.89× defaultNV.
+assess GreenLLM’s ability under a time-varying workload                     Across traces and intensities, GreenLLM maintains high
+to verify its adaptability and stability. Figure 1 (in Sect. 1)          SLO pass rates. For Alibaba chat, Table 3 shows that TTFT%,
+drives decoding with a synthetic sinusoidal TPS target to                TBT% remain ≥95% through 1−8 QPS. Especially for QPS
+test tracking and stability. The top panel shows “defaultNV”             8, the TTFT% from defaultNV shows much worse result,
+(NVIDIA’s scaling governor): the SM clock sits almost station-           where it is only 89.9% compared to 95.7% in GreenLLM. At
+ary in a narrow high band (∼1.1-1.4 GHz) and does not follow             10 QPS, GreenLLM’s pass rates drop to TTFT 88.2% and TBT
+changing TPS, confirming the lack of TPS-aware adaptation.               90.9%—consistent with the system nearing prefill saturation,
+In contrast, the bottom figure shows GreenLLM’s DVFS deci-               at which point the decode optimizer raises clocks to protect
+sions: the SM clock tracks the workload increase from ∼450               streaming quality.
+MHz to ∼1.35 GHz as TPS increases, then symmetrically                       On Azure code (Qwen3-14B), rest part of Table 3, Green-
+reverses as TPS falls with small rate-limited adjustments                LLM retains TBT 100% while TTFT% varies with long-prompt
+from the 20 ms fine loop and 15 MHz steps. This is consis-               mix (e.g., 94.2% on code5); conversation workloads maintain
+tent with our controller design (Sect. 3.3): we measure TPS              ∼99–100% for both TTFT and TBT. For Qwen3-30B-MoE,
+continuously and pick a coarse frequency band, then apply                demonstrated in Table 4, pass rates are similarly high at fea-
+fine, hysteretic nudges to hold TBT within its SLO while                 sible intensities with occasional modest TBT% reductions
+minimizing frequency, and thus energy, whenever slack is                 (e.g., 93.8–97.0%) on Azure code slices.
+                                                                     9
+                                                                                             Qunyou Liu, Darong Huang, Marina Zapater, and David Atienza
+
+
+Table 3. Energy and SLOs on chat workloads from Qwen-                                 validate that exploiting the prefill/decode split, and control-
+14B (energies normalized to defaultNV                                                 ling frequency using dedicated strategy for prefill/decode, is
+                                                                                      the right lever for energy proportionality under SLOs.
+Workload      Method         Rel. Decode Rel. Prefill TTFT (%) TBT (%) ΔEn (%)
+              defaultNV        1.000       0.589      99.3      98.2     0.00
+chat_1qps     PrefillSplit     0.998       0.586      98.5     100.0     0.28
+                                                                                       Takeaway #6
+              GreenLLM         0.675       0.479      98.9      99.6    27.52
+              defaultNV        1.000       0.903      99.5      98.6     0.00          Across all model families and traces, GreenLLM consis-
+chat_3qps     PrefillSplit     0.995       0.878      98.8      98.6     1.61          tently reduces GPU energy at scale without sacrificing
+              GreenLLM         0.798       0.714      99.2      95.1    20.53
+                                                                                       throughput and with high SLO compliance.
+              defaultNV        1.000       1.072      96.0      98.6     0.00
+chat_5qps     PrefillSplit     1.006       1.046      99.0      98.6     0.94
+              GreenLLM         0.832       0.865      98.2      96.0    18.13
+              defaultNV        1.000       1.314      89.9      96.1     0.00         5.3   SLO Margin Sensitivity: Energy–SLO Tradeoffs
+chat_8qps     PrefillSplit     1.023       1.292      96.4      96.4    −0.04
+              GreenLLM         0.974       1.083      95.7      95.1    11.16         We next evaluate how the latency SLO margin, the slack
+              defaultNV        1.000       1.213      84.9      90.7     0.00
+chat_10qps    PrefillSplit     1.008       1.183      89.1      91.3     1.03
+                                                                                      or tightness around target latencies, affects GreenLLM’s en-
+              GreenLLM         1.029       1.034      88.2      90.9     6.78         ergy–latency tradeoffs. In this experiment, we keep these
+              defaultNV        1.000       1.707      98.5     100.0     0.00         SLO targets by scaling them with margin factors (as described
+Azure_code5   PrefillSplit     0.964       1.663      96.6     100.0     2.95
+              GreenLLM         0.629       1.294      94.2     100.0    28.98         at Sect. 3, for prefill, the margin factor is coefficient applied
+              defaultNV        1.000       1.696      99.9     100.0     0.00         on latency deadline D) ranging from an extremely strict 0.2×
+Azure_code8   PrefillSplit     0.981       1.652     100.0     100.0     2.35
+              GreenLLM         0.728       1.129      99.9     100.0    31.12
+                                                                                      up to a highly relaxed 2.0× (with intermediate values 0.6×,
+              defaultNV        1.000       1.393      99.7     100.0     0.00         0.85×, 0.95×, and 1.2×), and measure the impact on GPU en-
+Azure_conv5   PrefillSplit     0.992       1.370     100.0     100.0     1.32         ergy consumption and tail latency (90th percentile). Here we
+              GreenLLM         0.624       0.954      99.8     100.0    34.09
+              defaultNV        1.000       1.416     100.0     100.0     0.00
+                                                                                      use the Alibaba chat trace (10 QPS) on Qwen-14B model.
+Azure_conv8   PrefillSplit     0.993       1.373     100.0     100.0     2.07            We first adjust the TTFT margin factor while holding the
+              GreenLLM         0.713       0.922     100.0     100.0    32.31
+                                                                                      decode-phase margin at a representative margin of 0.95×
+                                                                                      (nearly the baseline target). Figure 12a illustrates the total
+Table 4. Energy and SLOs on chat workloads from Qwen-                                 energy consumed in the prefill stage (lines) and the achieved
+30B (MoE) (energies normalized to defaultNV                                           P90 TTFT (bars) for each margin setting. As expected, looser
+                                                                                      margin reduce energy usage and increase the TTFT. At the
+Workload      Method         Rel. Decode Rel. Prefill TTFT (%) TBT (%) ΔEn (%)        strict end (e.g., margin 0.6×, a 40% tighter deadline), Green-
+              defaultNV        1.000       0.650     100.0     100.0     0.00         LLM’s prefill controller must raise clock frequencies to speed
+chat_1qps     PrefillSplit     1.010       0.643     100.0     100.0    −0.16         up computation processing, showing a much lower P90 TTFT,
+              GreenLLM         0.731       0.580     100.0      99.6    20.56
+              defaultNV        1.000       0.790      99.4      97.3     0.00         however, result in higher prefill energy consumption. Con-
+chat_3qps     PrefillSplit     1.001       0.784      99.2      97.3     0.30         versely, looser prefill margin yield substantial energy savings.
+              GreenLLM         0.855       0.712      99.2      95.6    12.46
+              defaultNV        1.000       0.872      99.3      97.9     0.00
+                                                                                      At a relaxed margin like 1.2× (20% more slack), or even at
+chat_5qps     PrefillSplit     1.004       0.834      99.1      98.0     1.82         2.0×, which doubles the latency allowance, the prefill con-
+              GreenLLM         0.890       0.791      99.3      96.2    10.23         troller can dial down GPU utilization while almost violate
+              defaultNV        1.000       1.063      99.9      99.6     0.00
+Azure_conv5   PrefillSplit     0.995       1.051      99.7      99.7     0.82         latency requirement. Under these high-margin settings, the
+              GreenLLM         0.808       0.849      99.7      96.1    19.67         P90 TTFT increases, for example, rising from less than ∼1000
+              defaultNV        1.000       0.921      99.9      99.8     0.00
+Azure_conv8   PrefillSplit     0.997       0.908     100.0      99.7     0.88         ms at baseline to almost ∼1640 ms at 1.2×, staying well within
+              GreenLLM         0.783       0.706     100.0      93.8    22.51         the allowed SLO buffer.
+              defaultNV        1.000       1.140     100.0      99.7     0.00            Furthermore, we perform a similar experiment for the de-
+Azure_code5   PrefillSplit     0.993       1.112      99.9      99.8     1.57
+              GreenLLM         0.642       0.883     100.0      95.9    28.76         code stage, varying the TBT margin while fixing the prefill
+              defaultNV        1.000       0.985      99.6      99.8     0.00         margin at 0.95×. Figure 12b plots the total decode energy
+Azure_code8   PrefillSplit     1.001       0.952     100.0     100.0     1.61
+              GreenLLM         0.655       0.713      99.6      97.0    31.05         (bars) and P90 TBT (lines) as we sweep the decode margin
+                                                                                      from tight (0.2×) to relaxed (2.0×). The trends here closely
+                                                                                      mirror the prefill-phase behavior. Tightening the decode
+   The routing-only ablation PrefillSplit reduces head-of-line                        budget forces GreenLLM to increase GPU frequency during
+interference and slightly tightens TTFT tails, but yields only                        token generation, which drives up energy usage. For exam-
+≲1–3% energy change across traces and models. In con-                                 ple, at a strict 0.85× decode margin, the controller ramps
+trast, GreenLLM’s phase-aware DVFS (prefill optimizer +                               up to maintain a faster TPS, and P90 TBT improves to meet
+decode optimizer) delivers the decisive savings: on Azure                             the ∼85–90 ms target with no SLO violations. In contrast, a
+with Qwen3-14B, decode energy falls to 0.63–0.71× Default;                            relaxed decode SLO (e.g., 1.2× or 2.0×) saves more energy at
+with Qwen3-30B-MoE it falls to 0.64–0.80×, all while sustain-                         lower clocks. The 90th-percentile token latency grows only
+ing high TTFT/TBT pass rates (Tables 3−4). These results                              slightly under these looser settings (reaching ∼110–120 ms
+                                                                                 10
+GreenLLM: SLO-Aware Dynamic Frequency Scaling for Energy-Efficient LLM Serving
+
+
+                                                 Prefill energy          TTFT P90                                 These efforts primarily optimize batching and machine al-
+                                                                                          1.80                    location for throughput or latency. In contrast, GreenLLM
+
+
+
+      Norm. prefill energy
+                             1.2                                                          1.75                    manages phases within a single GPU, combining prompt-
+
+                                                                                              TTFT P90 (s)
+                                                                                          1.70                    length–aware queueing and phase-specific DVFS rather than
+                             1.1                                                          1.65                    relying on static phase placement or batching alone.
+                                                                                          1.60
+                             1.0
+                                                                                          1.55
+                                                                                                                  6.2   GPU Power Management
+                                    0.2    0.6      0.85          0.95      1.2     2.0
+                                                      Prefill margin                                              DVFS is a central mechanism for trading performance and
+                                                                                                                  energy, and has been studied extensively for ML workloads.
+                        (a) Prefill margin with fixed Decode margin 𝑥0.95.                                        Nabavinejad et al. [18] coordinated batching delays with
+                                                 Decode energy            TBT P90                                 GPU DVFS to save energy in CNN inference, although such
+                                                                                                                  coarse-grained control is poorly suited to unpredictable LLM
+
+
+
+      Norm. decode energy
+                             1.20
+                                                                                          0.100                   decode loops. Wang et al. [42] showed that Huawei’s Ascend
+                             1.15
+
+                                                                                              TBT P90 (s)
+                             1.10                                                         0.098                   NPUs support millisecond-level frequency control, enabling
+                             1.05                                                                                 per-operator DVFS guided by accurate power–performance
+                             1.00                                                         0.096                   models; this fine-grained tuning reduced core power by over
+                             0.95                                                                                 13% with negligible slowdown. Patel et al. [26] character-
+                                     0.2   0.6      0.85          0.95     1.2      2.0                           ized the usage of LLM inference power and built POLCA,
+                                                     Decode margin
+                                                                                                                  which oversubscribes GPU power budgets at cluster scale
+                       (b) Decode margin with fixed prefill margin 𝑥0.95.                                         to host more LLM servers under datacenter limits. Wilkins
+Figure 12. Margin sensitivity: energy–latency tradeoffs in                                                        et al. [43] developed workload-level energy models param-
+prefill and decode.                                                                                               eterized by prompt and output lengths, and used them to
+                                                                                                                  design an offline energy-optimal heterogeneous scheduler.
+                                                                                                                  Together, these works demonstrate the value of analytical
+at 1.2×), and violates the acceptable SLO for streaming out-                                                      models and adaptive DVFS at both the operator and clus-
+puts. These margin-sensitivity experiments demonstrate that                                                       ter levels. GreenLLM adopts a complementary approach:
+GreenLLM automatically tunes its behavior to both stricter                                                        builds compact latency-power models online for the prefill
+and more lenient latency requirements, enabling a smooth                                                          phase, and applies queueing-aware optimization to set GPU
+energy–latency tradeoff without any manual reconfigura-                                                           frequencies dynamically, extending model-driven DVFS to
+tion.                                                                                                             runtime per-phase control on commodity GPUs.
+
+ Takeaway #7                                                                                                      6.3   SLO-Aware Energy Optimization
+    GreenLLM preserves SLO compliance across diverse la-                                                          The scale of LLM deployment has made inference the domi-
+    tency budgets, achieving SLO-aware energy optimization                                                        nant contributor to lifecycle energy, motivating techniques
+    automatically without re-engineering.                                                                         that reduce consumption while meeting latency SLOs. Kakolyris
+                                                                                                                  et al. [13] proposed an iteration-level DVFS controller that
+                                                                                                                  tracks the decode loop and adjusts the GPU frequency to
+6     Related Work
+                                                                                                                  maintain 99th percentile latency targets, producing up to
+6.1           LLM Disaggregation and Scheduling                                                                   45% energy savings. An extended version, throttLL’eM [12],
+LLM inference consists of a compute-intensive prefill phase                                                       further incorporated KV-cache projections and autoscaling
+and a sequential, memory-bound decode phase, whose differ-                                                        to cut cluster energy by over 40% under latency bounds. Com-
+ing resource profiles complicate efficient serving [3, 14, 25,                                                    plementary work has quantified the environmental footprint
+41, 50]. Splitwise [27] addresses this by disaggregating the                                                      of inference, showing that large models can consume tens of
+two phases across distinct “prompt” and “token” machines,                                                         watt-hours per query, emphasizing the urgency of runtime
+transferring KV caches over high-speed links to exploit het-                                                      optimizations [12, 13]. Beyond DVFS, model- or cluster-level
+erogeneous clusters and improve throughput and cost effi-                                                         schedulers such as ClockWork [8], and DynamoLLM [34] co-
+ciency. Other scheduling techniques instead focus on the                                                          ordinate batching, autoscaling, and frequency scaling to im-
+decode phase: Orca [45] introduced in-flight batching to in-                                                      prove cost and performance efficiency, though they do not ex-
+sert new requests into ongoing decode iterations, improving                                                       ploit LLMs’ two-phase structure. Compared to these efforts,
+utilization and latency. More recently, Jaillet et al. modeled                                                    GreenLLM integrates SLO awareness directly into phase-
+decode scheduling under GPU memory constraints and pro-                                                           specific control: prompt-length–based queuing reduces time-
+posed online algorithms that reduce latency and energy by                                                         to-first-token, latency–power modeling informs prefill DVFS,
+better managing prompt lengths and KV cache usage [10].                                                           and a token-tracking hysteresis controller adapts decode
+                                                                                                             11
+                                                                                                 Qunyou Liu, Darong Huang, Marina Zapater, and David Atienza
+
+
+frequency. This unified design enables substantial energy                                    3731409
+savings while respecting stringent service-level objectives.                             [8] Arpan Gujarati, Reza Karimi, Safya Alzayat, Wei Hao, Antoine Kauf-
+                                                                                             mann, Ymir Vigfusson, and Jonathan Mace. 2020. Serving DNNs like
+                                                                                             clockwork: Performance predictability from the bottom up. In 14th
+7    Conclusion                                                                              USENIX Symposium on Operating Systems Design and Implementation
+In the paper, we have proposed GreenLLM, an adaptive SLO-                                    (OSDI 20). 443–462.
+                                                                                         [9] Sarah Harris and David Harris. 2021. Digital Design and Computer
+aware dynamic frequency scaling framework for energy-
+                                                                                             Architecture, RISC-V Edition. Morgan Kaufmann.
+efficient LLM serving. Our framework couples 1. length-                                 [10] Patrick Jaillet, Jiashuo Jiang, Konstantina Mellou, Marco Molinaro,
+aware routing to mitigate head-of-line effects and preserve                                  Chara Podimata, and Zijie Zhou. 2025. Online Scheduling for LLM
+TTFT for short prompts, 2. a queueing-aware, model-driven                                    Inference with KV Cache Constraints. arXiv preprint arXiv:2502.07115
+optimizer that selects energy-minimal SM clocks for prefill                                  (2025).
+within latency constraints, and 3. a lightweight, dual-loop                             [11] Nidhal Jegham, Marwen Abdelatti, Lassad Elmoubarki, and Ab-
+                                                                                             deltawab Hendawi. 2025. How Hungry is AI? Benchmarking En-
+token-tracking DVFS controller that holds decode TBT tar-                                    ergy, Water, and Carbon Footprint of LLM Inference. arXiv preprint
+gets while minimizing energy. The approach runs on com-                                      arXiv:2505.09598 (2025).
+modity GPUs, requires no model changes, and integrates                                  [12] Andreas Kosmas Kakolyris, Dimosthenis Masouros, Petros Vavarout-
+cleanly with existing serving stacks.                                                        sos, Sotirios Xydis, and Dimitrios Soudris. 2025. throttLL’eM: Predic-
+   Across Qwen-14B (Desne) and Qwen-30B (MoE) on real                                        tive GPU Throttling for Energy Efficient LLM Inference Serving. In
+                                                                                             2025 IEEE International Symposium on High Performance Computer
+Alibaba/Azure traces, GreenLLM consistently reduces node                                     Architecture (HPCA). IEEE, 1363–1378.
+energy while maintaining throughput and high SLO pass                                   [13] Andreas Kosmas Kakolyris, Dimosthenis Masouros, Sotirios Xydis, and
+rates, with the largest gains when decode has SLO slack room.                                Dimitrios Soudris. 2024. SLO-Aware GPU DVFS for Energy-Efficient
+The total energy drops by 10–34% compared with Nvidia’s                                      LLM Inference Serving. IEEE Comput. Archit. Lett. 23, 2 (July 2024),
+default governor. Looking ahead, GreenLLM’s principles can                                   150–153. doi:10.1109/LCA.2024.3406038
+                                                                                        [14] Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin
+extend to larger clusters and next-generation GPUs for better                                Zheng, Cody Hao Yu, Joseph E. Gonzalez, Hao Zhang, and Ion Stoica.
+efficiency and sustainability.                                                               2023. Efficient Memory Management for Large Language Model Serv-
+                                                                                             ing with PagedAttention. In Proceedings of the 29th ACM Symposium
+References                                                                                   on Operating Systems Principles (SOSP ’23). ACM, Koblenz, Germany,
+                                                                                             611–626. doi:10.1145/3600006.3613165
+ [1] 174 Power Global. 2025. How AI Changes Data Center Design For-                     [15] McKinsey & Company. 2023. The Economic Potential of Gener-
+     ever. https://174powerglobal.com/blog/how-ai-changes-data-center-                       ative AI: The Next Productivity Frontier. https://www.mckinsey.
+     design-forever/. Accessed: 2025-08-18.                                                  com/capabilities/mckinsey-digital/our-insights/the-economic-
+ [2] Advanced Micro Devices, Inc. 2019. AMD EPYC™ 7002 Series—Data                           potential-of-generative-ai-the-next-productivity-frontier. Accessed:
+     Sheet. Technical Report. AMD. https://www.amd.com/content/                              2025-08-18.
+     dam/amd/en/documents/products/epyc/amd-epyc-7002-series-                           [16] Microsoft. 2023. General availability of Azure OpenAI Service
+     datasheet.pdf                                                                           expands access to large AI models with added enterprise bene-
+ [3] Amey Agrawal, Nitin Kedia, Ashish Panwar, Jayashree Mohan, Nipun                        fits. https://azure.microsoft.com/en-us/blog/general-availability-
+     Kwatra, Bhargav Gulavani, Alexey Tumanov, and Ramachandran Ram-                         of-azure-openai-service-expands-access-to-large-advanced-ai-
+     jee. 2024. Taming Throughput-Latency tradeoff in LLM inference with                     models-with-added-enterprise-benefits/. States that ChatGPT runs
+     Sarathi-Serve. In 18th USENIX Symposium on Operating Systems Design                     inference on Azure AI infrastructure.
+     and Implementation (OSDI 24). 117–134.
+                                                                                        [17] Microsoft Azure. 2024.         Azure LLM Inference Dataset 2024.
+ [4] Reza Yazdani Aminabadi, Samyam Rajbhandari, Minjia Zhang, Am-                           https://github.com/Azure/AzurePublicDataset/blob/master/
+     mar Ahmad Awan, Cheng Li, Du Li, Elton Zheng, Jeff Rasley, Shaden                       AzureLLMInferenceDataset2024.md.            Microsoft Azure Traces;
+     Smith, Olatunji Ruwase, and Yuxiong He. 2022. DeepSpeed Inference:                      week-long sample collected May 2024.
+     Enabling Efficient Inference of Transformer Models at Unprecedented                [18] Seyed Morteza Nabavinejad, Sherief Reda, and Masoumeh Ebrahimi.
+     Scale. In SC ’22: Proceedings of the International Conference for High Per-             2022. Coordinated batching and DVFS for DNN inference on GPU
+     formance Computing, Networking, Storage and Analysis. IEEE, Dallas,                     accelerators. IEEE transactions on parallel and distributed systems 33,
+     TX, USA. doi:10.1109/SC41404.2022.00051                                                 10 (2022), 2496–2508.
+ [5] Antje Barth. 2023. Amazon EC2 Inf2 Instances for Low-Cost,                         [19] NVIDIA. 2020. NVIDIA A100 Tensor Core GPU Architecture. Technical
+     High-Performance Generative AI Inference are Now Generally                              Report. NVIDIA.           https://images.nvidia.com/aem-dam/en-zz/
+     Available.     https://aws.amazon.com/blogs/aws/amazon-ec2-inf2-                        Solutions/data-center/nvidia-ampere-architecture-whitepaper.pdf
+     instances-for-low-cost-high-performance-generative-ai-inference-                        Ampere architecture; A100 memory/form factors (incl. SXM4 40GB).
+     are-now-generally-available/. AWS News Blog.                                       [20] NVIDIA. 2025. NVIDIA Dynamo: Distributed Inference Framework.
+ [6] Rani Borkar, Andrew Wall, Prasanth Pulavarthi, and Yuan Yu. 2024.                       https://developer.nvidia.com/dynamo Project overview; this work
+     Azure Maia for the era of AI: From silicon to software to sys-                          uses v0.3.1.
+     tems. https://azure.microsoft.com/en-us/blog/azure-maia-for-the-                   [21] NVIDIA. 2025. NVIDIA H100 Power Consumption Guide. https:
+     era-of-ai-from-silicon-to-software-to-systems/. Microsoft Azure                         //resources.nvidia.com/en-us-gpu-resources/h100-datasheet-24306.
+     Blog.                                                                                   Accessed: 2025-08-18.
+ [7] Joel Coburn, Chunqiang Tang, Adam Hutchin, Ajit Mathews, Alex                      [22] NVIDIA. 2025. NVIDIA Management Library (NVML). https://
+     Mastro, Amin Firoozshahian, et al. 2025. Meta’s Second Generation AI                    developer.nvidia.com/management-library-nvml Accessed: August
+     Chip: Model-Chip Co-Design and Productionization Experiences. In                        2025.
+     Proceedings of the 52nd Annual International Symposium on Computer
+     Architecture (ISCA ’25). ACM, Tokyo, Japan. doi:10.1145/3695053.
+                                                                                   12
+GreenLLM: SLO-Aware Dynamic Frequency Scaling for Energy-Efficient LLM Serving
+
+
+[23] NVIDIA. 2025. NVIDIA TensorRT Documentation. https://docs.                      [39] Vasanth Venkatachalam and Michael Franz. 2005. Power reduction
+     nvidia.com/deeplearning/tensorrt/latest/architecture/architecture-                   techniques for microprocessor systems. ACM Computing Surveys
+     overview.html                                                                        (CSUR) 37, 3 (2005), 195–237.
+[24] NVIDIA. 2025. nvidia-smi User Guide.                https://docs.nvidia.        [40] vLLM contributors. 2023. vLLM: High-throughput and Memory-
+     com/deploy/nvidia-smi/index.html Application clocks control via                      efficient Inference and Serving Engine for LLMs. https://github.com/
+     nvidia-smi –applications-clocks.                                                     vllm-project/vllm. Accessed: 2025-08-21.
+[25] NVIDIA Developer. 2023.          Mastering LLM Techniques: Infer-               [41] vLLM contributors. 2025. Optimization and Tuning. https://docs.vllm.
+     ence Optimization. https://developer.nvidia.com/blog/mastering-llm-                  ai/en/latest/configuration/optimization.html. Documentation states
+     techniques-inference-optimization/.                                                  prefill is compute-bound and decode is memory-bound.
+[26] Pratyush Patel, Esha Choukse, Chaojie Zhang, Íñigo Goiri, Brijesh               [42] Zibo Wang, Yijia Zhang, Fuchun Wei, Bingqiang Wang, Yanlin Liu,
+     Warrier, Nithish Mahalingam, and Ricardo Bianchini. 2024. Charac-                    Zhiheng Hu, Jingyi Zhang, Xiaoxin Xu, Jian He, Xiaoliang Wang, et al.
+     terizing power management opportunities for llms in the cloud. In                    2025. Using Analytical Performance/Power Model and Fine-Grained
+     Proceedings of the 29th ACM International Conference on Architectural                DVFS to Enhance AI Accelerator Energy Efficiency. In Proceedings
+     Support for Programming Languages and Operating Systems, Volume 3.                   of the 30th ACM International Conference on Architectural Support for
+     207–222.                                                                             Programming Languages and Operating Systems, Volume 1. 1118–1132.
+[27] Pratyush Patel, Esha Choukse, Chaojie Zhang, Aashaka Shah, Íñigo                [43] Grant Wilkins, Srinivasan Keshav, and Richard Mortier. 2024. Of-
+     Goiri, Saeed Maleki, and Ricardo Bianchini. 2024. Splitwise: Efficient               fline energy-optimal llm serving: Workload-based energy models for
+     generative llm inference using phase splitting. In 2024 ACM/IEEE                     llm inference on heterogeneous systems. ACM SIGENERGY Energy
+     51st Annual International Symposium on Computer Architecture (ISCA).                 Informatics Review 4, 5 (2024), 113–119.
+     IEEE, 118–132.                                                                  [44] Yuxing Xiang, Xue Li, Kun Qian, Wenyuan Yu, Ennan Zhai, and Xin Jin.
+[28] Pratyush Patel, Zibo Gong, Syeda Rizvi, Esha Choukse, Pulkit Misra,                  2025. ServeGen: Workload Characterization and Generation of Large
+     Thomas Anderson, and Akshitha Sriraman. 2023. Towards improved                       Language Model Serving in Production. arXiv:2505.09999 [cs.DC]
+     power management in cloud gpus. IEEE Computer Architecture Letters                   https://arxiv.org/abs/2505.09999
+     22, 2 (2023), 141–144.                                                          [45] Gyeong-In Yu, Joo Seong Jeong, Geon-Woo Kim, Soojeong Kim, and
+[29] Archit Patke, Dhemath Reddy, Saurabh Jha, Haoran Qiu, Christian                      Byung-Gon Chun. 2022. Orca: A distributed serving system for
+     Pinto, Chandra Narayanaswami, Zbigniew Kalbarczyk, and Ravis-                        Transformer-Based generative models. In 16th USENIX Symposium on
+     hankar Iyer. 2024. Queue management for slo-oriented large language                  Operating Systems Design and Implementation (OSDI 22). 521–538.
+     model serving. In Proceedings of the 2024 ACM Symposium on Cloud                [46] J. Yu, J. Kim, and E. Seo. 2023. Know Your Enemy To Save Cloud
+     Computing. 18–35.                                                                    Energy: Energy–Performance Characterization of Machine Learning
+[30] Ramya Prabhu, Ajay Nayak, Jayashree Mohan, Ramachandran Ramjee,                      Serving. In Proceedings of the IEEE International Symposium on High-
+     and Ashish Panwar. 2025. vattention: Dynamic memory management                       Performance Computer Architecture (HPCA). IEEE.
+     for serving llms without pagedattention. In Proceedings of the 30th             [47] C. Zhang, A. G. Kumbhare, I. Manousakis, D. Zhang, P. A. Misra,
+     ACM International Conference on Architectural Support for Program-                   R. Assis, K. Woolcock, N. Mahalingam, B. Warrier, D. Gauthier, L.
+     ming Languages and Operating Systems, Volume 1. 1133–1150.                           Kunnath, S. Solomon, O. Morales, M. Fontoura, and R. Bianchini. 2021.
+[31] Qwen Team. 2025. Qwen/Qwen3-14B. https://huggingface.co/Qwen/                        Flex: High-Availability Datacenters with Zero Reserved Power. In
+     Qwen3-14B Model card.                                                                Proceedings of the 48th Annual International Symposium on Computer
+[32] Qwen Team. 2025. Qwen/Qwen3-30B-A3B-Instruct-2507. https:                            Architecture (ISCA ’21).
+     //huggingface.co/Qwen/Qwen3-30B-A3B-Instruct-2507 Model card;                   [48] Y. Z. Zhao, D. W. Wu, and J. Wang. 2024. ALISA: Accelerating Large
+     A3B MoE variant.                                                                     Language Model Inference via Sparsity-Aware KV Caching. In Pro-
+[33] Jovan Stojkovic, Chaojie Zhang, Íñigo Goiri, Esha Choukse, Haoran                    ceedings of the 51st Annual International Symposium on Computer
+     Qiu, Rodrigo Fonseca, Josep Torrellas, and Ricardo Bianchini. 2025.                  Architecture (ISCA ’24).
+     Tapas: Thermal-and power-aware scheduling for LLM inference in                  [49] Z. Zheng, X. Ren, F. Xue, Y. Luo, X. Jiang, and Y. You. 2023. Response
+     cloud platforms. In Proceedings of the 30th ACM International Confer-                Length Perception and Sequence Scheduling: An LLM-Empowered
+     ence on Architectural Support for Programming Languages and Operat-                  LLM Inference Pipeline. In Advances in Neural Information Processing
+     ing Systems, Volume 2. 1266–1281.                                                    Systems (NeurIPS 2023).
+[34] Jovan Stojkovic, Chaojie Zhang, Íñigo Goiri, Josep Torrellas, and Esha          [50] Yinmin Zhong, Shengyu Liu, Junda Chen, Jianbo Hu, Yibo Zhu, Xu-
+     Choukse. 2025. Dynamollm: Designing llm inference clusters for per-                  anzhe Liu, Xin Jin, and Hao Zhang. 2024. DistServe: Disaggregating
+     formance and energy efficiency. In 2025 IEEE International Symposium                 prefill and decoding for goodput-optimized large language model
+     on High Performance Computer Architecture (HPCA). IEEE, 1348–1362.                   serving. In 18th USENIX Symposium on Operating Systems Design and
+[35] Zhenheng Tang, Yuxin Wang, Qiang Wang, and Xiaowen Chu. 2019.                        Implementation (OSDI 24). 193–210.
+     The impact of GPU DVFS on the energy and performance of deep                    [51] Z. Zhou, X. Wei, J. Zhang, and G. Sun. 2022. PetS: A Unified Framework
+     learning: An empirical study. In Proceedings of the Tenth ACM Interna-               for Parameter-Efficient Transformers Serving. In Proceedings of the
+     tional Conference on Future Energy Systems. 315–325.                                 USENIX Annual Technical Conference (USENIX ATC ’22). USENIX.
+[36] Qwen Team. 2025. Qwen3 Technical Report. arXiv:2505.09388 [cs.CL]
+     https://arxiv.org/abs/2505.09388
+[37] Amin Vahdat and Mark Lohmeyer. 2023. Announcing Cloud
+     TPU v5e GA for cost-efficient AI model training and infer-
+     ence. https://cloud.google.com/blog/products/compute/announcing-
+     cloud-tpu-v5e-in-ga. Google Cloud Blog.
+[38] Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion
+     Jones, Aidan N. Gomez, Łukasz Kaiser, and Illia Polosukhin. 2017.
+     Attention Is All You Need. In Advances in Neural Information Processing
+     Systems (NeurIPS), Vol. 30. Curran Associates, Inc., 5998–6008. https:
+     //arxiv.org/abs/1706.03762
+
+                                                                                13
+

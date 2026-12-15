@@ -1,0 +1,81 @@
+% -------------------------------------------------
+% Section: Related Work
+% -------------------------------------------------
+\section{Related Work}
+
+% --- 2.1 Foundational research ---
+\subsection{Foundational Research}
+
+LLM serving energy optimization has received increasing attention recently. Foundational work includes DVFS-based approaches for GPU energy reduction [1], [2], and studies on the U-shaped energy-frequency tradeoff in DNN inference [3], [4]. The Landauer limit [5] establishes the physical minimum energy for irreversible computation, while CMOS dynamic power models [6] describe the power-frequency relationship $P_{\text{dyn}} = \alpha \cdot C \cdot V^2 \cdot f$. Prior systems such as GreenLLM [7], VoltanaLLM [8], and DynamoLLM [9] apply frequency scaling to reduce LLM serving energy, but assume dedicated GPU allocation or static prefill/decode partitioning.
+
+% --- 2.2 Existing approaches ---
+\subsection{Existing Approaches}
+
+Existing LLM routing methods can be grouped by their optimization target:
+
+\begin{description}
+  \item [Accuracy-based routers] FrugalGPT [10], RouteLLM [11], and GUIDE [12] route queries based on accuracy or embedding similarity, but they do not minimize end-to-end energy per correct answer. They optimize for correctness or cost-accuracy tradeoffs without a calibrated quality constraint.
+  
+  \item [Pareto heuristics] Unified routing/cascading systems select models along a Pareto frontier of accuracy vs. cost, but the criteria are typically proxy metrics (e.g., embedding distance, API price) rather than physical energy per correct answer.
+  
+  \item [Latency/throughput optimizers] Systems like SGLang [13], RadixAttention [14], and vLLM [15] optimize throughput and latency but do not explicitly target energy efficiency. Their primary objective is serving performance, not energy per correct token.
+  
+  \item [Memory-distance optimizers] CacheWeaver [16], PEEK [17], and HAServe [18] focus on KV cache locality and reuse, reducing bytes moved, but they do not formulate a unified memory-distance-first energy objective or enforce quality constraints.
+  
+  \item [Energy-aware bandits] GreenServ [19] and TokenJoule [20] use bandit routing with energy rewards, but their reward signals are proxy cost metrics, not calibrated end-to-end energy per correct answer.
+\end{description}
+
+% --- 2.3 Comparison table ---
+\subsection{Comparison of Existing Research}
+
+\begin{table}[!htbp]
+\centering
+\caption{Comparison of LLM routing and scheduling approaches}
+\label{tab:routing-comparison}
+\begin{tabular}{l|c|c|c}
+\hline
+\textbf{Research} & \textbf{Method} & \textbf{Advantages} & \textbf{Limitation} \\
+\hline
+FrugalGPT & Accuracy/cost proxy & Good cost-accuracy tradeoff & No quality constraint $\tau$; proxy cost, not energy/Joule \\
+RouteLLM & Binary strong-weak router & Simple decision & No energy objective; no quality threshold \\
+Unified Routing/Cascading & Pareto frontier & Multi-objective & Proxy criteria; no calibrated quality guarantee \\
+GUIDE & Gradient-based decision & Smooth routing & No explicit energy-per-correct optimization \\
+GreenServ & Bandit routing & Adaptive & Proxy reward; no quality constraint $\tau$ \\
+TokenJoule & Token-level energy & Token energy estimates & No quality constraint; proxy metrics \\
+Aegaeon & PD-disaggregated & Phase separation & No frequency-aware routing; separate nodes required \\
+DynamoLLM & Static frequency per group & Group-level DVFS & Dedicated GPU assumed; no shared-GPU multiplexing \\
+GreenLLM & Phase-specific DVFS & Frequency per phase & Disaggregated; no spatial multiplexing \\
+VoltanaLLM & Feedback-driven frequency & Frequency control & No spatial multiplexing; dedicated GPU \\
+Festina & Two-tier control plane & Joint placement + SM/frequency + consolidation & Conference paper, not journal archival \\
+CAMO & Cost-aware orchestration & Cost-aware & Prior work, not this topic's contribution \\
+\hline
+\end{tabular}
+\end{table}
+
+% --- 2.4 Research limitations ---
+\subsection{Research Limitations in Existing Methods}
+
+Common limitations in prior work include:
+
+\begin{enumerate}
+  \item \textbf{Lack of quality constraint $\tau$:} Most routers do not enforce $P(C(x,a)=1 \mid x) \geq \tau$, risking incorrect answers.
+  
+  \item \textbf{Proxy cost metrics:} Energy estimates are proxy (e.g., API price, embedding distance), not physical joules per correct answer.
+  
+  \item \textbf{Dedicated GPU assumption:} Many DVFS approaches assume one model per GPU, not shared-GPU multiplexing.
+  
+  \item \textbf{No shared-frequency conflict resolution:} Co-located models share one device-wide clock; the most demanding co-tenant pins the frequency, forcing others to over-clock.
+  
+  \item \textbf{Inflexible phase management:} Static prefill/decode partitioning cannot adapt to dynamic phase shifts during execution.
+  
+  \item \textbf{Decoupled control:} Frequency and SM partitioning are optimized independently, missing their coupled energy-latency tradeoff.
+  
+  \item \textbf{Scale-in without frequency awareness:} Workload consolidation ignores frequency affinity, recreating mismatch after migration (no EWR metric).
+\end{enumerate}
+
+% --- 2.5 Positioning ---
+\subsection{Positioning of Proposed Research}
+
+The proposed J-ROUTE and MDB-Sched frameworks differ from existing work by jointly enforcing a calibrated quality threshold $\tau$ while minimizing end-to-end energy per correct answer, and by introducing a memory-distance-first scheduling objective ($\text{deltaB}$) with causal energy attribution. No prior system combines frequency-aware dispatching, phase-aware SM partitioning, and EWR-aware consolidation under strict TTFT/TBT SLOs in a shared-GPU serverless regime.
+
+\clearpage

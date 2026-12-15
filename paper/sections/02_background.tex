@@ -1,0 +1,62 @@
+% -------------------------------------------------
+% Section: Background and Physical Foundations
+% -------------------------------------------------
+\section{Background and Physical Foundations}
+
+The physical and computational foundations of energy-efficient computing provide the theoretical underpinning for the J-ROUTE and MDB-Sched contributions. These foundations establish the distinction between theoretical lower bounds, engineering estimates, and measured energy—an distinction that is critical for honest evaluation.
+
+\subsection{Landauer's Principle}
+
+Landauer's principle [2] establishes a thermodynamic lower bound on the energy required to erase one bit of information:
+
+\[
+E_{\text{min}} \geq k_B \cdot T \cdot \ln(2)
+\]
+
+where $k_B$ is the Boltzmann constant ($1.380649 \times 10^{-23}$ J/K), $T$ is the absolute temperature in Kelvin, and $\ln(2) \approx 0.693$ is the information content of one bit. At $T = 300$ K, $E_{\text{min}} \geq 2.88 \times 10^{-21}$ J per bit erased.
+
+\textbf{Relevance to this work:} Landauer's principle is a theoretical minimum for irreversible computation. It is not a direct measurement of LLM inference energy, nor does it account for the dominant energy costs in modern DNN serving (data movement, memory hierarchy, control overhead). The principle serves as a physics floor: any actual system consumes far more energy than this limit. In the context of LLM serving, the Landauer limit provides a useful reference point for discussing energy efficiency but must not be presented as a model of inference energy consumption.
+
+\subsection{CMOS Dynamic Power}
+
+The dynamic power consumption of a CMOS switch is approximately:
+
+\[
+E_{\text{switch}} \approx C \cdot V^2
+\]
+
+\[
+P_{\text{dyn}} = \alpha \cdot C \cdot V^2 \cdot f
+\]
+
+where $C$ is the effective capacitance, $V$ is the voltage, $\alpha$ is the switching activity factor, and $f$ is the clock frequency. These equations describe the energy per switch and the power during switching activity in synchronous digital circuits.
+
+\textbf{Relevance to this work:} The CMOS equations are simplified engineering models. They capture the relationship between voltage, frequency, and dynamic power but do not model the complete server energy profile. In LLM serving, power consumption arises from many sources beyond transistor switching: GPU kernel execution, memory subsystem activity, PCIe data transfer, package power delivery, and cooling overhead. Presenting the CMOS model as a complete server energy model would be inaccurate. The model is useful for illustrating the power--frequency tradeoff that underlies DVFS-based energy optimization, which is the conceptual foundation for both J-ROUTE's frequency-aware dispatching and MDB-Sched's memory-movement awareness.
+
+\subsection{Power vs. Energy}
+
+A fundamental distinction in energy analysis is between power and energy:
+
+\begin{description}
+  \item [Power:] The rate at which energy is consumed, measured in watts (W). Power is the time derivative of energy.
+  \item [Energy:] The total amount consumed over an interval, measured in joules (J). Energy is the integral of power over time: $E = \int P(t) \, dt$.
+\end{description}
+
+In LLM serving, a request's energy consumption is $E = \int_{t_{\text{start}}}^{t_{\text{end}}} P_{\text{inc}}(t) \, dt$ where $P_{\text{inc}}(t) = P_{\text{board}}(t) - P_{\text{idle}}$ is the incremental board power above idle baseline. The proxy model used in this work estimates $E_{\text{proxy}} = P_{\text{idle}} \cdot \text{latency} + \text{token terms}$, which combines a baseline idle-energy term with per-token contributions. This proxy is not a hardware-measured joules value; it is a computational estimate suitable for relative comparison but not for absolute energy claims.
+
+\subsection{Connecting Foundations to LLM Serving}
+
+These physical foundations connect to LLM serving in the following ways:
+
+\begin{itemize}
+  \item \textbf{Model execution:} Computation during prefill and decode phases consumes dynamic power proportional to activity and frequency.
+  \item \textbf{Memory access:} KV-cache reads and writes, weight loading, and activation spilling dominate energy in modern LLM serving due to the memory wall. Reducing bytes moved directly reduces energy when the memory subsystem is the dominant consumer.
+  \item \textbf{Data movement:} Each token generated requires moving data through the memory hierarchy. The bytes-moved proxy in MDB-Sched quantifies this movement.
+  \item \textbf{GPU and accelerator activity:} GPU frequency and SM allocation affect dynamic power. J-ROUTE's frequency-aware dispatching operates on this principle.
+  \item \textbf{Request-level energy:} End-to-end energy per request includes router overhead, model loading, inference execution, verification/cascade calls, and infrastructure overhead.
+  \item \textbf{Infrastructure overhead:} Power usage effectiveness (PUE) factors account for data center cooling, networking, and other non-compute power. The task energy decomposition $E_{\text{task}} = E_{\text{compute}} + E_{\text{data\_movement}} + E_{\text{memory}} + E_{\text{control}} + E_{\text{overhead}}$ identifies these components.
+\end{itemize}
+
+\textbf{Important:} The Landauer limit is a thermodynamic lower bound, not a measured inference energy. The CMOS equations are engineering approximations, not a complete server model. Proxy energy estimates ($E_{\text{proxy}} = P_{\text{idle}}\cdot\text{latency} + \text{token terms}$) are suitable for relative comparison within a controlled setup but must not be labeled as hardware-measured joules. This distinction is maintained throughout this paper.
+
+\clearpage

@@ -1,0 +1,127 @@
+\section{Problem Formulation}
+
+\subsection{System Setting}
+
+We consider an LLM serving system that receives a stream of requests over time. For each request, the system must choose an inference action (routing) and a scheduling/placement decision (execution). The system goal is to reduce energy while preserving output quality and latency SLOs. The formulation separates what is optimized, what is constrained, and what is estimated.
+
+\subsection{Request and Action Model}
+
+Let $x$ denote a request. The request includes prompt text and metadata such as task type, expected output length, quality requirement, arrival time, and context/cache identifiers. Let $A(x)$ be the feasible action set for request $x$. An action $a\in A(x)$ may represent:
+\begin{itemize}[leftmargin=*,nosep]
+    \item running a small model;
+    \item running a large model;
+    \item running a cascade (e.g., small then large if needed);
+    \item using retrieval/tool-assisted inference;
+    \item selecting a fallback action when constraints cannot be satisfied.
+\end{itemize}
+The action set is request-dependent because not every path is available for every request (model availability, memory capacity, context length, policy, or SLO constraints).
+
+\subsection{Quality Event and Constraint}
+
+Let $C(x,a)\in\{0,1\}$ be the quality/correctness event: $C(x,a)=1$ if the output produced by action $a$ for request $x$ satisfies the task's acceptance criterion. The acceptance criterion must be defined per task (exact match, test pass, rubric threshold, etc.). The routing constraint is
+\begin{equation}
+P(C(x,a)=1 \mid x) \ge \tau,
+\label{eq:quality-constraint}
+\end{equation}
+where $\tau\in[0,1]$ is the required quality threshold.
+
+The probability in Eq.~\eqref{eq:quality-constraint} is an estimate, not an oracle truth. In implementation, it may be approximated by a calibrated predictor $p_{\mathrm{cal}}(C=1\mid x,a)$. A raw model confidence score is not assumed to equal correctness probability.
+
+\subsection{Energy Objective}
+
+Let $J_{\mathrm{total}}(x,a)$ be the end-to-end energy of executing action $a$ for request $x$. It includes all relevant components in scope: routing overhead, prefill, decode, verification, tool/retrieval calls, retries/escalation, and host/runtime overhead as defined. The J-ROUTE objective is
+\begin{equation}
+\footnotesize
+\begin{aligned}
+a^*(x)=\arg\min_{a\in A(x)}\;& \mathbb{E}[J_{\mathrm{total}}(x,a)\mid x] \\
+\text{s.t.}\;& P(C{=}1\mid x,a)\ge\tau.
+\end{aligned}
+\label{eq:jroute}
+\end{equation}
+
+Eq.~\eqref{eq:jroute} minimizes expected energy per request under a quality constraint. It is not identical to minimizing energy per correct answer. A related metric is
+\begin{equation}
+\mathrm{J/Correct}(x,a)=\frac{J\_{\mathrm{total}}(x,a)}{\mathbb{I}[C(x,a)=1]},
+\label{eq:jcorrect}
+\end{equation}
+but this quantity is undefined when the answer is incorrect and requires care in aggregation. The manuscript therefore keeps Eq.~\eqref{eq:jroute} as the primary formulation and treats J/correct as an evaluation metric when correctness is observed.
+
+\subsection{Scheduling Model}
+
+Let $\pi$ denote a scheduling policy or schedule over requests and placements. A placement $g$ may represent a GPU/worker, memory state, or co-location choice. For request $r$ and placement $g$, the scheduler considers memory footprint, locality, and SLO feasibility. The MDB-Sched objective is
+\begin{equation}
+\min\_{\pi} \mathbb{E}[\mathrm{BytesMoved}\_{\mathrm{hi\_cost}}(\pi)]
+\label{eq:mdbsched}
+\end{equation}
+subject to
+\begin{equation}
+TTFT(\pi) \le D\_{TTFT}, \qquad TBT(\pi) \le D\_{TBT}.
+\label{eq:slo}
+\end{equation}
+Here $D_{TTFT}$ and $D_{TBT}$ are latency SLO deadlines/limits. Additional constraints may include memory capacity, fairness, and model availability.
+
+\subsection{Memory-Movement Decomposition}
+
+The bytes-moved term is decomposed as
+\begin{equation}
+\scriptsize
+\begin{aligned}
+B_{\mathrm{moved}} ={}& B_{\mathrm{wload}} + B_{\mathrm{KVread}} + B_{\mathrm{KVwrite}}\\
+&+ B_{\mathrm{KVspill}}+ B_{\mathrm{actspill}}.
+\end{aligned}
+\label{eq:bytes}
+\end{equation}
+The high-cost subset $\mathrm{BytesMoved}_{\mathrm{hi\_cost}}$ counts bytes moved over expensive paths (e.g., host--device or remote/storage paths, as defined by deployment). The decomposition is an accounting model; a real system must specify which counters or estimates populate each term.
+
+\subsection{Combined Decision Problem}
+
+J-ROUTE and MDB-Sched are coupled. Routing changes the model path and therefore changes memory footprint, KV size, latency, and energy. Scheduling changes locality and latency and therefore changes the realized energy of a routed action. The combined problem can be stated as a hierarchical decision:
+\begin{equation}
+\resizebox{0.92\columnwidth}{!}{$
+\begin{aligned}
+\min_{a,\pi}\;& \mathbb{E}[J_{\mathrm{total}}(x,a,\pi)\mid x] \\
+\text{s.t.}\;& P(C{=}1\mid x,a)\ge\tau,\; \mathrm{MemFeas}{=}1,\\
+& TTFT\le D_{TTFT},\; TBT\le D_{TBT}.
+\end{aligned}
+$}
+\label{eq:combined}
+\end{equation}
+In this project, Eq.~\eqref{eq:combined} is a design-level formulation. The implemented evidence evaluates components separately (simulation/proxy), not a full jointly optimized production system.
+
+\subsection{Assumptions}
+
+The formulation assumes: (1) request quality can be represented as a binary acceptance event or a calibrated probability estimate; (2) energy/latency/bytes can be estimated or measured at the chosen boundary; (3) feasibility constraints are checked before execution; (4) proxy models are labeled as proxies; and (5) when no action is feasible, a fallback policy is explicit.
+
+\subsection{Notation}
+
+\begin{table}[!htbp]
+\centering
+\caption{Notation used in the formulation.}
+\label{tab:notation}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\renewcommand{\arraystretch}{1.15}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{|>{\raggedright\arraybackslash}p{2.2cm}|>{\raggedright\arraybackslash}p{4.6cm}|}
+\hline
+\textbf{Symbol} & \textbf{Meaning} \\
+\hline
+$x, r$ & Request / scheduled request. \\
+$A(x)$ & Feasible action set for $x$. \\
+$a, a^*$ & Candidate/selected action. \\
+$C(x,a)$ & Quality/correctness event. \\
+$\tau$ & Minimum quality threshold. \\
+$p_{\mathrm{cal}}$ & Calibrated correctness est. \\
+$J_{\mathrm{total}}$ & End-to-end action energy. \\
+$\pi, g$ & Schedule / placement. \\
+$TTFT$ & Time to first token. \\
+$TBT$ & Time between tokens. \\
+$D_{TTFT},D_{TBT}$ & SLO limits. \\
+$B_{\mathrm{KV}}$ & KV-cache bytes. \\
+$B_{\mathrm{moved}}$ & Bytes moved (memory). \\
+$\delta B(r,g)$ & Scheduling score (proxy). \\
+$E_{\mathrm{proxy}}$ & Local proxy energy. \\
+\hline
+\end{tabular}%
+}
+\end{table}

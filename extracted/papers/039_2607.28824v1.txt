@@ -1,0 +1,887 @@
+                                           Characterizing LLM Kernel Access and Memory Interaction in
+                                                           Multi-Partition NUMA GPUs
+                                                              Donghyeon Joo*1,2 , Sooraj Puthoor2 , Nuwan Jayasena2 , and Bahar Asgari1
+                                                                          1 University of Maryland, College Park    2 AMD
+
+                                                             {dhjoo98, bahar}@umd.edu, {sooraj.puthoor, Nuwan.Jayasena}@amd.com
+
+                                         Abstract                                                              designs. Rather than scaling a monolithic die, multi-partition
+                                                                                                               GPUs compose several compute and memory domains
+                                             Large language model (LLM) workloads motivate multi-
+                                                                                                               within a single package, connected by a high-bandwidth
+                                         partition GPUs as a path to scaling compute and memory
+                                                                                                               on-package interconnect. AMD Instinct™ MI300X [4] and
+                                         capacity, but their non-uniform memory access characteristics
+                                                                                                               NVIDIA B200 [15] are early examples of this integration
+                                         and inter-partition communication can amplify contention
+                                                                                                               strategy [23, 42] in the industry, with parallel efforts in
+                                         and degrade locality, leading to suboptimal kernel latency. To
+                                                                                                               academia exploring multi-chiplet composition for DNN ac-
+                                         address this, we analyze performance-critical LLM kernel
+                                                                                                               celerators to address analogous scaling and communication
+                                         implementations spanning weight projection, mixture-of-
+                                                                                                               challenges [8, 25, 32, 37]. However, this composition comes
+                                         experts, and attention variants of state-of-the-art serving
+
+
+
+
+arXiv:2607.28824v1 [cs.AR] 30 Jul 2026
+                                                                                                               at the cost of non-uniform memory access (NUMA). A
+                                         engines to present a characterization of data access patterns
+                                                                                                               workgroup executing on one partition may access data
+                                         in multi-partition GPUs. First, we introduce memory trace
+                                                                                                               resident on a remote partition, incurring higher latency and
+                                         analysis methodology to derive workgroup-level data access
+                                                                                                               competing for shared interconnect bandwidth. Non-uniform
+                                         and sharing behavior, then evaluate the locality implications
+                                                                                                               memory access effects now manifest at intra-package level.
+                                         on latency using a cycle-level simulator. Using these tools, we
+                                         categorize LLM kernel operands into three inter-workgroup
+                                                                                                                   Current GPU memory management units (MMUs) ex-
+                                         sharing patterns (global, partial, or private) and show that
+                                                                                                               pose a single unified virtual address space to kernels,
+                                         the required optimization strategies differ across categories,
+                                                                                                               abstracting away the physical partition layout. While this
+                                         from simple per-workgroup pinning to subgroup-aware co-
+                                                                                                               simplifies programming, it also means neither the kernel
+                                         scheduling. Our findings highlight the need for placement-
+                                                                                                               developer nor the runtime has explicit fine-grained control
+                                         aware kernel programming and smarter architectural support
+                                                                                                               over where data physically resides relative to the work-
+                                         for work and data locality in multi-partition GPUs.
+                                                                                                               groups that consume it. The consequence is that access
+                                                                                                               patterns which are benign on monolithic GPUs, shared
+                                         1. Introduction                                                       weight tensors, activations, or KV cache entries, can silently
+                                             Large language models (LLMs) have grown rapidly                   become cross-partition traffic, amplifying contention and
+                                         in both parameter count and deployment scale, placing                 degrading latency on multi-partition platforms.
+                                         mounting pressure on accelerator platforms to deliver
+                                         higher compute throughput and larger effective memory                    To this end, we ask what are the costs of non-uniform
+                                         capacity simultaneously. Models such as DeepSeek [12],                memory access in modern LLM serving kernels, and what
+                                         Gemma [17], and Qwen [43] now routinely exceed hundreds               kernel programming practice and architectural support are
+                                         of billions of parameters, and inference workloads increas-           required to close the gap?
+                                         ingly demand long context windows, pushing effective KV
+                                         cache footprints well beyond what a single memory stack                    To answer this, we conduct a systematic characterization
+                                         can serve efficiently. At the same time, architectural trends         of LLM kernel memory access patterns through the lens
+                                         such as mixture-of-experts (MoE) and sparse attention                 of multi-partition NUMA effects. We analyze performance-
+                                         have decoupled model capacity from per-token compute,                 critical operators, weight projection, attention variants, and
+                                         introducing irregular sparse activation patterns that further         mixture-of-experts, as implemented in vLLM and SGLang by
+                                         stress memory subsystems.                                             first generating memory traces from real kernel execution.
+                                             On the serving side, inference engines such as vLLM [20]          We further develop GPU memory trace analysis techniques
+                                         and SGLang [44] have emerged to expose a rich kernel-                 to derive inter-workgroup sharing behavior of target kernels
+                                         level interface through which memory access patterns are              to classify kernels by their inter-workgroup sharing patterns
+                                         ultimately determined, patterns whose locality properties             (global, partial, or private). Second, we extend an existing
+                                         are becoming increasingly consequential as hardware scales.           cycle-level simulator that consumes target kernel objects to
+                                             To meet the capacity and bandwidth demands of LLM                 analyze the NUMA implications on latency. Together, these
+                                         inference, GPU vendors are turning to multi-partition                 methods expose the structural properties that determine
+                                                                                                               NUMA sensitivity and guide both architectural design and
+                                         * .
+                                          Work done during internship at AMD.                                  kernel development practice.
+
+
+                                                                                                           1
+2. Background                                                                                           a single, unified virtual address space to all kernels and
+                                                                                                        programmers. This abstraction simplifies programming but
+   This section provides background on multi-partition                                                  critically hides the partition topology where neither the
+NUMA GPUs, how the MMU exposes the address space,                                                       kernel developer nor the runtime have explicit, fine-grained
+and the LLM workload scope we target.                                                                   visibility into where data physically resides relative to
+                                                                                                        the workgroups that consume it. The physical placement
+2.1. Multi-partition GPU                                                                                of compute and data across partitions, which determines
+    AMD Instinct MI300X (Figure 1) [33] is a prominent                                                  whether a given access is served locally or must traverse the
+example of how GPU compute and memory scaling is                                                        partition boundary, is abstracted away at the programming
+achieved through a multi-partition architecture [6, 24]. The                                            level. As a consequence, access patterns that are benign on
+package integrates eight Accelerator Compute Dies (XCDs),                                               monolithic GPUs, such as shared weight tensors, activations,
+each containing 38 Compute Units (CUs) and a 4 MB private                                               or reused KV cache entries, can silently become cross-
+L2 cache, for a total of 304 CUs and 32 MB of aggregate                                                 partition traffic on multi-partition platforms, amplifying con-
+L2. The eight XCDs are organized as four pairs, where                                                   tention and degrading kernel latency without any indication
+each pair is 3D-stacked on top of a dedicated I/O die                                                   to the programmer. This tension has been identified across
+(IOD). The four IODs provide on-package networking and                                                  interconnect and cache architecture [19, 24, 28], virtual
+connectivity to eight HBM3 stacks that together supply                                                  memory management [13, 29, 36], memory migration [7,
+192 GB of memory [9]. A 256 MB Infinity Cache, distributed                                              30], and inter-partition synchronization [45], and is the
+across the four IODs, acts as a last-level cache between the                                            central problem our work addresses.
+per-XCD L2 caches and HBM3, reducing the frequency of
+accesses that must reach external memory. The XCDs, IODs,                                               2.2. Prior Characterization Work
+and HBM stacks are interconnected via AMD’s Infinity                                                    LLM Inference Characterization. A growing body of
+Fabric, a high-bandwidth on-package interconnect that                                                   work characterizes LLM inference at the kernel and system
+routes data requests across the chip complex, while Infinity                                            levels. Splitwise [27] decomposes inference into prefill and
+Cache intercepts a fraction of those requests on the IOD                                                decode phases and proposes phase-aware scheduling to re-
+before they reach HBM [4].                                                                              duce interference. Subsequent studies characterize memory-
+                                                                                                        subsystem bottlenecks under large-batch inference [31],
+         IOD 0                     IOD 1                      IOD 2                 IOD 3               heterogeneous CPU–GPU data-movement overheads [40],
+        XCD 0                   XCD 2                        XCD 4                 XCD 6                compute–memory trade-offs across LLM kernels and model
+   38 CUs | 4 MB L2        38 CUs | 4 MB L2             38 CUs | 4 MB L2      38 CUs | 4 MB L2
+                                                                                                        families [41], and kernel-architecture co-design for sparse
+        XCD 1                   XCD 3                        XCD 5                 XCD 7                LLM inference [16]. Collectively, these works provide
+   38 CUs | 4 MB L2        38 CUs | 4 MB L2             38 CUs | 4 MB L2      38 CUs | 4 MB L2
+                                                                                                        valuable insights into system-level and kernel-level behavior
+   64MB Infinity Cache     64MB Infinity Cache          64MB Infinity Cache   64MB Infinity Cache
+                                                                                                        during LLM inference. However, they do not examine the
+                                                                                                        intra-package NUMA effects that emerge when workgroups
+   HBM3       HBM3          HBM3       HBM3             HBM3       HBM3       HBM3       HBM3
+   24 GB      24 GB         24 GB      24 GB            24 GB      24 GB      24 GB      24 GB
+
+
+                                           Infinity Fabric
+                                                                                                        from a single kernel are distributed across partitions of a
+   Intra-partition Communication                                                                        multi-chiplet GPU. Our work complements these efforts
+   Inter-partition Communication                                                                        by characterizing memory access behavior at workgroup
+                                                                                                        granularity and quantifying the impact of partition locality.
+                                                                                                        Inter-Thread-Block Locality and Co-Scheduling. Exploit-
+Figure 1: Multi-Partition Architecture of AMD Instinct
+MI300X.
+                                                                                                        ing data sharing across thread blocks to guide scheduling
+    When a workgroup scheduled on a CU accesses data                                                    has a long history on monolithic GPUs. Prior work con-
+that is mapped to the HBM of the same IOD, data access                                                  structs inter-CTA locality graphs to co-schedule thread
+overhead (green arrow of Figure 1) is minimal compared                                                  blocks with shared data footprints on the same SMs,
+to accessing data mapped to HBM of a remote IOD. Inter-                                                 improving cache locality and reducing redundant memory
+partition accesses (red arrow of Figure 1) must traverse the                                            traffic [21]. PAVER [39] extends this approach using compile-
+interconnect and thus exhibit substantially higher latency.                                             time PTX analysis and graph partitioning to maximize
+Therefore, the natural abstraction required for locality-                                               thread-block locality, while Huzaifa et al. [14] study inter-
+aware scheduling and data placement is the base die, which                                              kernel producer–consumer reuse across kernel boundaries.
+is the physical die whose compute dies share local HBM.                                                 However, they target monolithic GPUs, where suboptimal
+On the AMD Instinct MI300X, each IOD and two XCDs                                                       placement primarily increases cache misses. In contrast,
+constitute one base die. Each base die forms a single                                                   our work studies locality in multi-partition NUMA GPUs,
+partition, the scheduling and data-placement unit we use                                                where misplaced accesses incur expensive inter-partition
+throughout this paper, as the same abstraction applies to                                               communication.
+any multi-partition GPU in which a group of compute units
+shares a local memory domain.                                                                           3. Methodology
+The Abstraction Gap. Despite this physical NUMA struc-                                                     Our method starts from generating memory traces in
+ture, the GPU memory management unit (MMU) exposes                                                      the virtual address space from real GPU kernels. From
+
+
+                                                                                                    2
+these memory traces, we use our analysis logic to diagnose
+workgroup-level access patterns. We then quantify the
+performance impact of these patterns using cycle-level
+simulation, whose configuration we describe alongside the
+case-by-case results in Section 5.1.
+Why Workgroup-level? We conduct our analysis at the
+granularity of individual workgroups (equivalently, Thread-
+blocks in NVIDIA terminology) because the workgroup is
+the fundamental unit of scheduling across Compute Units
+(CUs) in the AMD GPU execution model. In a multi-partition
+GPU such as the AMD Instinct MI300X, the hardware                          Figure 2: Example of Omniprobe Memory Trace.
+scheduler distributes workgroups across XCDs, interleaving
+them across partitions at dispatch time. Consequently,
+the memory access footprint and sharing behavior of a                 3.1.2. Kernel and Workgroup Selection. From the fil-
+workgroup directly determines whether its accesses are                tered trace, we enumerate all unique kernel dispatches
+satisfied locally within the partition’s memory hierarchy             (identified by dispatch ID and kernel name) and allow the
+or must traverse the inter-partition interconnect to reach            user to select a target dispatch. Within that dispatch, we
+a remote HBM stack. Analyzing at a coarser granularity                enumerate all unique workgroup coordinates and extract
+(e.g., the full kernel grid) would obscure these per-partition        the trace subset belonging to a chosen reference WG for
+locality effects, while analyzing at a finer granularity (e.g.,       single-WG analysis.
+individual wavefronts or lanes) would not align with the
+scheduling boundary that governs data placement decisions.            3.1.3. Intra-Lane Stride Detection. Before per-entry
+Thus, characterizing which data each workgroup reads and              analysis, we characterize the intra-lane stride σlane , de-
+writes, how workgroups share data with one another, and               fined as the step size at which a single wavefront lane
+how their footprints relate spatially to partition boundaries         advances through memory across successive instructions,
+is an adequate level of abstraction for reasoning about               by collecting the first address per trace entry for a fixed
+NUMA effects in multi-partition GPU execution.                        wave, segmenting the sorted sequence into constant-stride
+                                                                      runs, and taking the dominant stride. This stride is then used
+Virtual Address to Physical Address Mapping. We                       to determine byte-range endpoints during chunk formation.
+use AMD Omniprobe [2] to collect kernel memory traces.
+Omniprobe trace collection operates in the virtual address            3.1.4. Per-Entry Multi-Stride Segmentation. Each trace
+space, as it instruments kernel execution at the application          entry contains a list of addresses, one per active lane in
+level where only virtual addresses are visible. A natural             a wavefront. We walk the consecutive deltas within that
+concern is whether virtual-address traces faithfully rep-             list and partition the sequence into stride-consistent sub-
+resent the partition-level locality effects that arise from           sequences. Specifically, the first non-zero delta initializes
+physical page placement. We argue that they do, as the                a base stride. Subsequent deltas that match the base stride
+structural properties we characterize, which workgroups               extend the current segment, while a mismatch closes the
+share data and how many bytes they share, are invariant               current segment and resets the base stride. Zero-delta
+under any virtual-to-physical address mapping. Whether                addresses (broadcast accesses, where multiple lanes target
+inter-WG overlap is zero, partial, or total is determined by          the same location) are recorded separately and counted as
+the kernel’s access pattern, not by where the runtime places          stride-zero events.
+pages. Our categorization (Section 4) is therefore grounded
+in virtual-address arithmetic without loss of generality.             3.1.5. Chunk Formation and Merging. Stride-consistent
+                                                                      segments are converted to byte intervals [s, e) where s =
+3.1. Memory Trace Analysis                                            min(sublist) and e = max(sublist) + σ . All intervals sharing
+                                                                      the same stride are then merged greedily. Two intervals
+   This section describes the memory trace analysis                   that are contiguous or within a configurable gap tolerance δ
+pipeline that extracts inter-workgroup sharing behavior               are collapsed into a single interval. The result is a compact
+from raw GPU execution traces.                                        set of merged memory chunks per stride per operation
+                                                                      type, representing the effective memory footprint of the
+3.1.1. Trace Ingestion and Address Filtering. The                     workgroup for that stride class.
+pipeline ingests GPU execution traces stored as JSON files.
+As shown in Figure 2, each trace entry carries the kernel             3.1.6. Inter-workgroup Reuse Analysis. Chunk deriva-
+name, dispatch ID, workgroup coordinates, wave number,                tion is executed independently for every WG in a kernel.
+operation type, and a list of per-lane memory addresses.              The resulting chunk sets are compared pairwise against a
+We filter out entries whose addresses fall outside the global         reference WG. For a reference WG R and another WG Q,
+memory range. All subsequent analysis operates exclusively            we compute the byte-level overlap between corresponding
+on the retained entries.                                              chunk sets:
+
+
+                                                                  3
+                                                                                                 primary source of cross-partition contention in LLM kernels.
+                                X X                                                              The clearest instance is the activation in a linear projection
+ reuseread (R, Q) =
+                                                                                         
+                                             max 0, min(re , qe ) − max(rs , qs )
+                                                                                                 where regardless of which output tile a WG is computing,
+                            r∈CRrd q∈CQ
+                                      rd
+                                                                                                 it must read across the full vector, meaning all WGs on all
+                                                                                                 partitions compete for the same underlying data.
+                                X     X
+reusewrite (R, Q) =
+                                                                                         
+                                              max 0, min(re , qe ) − max(rs , qs )
+                            r∈CRwr q∈CQ
+                                      wr
+                                                                                                 Partial Sharing Across WGs. A structurally intermediate
+                                                                                                 pattern in which workgroups form subgroups: workgroups
+where CW rd and C wr denote the read and write chunk sets
+                 W                                                                               within a subgroup share a slice of the operand, while
+of WG W, and (rs , re ) denotes the start and end of an                                          workgroups in different subgroups access disjoint slices.
+interval. Non-zero overlap quantifies shared data and is a                                       The byte-overlap measured between WGs is non-zero but
+direct proxy for potential NUMA contention when WGs                                              bounded to a strict fraction of the operand. This is the
+are placed on different partitions.                                                              most nuanced pattern from a placement perspective since
+                                                                                                 the relevant unit of co-location is the subgroup, not the
+4. Workload Categorization                                                                       individual workgroups and not the entire grid. Examples
+                                                                                                 include grouped-query attention (GQA), where multiple
+    We apply the memory trace analysis methodology of                                            query-head workgroups share the same K and V head, and
+Section 3 to classify the memory access behavior of LLM                                          mixture-of-experts (MOE), where multiple expert-specific
+kernels. We characterize the memory access behavior of                                           workgroups share the expert weight and activation vectors.
+LLM kernels by analyzing how workgroups within a single
+dispatch collectively access each operand data structure.                                        4.2. NUMA Sensitivity: Partition Locality
+4.1. Inter-WG Sharing Patterns                                                                       The categorization above describes how workgroups
+                                                                                                 interact with each operand, but does not directly quantify
+    We identify three distinct patterns by which workgroups
+                                                                                                 the resulting cross-partition traffic. Therefore, we introduce
+access a shared data structure. As shown in Figure 3, they
+                                                                                                 a theoretical per-operand metric that captures the fraction
+are WG-local, global shared, and partial sharing across WGs.
+                                                                                                 of memory accesses served by each partition’s local memory
+                                                                                                 under a given placement and scheduling policy.
+    WG-Private Access
+                                      Shared Access               Partial Sharing                    For an operand O accessed by the workgroups of a
+                                       Across WGs                  Across WGs                    kernel dispatch under placement policy π and workgroup
+    WGs               DS☨            WGs                         WGs                             scheduling policy σ , we define Partition Locality as
+           Accesses                         Accesses DS                Accesses
+                                                                                  DS
+                                                                                                                                             #local_accesses
+                                                                                                 Partition Locality(O, π , σ ) =
+                                                                                                                                   #local_accesses + #remote_accesses
+     Each WG accesses                   All WGs access            Subgroup of WGs                Decomposition. Partition Locality is determined by the
+                                                                  access a DS slice
+  independent data chunks
+   (e.g. KV access in MHA)
+                                     entire data structure
+                                                               (e.g. KV access in GQA)
+                                                                                                 composition of three independently controllable factors:
+                                    (e.g. activation vector)
+  ☨ DS denotes Data Structure
+                                                                                                     1)   Kernel access footprint. The per-operand virtual
+                                                                                                          address range each workgroup touches and the
+                                                                                                          degree of overlap across WGs. This is extracted by
+Figure 3: Categorization of WG-level Data Structure Access.
+                                                                                                          our trace analysis.
+WG-Private Access. Each workgroup reads or writes a                                                  2)   Page placement policy π . The mapping from
+disjoint region of the operand. There is zero measured                                                    virtual pages to physical memory across partitions.
+overlap between the chunk sets of any two WGs. The                                                        Under round-robin interleaving at page granular-
+operand is effectively partitioned across the WG grid, and                                                ity P across N stacks, a contiguous virtual range
+no inter-WG data sharing occurs within the kernel. This                                                   of size F ≫ P has approximately ⌈F/P⌉/N pages
+pattern is locality-friendly since if the runtime can co-                                                 on any given partition.
+locate a WG with the memory region it exclusively owns,                                              3)   WG scheduling policy σ . The mapping of work-
+all accesses will be partition-local with no cross-partition                                              group IDs to partitions. Under round-robin dispatch,
+replication. Examples include the output tile of a GEMM-                                                  workgroup w executes on partition w mod N.
+based projection kernel, where each WG is responsible for
+computing and writing a distinct output submatrix.                                               This decomposition separates the invariant kernel behavior
+                                                                                                 (factor 1) from the policy-controlled runtime decisions
+Global Shared Access. All workgroups in the dispatch
+                                                                                                 (factors 2 and 3), making the metric applicable across
+access the entire extent of the operand, where our analysis
+                                                                                                 placement strategies.
+reports large byte-overlap between every WG pair that
+matches the full size of the structure. The operand is                                           Baseline locality under default policies. Under round-
+broadcast across the WG grid, in that every partition that                                       robin page interleaving and round-robin WG scheduling,
+receives WGs must either cache a local copy or incur                                             as derived from AMD documents [1, 5] and employed in
+repeated remote fetches. We identify this pattern as the                                         our cycle-accurate simulator, any operand whose per-WG
+
+
+                                                                                             4
+footprint F is large relative to the page size P converges                      TABLE 1: Software Environment
+to a baseline locality of
+                                                                        Component               Version / Details
+                                             1
+              Partition Localitybaseline ≈     ,          (1)           GPU                     AMD Instinct MI300X
+                                            N                           ROCm                    7.1.0
+regardless of sharing category. On AMD Instinct MI300X                  Trace tool              Omniprobe [2]
+with N=4 partitions, this baseline is approximately 0.25. In            Serving engines         vLLM v0.0.19.2, SGLang v0.5.10
+other words, under naive policies even WG-local operands                Cycle-level simulator   MGPUSIM [34] (extended)
+suffer poor locality, because page interleaving spreads their
+footprint across all partitions indiscriminately.
+                                                                    incurred when participating workgroups are scheduled
+Achievable locality under optimized placement. What                 across partitions. Together, these measurements ground
+distinguishes the three sharing categories is not their base-       the taxonomy in hardware cost and allow us to evaluate
+line locality, but the ceiling reachable through placement          operators by their NUMA sensitivity.
+and scheduling optimization:
+                                                                         Each case study is chosen to stress a different point in
+   •   WG-Private. Each WG accesses a disjoint region               the sharing-complexity spectrum: weight projection and
+       of O. The runtime can pin each WG’s pages to its             MHA decode isolate the WG-private regime, GQA decode
+       local partition memory, achieving 100% locality with         introduces partial sharing within head groups, MLA decode
+       no data replication. This category offers the largest        adds cross-kernel producer-consumer dependencies, FA pre-
+       optimization headroom.                                       fill tests whether compute-boundness masks NUMA effects,
+   •   Global Sharing. All WGs access the full extent of O.         and MoE exposes dynamic, routing-dependent sharing.
+       Without replication, locality remains at 1/N under
+       any placement policy. Achieving locality 1.0 requires        5.1. Experimental Setup
+       N-way replication at a memory cost of N × |O|.                   We run target kernels on an AMD Instinct MI300X
+   •   Partial Sharing. A subgroup of G WGs shares a                under ROCm 7.1.0 for both memory trace collection and
+       slice of O. If all G WGs are co-scheduled on the             kernel object extraction. Table 1 lists the software stack.
+       same partition and the shared slice is pinned to that        For memory trace generation we use Omniprobe [2], an
+       partition’s local memory, locality approaches 1.0.           instrumentation tool for AMD Instinct GPUs that injects
+       Under default round-robin scheduling, the G WGs              compile-time code to stream per-wavefront memory access
+       spread across min(G, N) partitions, and locality             messages. Target GPU kernels are taken from vLLM and
+       degrades proportionally. This category benefits most         SGLang frameworks.
+       from partition-aware WG scheduling.                              For performance analysis we extend MGPUSIM [34], a
+Thus, each sharing category implies a characteristic (base-         cycle-level GPU simulator, using the multi-partition incorpo-
+line, ceiling) pair: the baseline is what the default runtime       ration methodology of NVGIM [29] and local/remote DRAM
+delivers (≈ 1/N in all cases), and the ceiling is what              access latency information from MCM-GPU [6] to model
+optimized placement and scheduling can achieve. The gap             inter-partition memory access overhead. We configure a
+between the two is the per-operand optimization headroom,           4-partition topology similar to AMD Instinct MI300X [4].
+and it is this gap that determines how much performance             The remaining simulation parameters are given in Table 2
+a NUMA-aware runtime can recover.                                   and are chosen to constitute a viable simulation setup.
+                                                                    Physical pages are distributed across partitions in round-
+Evaluation approach. In the next section, we report                 robin fashion at 4 KB granularity, and workgroups are
+Partition Locality per operand for each target kernel under         dispatched to partitions in round-robin order at single-
+round-robin WG scheduling and page-interleaved placement            workgroup granularity (WG i executes on partition i mod 4),
+at single-page granularity, matching the configuration of           matching the default policies documented by AMD [1, 5].
+our cycle-accurate simulator (Section 5.1). The per-operand             To isolate the performance cost of inter-partition data
+locality breakdown identifies which operand drives cross-           movement, we compare each kernel under two simulator
+partition traffic (the structural cause), while the simulator       configurations. The default configuration uses the crossbar
+quantifies the latency overhead (the performance cost).             interconnect described in Table 2. The ideal configuration
+                                                                    replaces the inter-partition interconnect with a zero-latency
+5. Case-by-Case Analyses                                            direct connection. Every inter-partition memory request
+                                                                    completes in a single simulation cycle with no queuing,
+    Having established the taxonomy of Section 4, we now
+                                                                    serialization, or bandwidth limitation, so that all accesses
+apply it across the target LLM operators. For each operator,
+                                                                    are served as if data were always partition-local.
+we combine two complementary sources of evidence: mem-
+ory trace analysis (Section 3), which identifies the sharing
+pattern and byte-level overlap of each operand from real
+                                                                    5.2. Weight Projection
+kernel executions on the AMD Instinct MI300X, and cycle-               We analyze up-projection of Llama-2-7B [38] with an
+level simulation, which quantifies the latency overhead             FP16 11008 × 4096 weight matrix in batch size 4. We use the
+
+
+                                                                5
+TritonBLAS [35] backend, a Triton-based GEMM framework                         In Figure 5, we validate this across varying batch
+that analytically selects kernel configurations based on GPU               sizes. The speedup remains within 1.64–1.77× across all
+cache hierarchy and memory topology via Origami [3], an                    configurations, confirming that the NUMA sensitivity of
+AMD-developed model that predicts optimal tile sizes and                   weight projection is governed by the batch-invariant weight
+grid strategies without autotuning.                                        matrix rather than the scaling activation operand.
+Trace observations. This kernel launches with a grid of                    5.3. Attention
+43 × 1 × 1 workgroups. Each WG reads a disjoint 2 MB
+slice of the weight matrix in a WG-local pattern. The input                    We analyze three attention variants that differ in KV
+activation tensor (32 KB across all four batch entries) is                 head structure and caching behavior: multi-head attention
+read in its entirety by every WG, constituting global shared               (MHA), which maintains separate KV heads per query head;
+access. Each WG writes an independent 8 KB output slice,                   grouped-query attention (GQA) [22], which shares each KV
+again in a WG-local pattern.                                               head across a group of query heads; and multi-head latent
+                                                                           attention (MLA) [12], which compresses the KV cache into
+Partition Locality analysis. The weight matrix dominates                   a low-dimensional latent space. All implementations use
+the memory footprint at 2 MB per WG, totaling 43 × 2 MB =                  FlashAttention-based kernels [10].
+86 MB across the full grid. Under default round-robin page
+interleaving at 4 KB granularity, each WG’s 2 MB weight                    5.3.1. Multi-Head Attention Decode. For decode, we
+slice spans 512 pages distributed across all N=4 partitions,               analyze the operation at batch size B=4 with KV cache of
+yielding a baseline locality of 1/N = 0.25. Because weight                 1024 tokens previously generated from prefill.
+access is WG-private, the achievable ceiling is 1.0 via per-               Trace observations. This kernel launches with a grid of
+WG page pinning with no data replication.                                  1 × 32 × 4 workgroups, where grid Y dimension parallelizes
+    The input activation tensor (32 KB) is globally shared                 heads and grid Z dimension parallelizes batch inputs. The
+but spans only 8 pages. Achieving locality 1.0 requires N-                 per-token access granularity remains 256 B, determined by
+way replication at a cost of 4 × 32 KB = 128 KB, which is                  the per-head dimension slicing (dhead = 128 elements in
+negligible. Output tiles (8 KB per WG) are WG-private and                  FP16). Query vector, key and value caches are accessed in
+contribute minimally to cross-partition traffic.                           a WG-private pattern where each workgroup reads disjoint
+                                                                           256 B slices of Q, K, and V with zero overlap as each WG
+Performance impact. Decode-phase weight projection                         handles a distinct (head, batch) pair and reads only the KV
+is a skinny matrix-matrix product (11008 × 4096 × 4),                      cache entries of its assigned sequence.
+placing it squarely in the memory-bound regime where
+bandwidth utilization governs execution time. Under default                Partition Locality analysis. With all operands in the
+placement, approximately 3/4 of the 2 MB per-WG weight                     WG-private category, the achievable locality ceiling is 1.0
+reads are served from remote partition memory, and the                     where each WG’s footprint can in principle be pinned to
+resulting inter-partition traffic directly translates to queuing           its executing partition’s local memory. However, under the
+delays and interconnect contention. Cycle-level simulation                 default round-robin page-interleaved placement, the per-
+comparing default round-robin placement against zero                       WG KV footprint of 1024 × 256 B = 256 KB per operand is
+inter-partition overhead shows a 1.72× latency difference                  still distributed across all N=4 partitions, yielding a baseline
+(Figure 4). Because all operands are either WG-private                     locality of ≈ 1/N = 0.25.
+or negligibly small and globally shared, the optimization                  Performance impact. Cycle-level simulation shows a
+requires only per-WG page pinning with no WG co-                           1.64× latency difference between default placement and
+scheduling, making weight projection the most amenable                     ideal configurations. Decode performs a single matrix-vector
+operator to static, partition-aware data placement among                   product per head rather than the matrix-matrix products
+those we study.
+
+                                                                                                                              Round-Robin Placement (Baseline)
+                                                                                                 2                                 1.79
+
+
+
+
+                                                                           Normalized Speedup
+                                                                                                            1.72
+ TABLE 2: Simulated 4-Partition GPU Configuration                                                                      1.64
+                                                                                                1.6                                           1.45
+                                                                                                                                                                                 1.32
+                                                                                                1.2     1          1            1           1          1 1.09     1 1.05     1
+   Parameter                Value                                                               0.8
+   Partitions (base dies)   4                                                                   0.4
+   CUs / partition          32 (8 SAs × 4 CUs)                                                   0
+   Total CUs                128                                                                        Weight     MHA           GQA        MLA         FA          MoE        MoE
+   Core frequency           2100 MHz                                                                  Projection decode        decode     decode      prefill    decode      decode
+   L1 cache                 32 KB L1V/CU, 16 KB L1S/4CUs                                                                                                         (shared    (disjoint
+   L2 cache / partition     4 MB                                                                                                                                 routing)   routing)
+   L2 latency               14-cycle bank + 2-cycle directory [29]
+   DRAM / partition         2 GB, 8 banks
+   DRAM latency             95-cycle row-miss [6]                          Figure 4: Achievable kernel speedup when inter-partition
+   Interconnect             Crossbar, 32-cycle one-way, 768 GB/s [6]       data transfer overhead is eliminated, normalized to default
+   Page placement           4 KB round-robin [1]                           round-robin placement. Higher bars indicate greater NUMA
+   WG scheduling            Round-robin, per-WG granularity [5]            sensitivity and larger optimization headroom.
+
+
+
+                                                                       6
+                       2                                                 Performance impact. Cycle-level simulation shows a
+                                                                         1.79× latency difference between default placement and
+
+
+ Normalized Speedup
+                      1.9
+                      1.8   1.77
+                                   1.72
+                                                                         ideal configurations, compared to 1.64× for MHA decode.
+                                                       1.71
+                      1.7                    1.64
+                                                              1.68       This higher overhead arises because GQA’s grouped KV
+                      1.6                                                heads are accessed by multiple query-head workgroups
+                      1.5                                                simultaneously. With four query-heads sharing each KV
+                      1.4
+                                                                         head, WGs dispatched to different chiplets issue concurrent
+                             1      4         8        16     32         requests to the same remote cache lines, increasing inter-
+                                          Batch Size                     chiplet traffic by 23.7% despite a 4× reduction in unique
+                                                                         KV data, and raising average vector memory stall cycles
+Figure 5: NUMA sensitivity of weight projection across                   per instruction from 1.96 to 2.44 compared to MHA.
+batch sizes. The dominant operand (2 MB WG-private weight
+matrix) is batch-invariant. The globally shared activation
+grows from 8 KB (B=1) to 256 KB (B=32) but remains                       5.3.3. Multi-head Latent Attention Decode. MLA [12]
+negligible relative to the weight footprint.                             compresses the KV cache by storing a low-dimensional
+                                                                         latent vector per token, reducing the per-token footprint
+                                                                         from O(nheads · dhead ) to O(dlatent ) at the cost of additional
+of prefill, shifting the bottleneck from compute to memory               up-projection matrix multiplications during decode to recon-
+bandwidth. Under memory-bound regime, the 3/4 fraction                   struct K and V. We preserve the core MLA dimensions, 512-
+of remote partition memory accesses directly translates                  dimensional content, 64-dimensional RoPE, 576-dimensional
+to execution time penalty. Because all operands are WG-                  keys, 512-dimensional values, and 128 query heads with
+private, optimization requires pinning each WG’s KV cache                sequence length of 1024 and batch size of 4.
+pages and query to the local memory of the partition                         MLA decode differs from GQA and MHA in the compact-
+that will execute that WG. Similar to weight projection,                 ness of the KV cache reads. Rather than reading per-head
+MHA decode is an amenable target for simple per-WG data                  key and value vectors, each token contributes a single
+placement policies.                                                      latent vector for K and a 512-dimensional latent vector
+                                                                         for V, shared across all query heads. In our kernel, weight
+5.3.2. Group Query Attention Decode. GQA amortizes                       absorption is performed outside the attention kernel. Query
+KV cache cost by sharing each KV head across a group                     projection pre-absorbs the up-projection weight matrix,
+of G query heads. We analyze GQA decode of Llama-3-                      so the MLA kernel reads only these latent vectors. The
+8B [22] with HQ =32 query heads and HKV =8 KV heads                      extreme 128:1 sharing ratio (all 128 Q-heads attending
+(G=4), sequence length L=1024, head dimension dhead =128,                to one KV head) means every workgroup processing a
+and batch size B=4.                                                      different query head reads the identical KV sequence from
+                                                                         cache, maximizing cache reuse but concentrating memory
+Trace observations. GQA kernel has the same grid config-
+                                                                         traffic on a narrow per-token footprint. MLA decode of
+uration as MHA, with a grid of 1 × 32 × 4. The per-token
+                                                                         vLLM is a two-stage kernel pipeline. Stage 1 computes tiled
+access granularity remains 256 B (dhead × 2 B), consistent
+                                                                         attention over KV sequence splits, and Stage 2 reduces the
+with MHA. Query vector is read in WG-private pattern,
+                                                                         partial outputs via log-sum-exp (LSE) trick analogous to
+identical to MHA decode. On the other hand, Key and
+                                                                         the FlashDecoding formulation [11].
+value caches are accessed in partial sharing pattern, per
+KV-head group. Each KV head is shared by G=4 query-                      Trace observations: Stage 1. This kernel launches with
+head WGs. These four WGs read the same KV cache slice                    a 4 × 8 × 4 grid (batch × query-head groups × sequence
+of L × dhead × 2 B = 256 KB per operand, while WGs in                    splits), where each WG operates on 16 query heads. Each
+different groups access disjoint KV slices. This contrasts               workgroup reads 256 tokens worth of latent-dimension
+with MHA decode, where KV access is fully WG-private.                    context, with each token occupying a 1024 B block (dlatent ×
+GQA introduces inter-WG sharing within each group of four,               2 B), yielding a per-WG K content read footprint of 256 ×
+shifting KV from the private category to partial sharing.                1024 B = 256 KB. An additional 32 KB of RoPE-dimension
+                                                                         key is read per WG (256 × 64 × 2 B). Value reads match the
+Partition Locality analysis. The total KV footprint is
+                                                                         content dimension, contributing another 256 KB (256×512×
+HKV × 256 KB × 2 = 4 MB (K and V combined), a 4×
+                                                                         2 B), for a total per-WG KV read footprint of 544 KB. Both
+reduction from MHA’s HQ × 256 KB × 2 = 16 MB. Under
+                                                                         KV and query operands exhibit partial sharing: KV blocks
+default round-robin page interleaving, baseline KV locality
+                                                                         are shared across WGs along grid axis Y, and query slices are
+remains ≈ 1/N = 0.25 per access, the same as MHA. How-
+                                                                         shared along grid axis Z. Stage 1 writes intermediate results
+ever, the achievable ceiling is no longer 1.0 through simple
+                                                                         in 2052 B granularity per block, a contiguous concatenation
+per-WG pinning, because KV data is shared across G=4 WGs.
+                                                                         of 512 attention output elements and 1 log-sum-exp element,
+Reaching locality 1.0 for KV requires co-scheduling each
+                                                                         all in float32 precision (512 × 4 + 1 × 4 = 2052 B). Each WG
+group of 4 WGs onto the same partition and pinning the
+                                                                         writes 16 such blocks.
+shared KV slice to that partition’s local memory. The query
+operand is accessed in WG-private pattern with achievable                Trace observations: Stage 2. This kernel launches with a
+ceiling of 1.0 via per-WG pinning.                                       grid of 4 × 128 × 1 workgroups, where grid X dimension
+
+
+                                                                     7
+parallelizes batch inputs and grid Y dimension parallelizes                              2
+reduction. Each Stage 2 workgroup reads four contigu-                                                                         1.86
+
+
+
+
+                                                                   Normalized Speedup
+                                                                                        1.9          1.80        1.79                      1.78
+ous blocks of the (output + LSE) intermediate, totaling                                 1.8   1.75                            1.72
+                                                                                                                 1.64
+4 × 2052 B = 8208 B per WG in WG-private pattern. Each                                  1.7
+                                                                                              1.74
+                                                                                                     1.63
+                                                                                                                              1.56         1.70
+                                                                                        1.6
+workgroup writes 1024 B of attention output and a 4 B LSE                               1.5                      1.45
+scalar, for a total per-WG write footprint of 1028 B in a                               1.4   1.30
+                                                                                                     1.34                                  1.46
+WG-private pattern.                                                                     1.3
+                                                                                                                MHA decode   GQA decode   MLA decode
+                                                                                        1.2
+                                                                                              256    512        1024          2048         4096
+Partition Locality analysis. Stage 1’s sharing structure                                               Sequence Length (Tokens)
+differs from MHA and GQA. Latent KV (per-WG footprint
+of 544 KB) is shared across all WGs across grid Y, forming        Figure 6: NUMA sensitivity of attention decode variants
+subgroups whose size depends on the grid Y dimension.             across sequence lengths at batch size B=4. The sharing
+Under default round-robin page interleaving, baseline lo-         category of each operand is stable across all lengths , while
+cality is ≈ 1/N = 0.25. The achievable ceiling requires           the overhead magnitude grows with per-WG KV footprint.
+co-scheduling each Y-group onto the same partition and
+pinning the corresponding latent slice locally. Query is
+partial shared across grid Z, forming a second, orthogonal        5.3.4. Flash Attention Prefill. We profile MHA FlashAt-
+partial sharing group. Stage 1 intermediate output is a WG-       tention prefill at single batch, sequence of length L=1024,
+private write where each WG writes its own 16 blocks of           with H=32 heads and hidden dimension dmodel =4096.
+2052 B with no inter-WG overlap.                                  Trace observations. This kernel launches with a 8 × 32 × 1
+                                                                  grid, where grid X dimension parallelizes query heads
+A Case for Inter-kernel Data Reuse. The two-stage                 and grid Y dimension splits the sequence length. Each
+formulation reveals an important case of inter-kernel data        head operates on a per-head dimension of dhead = 128
+sharing. Stage 1 writes intermediate operands in a WG-            elements in FP16, yielding a per-token access granularity
+private pattern, and Stage 2 reads these operands in the          of 128 × 2 B = 256 B for each of the query, key, and
+same WG-private category. However, each Stage 1 WG                value operands. Each workgroup reads its own query
+writes 16 intermediate blocks, while each Stage 2 WG reads        tile, consisting of one or more contiguous 256 B blocks
+four contiguous blocks, each produced by different Stage 1        corresponding to its assigned output rows. Key and Value
+WGs. This creates a producer-consumer dependency across           activations exhibit partial sharing. All workgroups assigned
+kernel boundaries where a single Stage 2 consumer depends         to the same attention head read the entire key and value
+on four distinct Stage 1 producers. Since the intermediate        sequences for that head. Each WG iterates over all L tokens
+buffer is small enough to reside in L2 cache, this is a           during the tiled score computation and value aggregation.
+case where partition-aware WG scheduling can exploit L2           Partition Locality analysis. While the per-token access
+reuse across kernel boundaries, provided the four Stage           granularity is 256 B, the relevant quantity for Partition
+1 producers and their corresponding Stage 2 consumer              Locality is the aggregate per-head footprint, the total KV
+are co-scheduled on the same partition. This demonstrates         data that a head’s WG subgroup collectively touches. For
+that NUMA-aware scheduling must consider not only intra-          sequence length L=1024, this is 256 KB per operand (K
+kernel sharing but also cross-kernel relationships.               or V), totaling 512 KB of shared KV data per head. At
+                                                                  P=4 KB interleaving, the 256 KB per-operand footprint spans
+Performance impact. Cycle-level simulation shows a                ∼64 pages distributed round-robin across N=4 partitions,
+1.45× latency difference between default placement and            and baseline locality converges to ≈ 1/N = 0.25. As query
+ideal configurations. This is lower than both MHA de-             access is WG-private, the achievable ceiling under optimized
+code (1.64×) and GQA decode (1.79×), because the per-             placement is 1.0 with no replication cost.
+token KV cache footprint is substantially smaller than
+                                                                  Performance impact. While the partial sharing structure
+the nheads × dhead × 2 B of MHA or GQA, reducing total
+                                                                  of KV within a head makes head-to-partition affinity the
+cross-partition traffic. However the scheduling complexity
+                                                                  primary optimization direction, co-scheduling all WGs of
+is higher. Optimizing MLA locality demands coordinating
+                                                                  the same attention head onto a single partition, and pinning
+both intra-kernel group affinity across two grid axes and
+                                                                  that head’s KV activations to the same partition’s local
+inter-kernel producer-consumer co-location, whereas MHA
+                                                                  memory to raise KV locality from the baseline toward 1.0,
+requires only per-WG pinning.
+                                                                  cycle-level simulation proves this unnecessary.
+    In Figure 6, we validate the NUMA sensitivity of all              Cycle-level simulation comparing default round-robin
+three decode variants across varying sequence lengths at          placement against the ideal configuration shows only
+B=4. GQA decode consistently exhibits the highest overhead        a 1.09× latency difference. This is consistent with the
+(1.75–1.86×) due to contention amplification from partial         compute-bound nature of FlashAttention prefill. The tiled
+KV sharing, followed by MHA (1.56–1.74×) and MLA                  matrix multiplications in the score computation and value
+(1.30–1.72×), confirming that the sharing category and            aggregation dominate execution time, and the memory
+NUMA sensitivity are preserved across sequence lengths.           subsystem (including remote partition memory accesses)
+
+
+                                                              8
+is not on the critical path. Although KV locality is poor            unique weight footprint grows to 896 MB with zero cross-
+under default placement, the arithmetic intensity of prefill         WG reuse, pressuring the cache hierarchy and compounding
+masks the NUMA penalty. This stands in contrast to the               the interconnect overhead under default page interleaving.
+decode-phase attention kernels, where memory-boundness                   Critically, token routing dynamically determines both
+exposes the same locality deficiency as a significant cost.          the number of active WGs and the total expert weight
+                                                                     footprint. Without adequate co-placement of WGs and their
+5.3.5. Mixture-of-Experts. We evaluate the fused MoE                 corresponding data, this variability leads to repeated cross-
+kernel from vLLM using DeepSeek-V3 671B dimensions:                  partition reads of both expert weights and activations.
+hidden dimension 7168, expert dimension 2048, 256 total
+experts with top-K=8 routing. Considering a single-GPU               Performance impact. Cycle-level simulation confirms this
+scenario under expert parallelism, we use 32 experts with            sensitivity. The latency gap between default and ideal
+8 activated, with batch size 4. The kernel implements                configurations is 1.05× under shared routing but 1.32×
+a batched GEMM across all active experts in a single                 under disjoint routing, reflecting the larger unique weight
+dispatch. A pre-processing step sorts tokens by their routed         footprint and absence of cross-WG reuse.
+expert and pads to BLOCK_SIZE_M=64 boundaries, producing                 Closing this gap requires a two-tier placement strategy.
+a contiguous token index array and a per-block expert                A static tier pins each expert’s weight tiles and its corre-
+assignment map. Each WG is assigned a (pid_m, pid_n)                 sponding WGs to the same partition. A dynamic tier places
+tile: pid_m determines the expert and token block, pid_n             token activation pages on the partitions whose experts were
+determines the output feature slice. This mapping is central         selected by the router, which is a decision that changes
+to the sharing analysis as it defines which WGs read                 every batch. Neither tier alone suffices as pinning weights
+overlapping activation rows.                                         without co-locating activations still incurs remote activation
+                                                                     reads, while co-locating activations without pinning weights
+Trace observations. Each WG reads three operand classes.             leaves the dominant operand scattered across partitions.
+Routing metadata is globally shared, while input activations
+are partially shared. Each token is routed to K=8 experts,           5.4. Discussion
+each with 32 output-tiling WGs, so 8 × 32 = 256 WGs read
+the same activation rows. In the decode setting with four                Table 3 consolidates the sharing patterns, per-
+real tokens per expert block, the actual activation access           workgroup footprints, achievable speedups, and required
+per WG is 4 × 7168 × 2 B = 56 KB. Expert weights (64 ×               placement optimizations identified across the analyzed
+7168 × 2 B = 896 KB per WG) are WG-private. Each WG                  LLM kernels. Throughout different case studies on LLM
+reads a distinct BLOCK_SIZE_N -wide strip of its expert’s            kernels on multi-partition GPU, we identified memory trace-
+weight matrix, with no overlap across output tiles. Output           based WG-level data access patterns and derived achievable
+tiles (8 KB per WG) are WG-private.                                  Partition Locality under optimal workgroup/data placement.
+                                                                     With a cycle-level simulator, we derived the achievable
+Partition Locality analysis. The dominant cross-partition            kernel speedup by optimizing inter-partition data access.
+traffic sources are expert weights (896 KB per WG, WG-                   Returning to our motivating question, the cost of NUMA
+private) and input activations (56 KB per WG at B=4, partial         in LLM serving kernels ranges from negligible (1.09× for
+sharing with group size K=8). Routing metadata (∼256 B)              compute-bound FA prefill) to substantial (1.79× for GQA
+and output tiles (8 KB) are too small to contribute mean-            decode), and the required mitigation ranges from simple
+ingfully. Under default page interleaving, both dominant             per-WG page pinning (weight projection, MHA decode)
+operands converge to baseline locality ≈ 1/N, but they               to subgroup-aware co-scheduling with dynamic, per-batch
+require different optimizations. Weight locality can be raised       placement (MoE, MLA). Crucially, no single placement
+to 1.0 via per-WG page pinning, whereas activation locality          policy suffices across all operators. The sharing category
+requires co-scheduling the K=8 expert WGs that share token           of the dominant operand determines both the severity of
+rows onto the same partition. Expert weights contribute              the penalty and the complexity of the solution. However,
+a fixed 896 KB per WG regardless of batch size, while                achieving this optimal placement requires significant sup-
+activation footprint scales linearly with the number of              port from the underlying GPU architecture.
+routed tokens per expert block, making activation placement
+equally critical at larger batch sizes.                              5.4.1. GPU Architecture Implications.
+Routing-dependent sharing and placement sensitivity.                 Data Interleaving Granularity. Our case studies show
+Because the kernel dispatches all active experts in a single         that the per-WG operand slices vary widely in size across
+grid, the token-to-expert routing outcome determines both            kernels from 8 KB output tiles to 2 MB weight slices in
+the total unique weight footprint and the degree of cross-           projection, and from 256 B query vectors to 544 KB latent
+WG reuse. We evaluate two extremes. Under shared routing,            KV blocks in MLA decode. Under GPU’s fixed 4 KB page-size
+all four tokens activate experts 0–7 and thus the unique             interleaving, this variation complicates correct chiplet-local
+weight working set is 8 × 2048 × 7168 × 2 B = 224 MB,                placement of data structure slices for each WG.
+and each expert’s WGs read all four tokens. Under disjoint               CLAP [26] samples a subset of pages at runtime to
+routing, each token activates eight entirely different experts       profile each data structure’s partition-locality degree, then
+(4 × 8 = 32), so every expert handles a single token. The            maps page groups contiguously into the physical frames
+
+
+                                                                 9
+ TABLE 3: Per-operand sharing patterns, footprints, and optimization strategies across LLM kernels. Speedup
+indicates the latency ratio between ideal (zero inter-partition overhead) and default round-robin placement
+  at B=4, L=1024 unless noted. Negligible operands (output tiles ≤8 KB, routing metadata ∼256 B) are omitted.
+
+         Kernel       Operand             Sharing        Per-WG          Subgroup        Speedup       Required Optimization
+                                          Pattern       Footprint          Size
+         Weight       Weight matrix        Private         2 MB                 —                      Per-WG page pinning
+                                                                                           1.72×
+        Projection    Activation           Global          32 KB            All WGs                    N-way replication (128 KB)
+          MHA         Query                Private         256 B               —                       Per-WG page pinning
+                                                                                           1.64×
+         Decode       KV cache             Private        256 KB               —                       Per-WG page pinning
+          GQA         Query                Private         256 B               —                       Per-WG page pinning
+                                                                                           1.79×
+         Decode       KV cache             Partial        256 KB              G=4                      Co-schedule G WGs + pin
+                      Latent KV            Partial        544 KB             |Y |=8                    Co-schedule Y-group + pin
+          MLA
+                      Query                Partial         256 B             |Z |=4        1.45×       Co-schedule Z-group
+         Decode
+                      Intermediate         Private         32 KB               —                       Inter-kernel co-location†
+           FA         Query                Private      256 B/tile             —                       Per-WG page pinning
+                                                                                           1.09×
+          Prefill     KV                   Partial     256 KB/head          Per head                   Head-to-partition affinity
+          MoE         Expert weights       Private        896 KB               —          1.05×S       Static per-WG pinning
+         Decode       Activation           Partial        56 KB§              K=8         1.32×D       Dynamic per-batch co-schedule
+              † Cross-kernel producer–consumer locality between Stage 1 and Stage 2 enables L2 reuse under partition co-location.
+                      S Shared routing (all tokens → same 8 experts). D Disjoint routing (each token → different 8 experts).
+                                   § At B=4 (4 real tokens per expert block); scales linearly with batch size.
+
+
+
+of the predicted home partition. The resulting virtual-to-                   driven by a real-time hardware monitor to prevent L2 TLB
+physical contiguity allows these groups to be covered by a                   contention hotspots. While MGvm addresses WG-private
+single merged TLB entry, delivering large-page TLB reach                     patterns effectively, the dynamic per-batch placement re-
+without the coarse-grained misplacement that large pages                     quired by MoE’s routing-dependent sharing (Section 5.3.5)
+impose in NUMA settings. However, CLAP assumes round-                        remains outside its static analysis scope.
+robin WG scheduling whereas our partial-sharing results
+(GQA, MoE) show that data placement alone is insufficient                    5.4.2. Kernel Programming Implications. The architec-
+without coordinated WG co-scheduling.                                        tural solutions discussed above operate below the program-
+                                                                             ming model. Page placement policies and WG scheduling
+WG Scheduling Granularity. For WG-private operands,                          decisions are made by the MMU and hardware dispatcher,
+it is crucial to map each WG–data structure slice pair                       neither of which is exposed to kernel code. From a kernel
+to the same partition. For partially shared operands, the                    developer’s perspective, the physical placement of data
+relevant co-location unit is the WG subgroup. In GQA                         across partition memory is entirely invisible. There is no
+decode, the G=4 query-head WGs sharing a KV head                             programmatic mechanism to pin an operand to a specific
+must be co-scheduled. In MoE, expert-specific WGs sharing                    partition’s memory. What kernel developers can control is
+routed activations must land together. These complex WG                      the mapping of workgroups to compute resources, which in
+subgroup–data structure slice dependencies call for explicit,                turn determines which WGs share an on-die L2 cache. This
+fine-grained placement of WGs across partitions, beyond                      makes WG scheduling order the primary lever available at
+default round-robin dispatch.                                                the kernel programming level for improving data locality
+    LADM (Locality-Aware Data Management) [18] intro-                        on multi-partition GPUs.
+duces a compiler-assisted static index analysis that classi-                     For example, Choudhary et al. [9] demonstrate that by
+fies GPU kernel access patterns into three categories, no                    swizzling the workgroups in head-first mapping, they can
+datablock-locality, row/column locality, and intra-thread                    localize workgroups of a head that share K and V tensors
+locality, and uses this to have GPU driver proactively co-                   to the same XCD, confining shared data to a single per-die
+place threadblocks (or workgroups) and their data onto                       L2 cache and achieving up to 50% throughput improvement
+the same partition before kernel execution, avoiding the                     over conventional scheduling with L2 hit rates of 80–97%.
+latency penalties of reactive first-touch demand paging.                         AMD’s CPX (Core Partitioned X-celerator) mode [5]
+MGvm (MCM-aware GPU virtual memory) [29] builds on                           offers a more direct alternative. Combined with NPS4
+LADM’s static analysis for workgroup scheduling and data                     memory partitioning, CPX exposes each XCD as a separate
+placement, and additionally extends it to the virtual memory                 logical GPU with its own local memory partition, giving
+layer. It coordinates TLB home-slice assignment with PTE                     kernel developers explicit control over both compute and
+placement to keep address translation local, accompanied by                  data placement. This sidesteps the abstraction gap entirely,
+a 2MB–4KB interleaving granularity switching mechanism                       but at the cost of the unified address space. Each partition
+
+
+                                                                       10
+sees only a fraction of total memory, and cross-partition                           [11] T. Dao, D. Haziza, F. Massa, and G. Sizov, “Flash-decoding for long-
+communication requires explicit multi-GPU coordination.                                  context inference,” https://pytorch.org/blog/flash-decoding/, 2023,
+                                                                                         describes a two-phase attention kernel with parallel per-split com-
+                                                                                         putation followed by a reduction over splits.
+6. Conclusions                                                                      [12] DeepSeek-AI, “DeepSeek-V2: A strong, economical, and efficient
+    We characterize memory access patterns of performance-                               mixture-of-experts language model,” arXiv preprint arXiv:2405.04434,
+critical LLM kernels on multi-partition NUMA GPUs, clas-                                 2024.
+sifying them by inter-workgroup sharing pattern (global,                            [13] Y. Feng, S. Na, H. Kim, and H. Jeon, “Barre Chord: Efficient Virtual
+partial, private). Our trace-driven analysis and cycle-level                             Memory Translation for Multi-Chip-Module GPUs,” in 2024 ACM/IEEE
+                                                                                         51st Annual International Symposium on Computer Architecture (ISCA).
+simulation reveal that state-of-the-art LLM serving kernels                              Buenos Aires, Argentina: IEEE, Jun. 2024, pp. 834–847.
+have significant opportunities for speedup through careful
+                                                                                    [14] M. Huzaifa, J. Alsop, A. Mahmoud, G. Salvador, M. D. Sinclair, and
+placement of workgroups and data structure slices across                                 S. V. Adve, “Inter-kernel reuse-aware thread block scheduling,” ACM
+partitions, and that current runtimes cannot fully exploit                               Transactions on Architecture and Code Optimization (TACO), vol. 17,
+these opportunities. These findings underscore the need for                              no. 3, pp. 1–27, 2020.
+placement-aware WG scheduling, finer data interleaving                              [15] A. Jarmusch and S. Chandrasekaran, “Microbenchmarking
+granularity, and runtime support for partition locality to                               nvidia’s blackwell architecture: An in-depth architectural
+fully realize the memory capacity benefits of multi-partition                            analysis,” arXiv preprint arXiv:2512.02189, 2025. [Online]. Available:
+                                                                                         https://arxiv.org/abs/2512.02189
+GPU architectures.
+                                                                                    [16] D. Joo, H. Hosseini, R. Hadidi, and B. Asgari, “Coruscant: Co-
+                                                                                         designing GPU kernel and sparse tensor core to advocate unstruc-
+References                                                                               tured sparsity in efficient LLM inference,” in Proceedings of the 58th
+[1]   Advanced Micro Devices, Inc., “AMD CDNA 3 Architecture:                            IEEE/ACM International Symposium on Microarchitecture (MICRO),
+      Powering the Next Generation of AI and HPC Accelerators,” AMD,                     2025, pp. 232–245.
+      Tech. Rep., 2023, documents 4 KiB page-granularity interleaving               [17] A. Kamath, J. Ferret, S. Pathak, N. Vieillard, R. Merhej, S. Perrin,
+      across HBM stacks: “switch stack every 4KiB through physical                       T. Matejovicova, A. Ramé, M. Rivière, L. Rouillard, T. Mesnard,
+      memory space” (partitioning diagram, p. 13). [Online]. Avail-                      G. Cideron, J.-b. Grill, S. Ramos, E. Yvinec, M. Casbon, E. Pot,
+      able: https://www.amd.com/content/dam/amd/en/documents/instinct-                   I. Penchev, and G. Liu, “Gemma 3 technical report,” arXiv preprint
+      tech-docs/white-papers/amd-cdna-3-white-paper.pdf                                  arXiv:2503.19786, 2025.
+[2]   ——, “Omniprobe,” github.com/AMDResearch/omniprobe, 2025,                      [18] M. Khairy, V. Nikiforov, D. Nellans, and T. G. Rogers, “Locality-Centric
+      gitHub repository.                                                                 Data and Threadblock Management for Massive GPUs,” in 2020
+[3]   ——, “Using Origami and Stream-K with hipBLASLt,”                                   53rd Annual IEEE/ACM International Symposium on Microarchitecture
+      ROCm Documentation, hipBLASLt, 2025, describes the                                 (MICRO). Athens, Greece: IEEE, Oct. 2020, pp. 1022–1036. [Online].
+      Origami with Stream-K kernel selection strategy for                                Available: https://ieeexplore.ieee.org/document/9251964/
+      GEMM on AMD Instinct accelerators. [Online]. Avail-                           [19] H. Kim, R. Hadidi, L. Nai, H. Kim, N. Jayasena, Y. Eckert, O. Kayiran,
+      able: https://rocm.docs.amd.com/projects/hipBLASLt/en/develop/how-                 and G. Loh, “CODA: Enabling Co-location of Computation and Data
+      to/how-to-use-streamk.html                                                         for Multiple GPU Systems,” ACM Transactions on Architecture and
+[4]   C. Ambati and T. Diep, “AMD MI300X GPU Performance                                 Code Optimization, vol. 15, no. 3, pp. 1–23, Sep. 2018.
+      Analysis,” arXiv preprint arXiv:2510.27583, 2025. [Online]. Available:        [20] W. Kwon, Z. Li, S. Zhuang, Y. Sheng, L. Zheng, C. H. Yu, J. E. Gonzalez,
+      https://arxiv.org/abs/2510.27583                                                   H. Zhang, and I. Stoica, “Efficient memory management for large
+[5]   AMD ROCm Software Team. (2024) AMD Instinct MI300X                                 language model serving with PagedAttention,” in Proceedings of the
+      GPU Partitioning Overview. SPX mode: “Workgroups are                               29th Symposium on Operating Systems Principles (SOSP), 2023.
+      automatically distributed across all XCDs (round-robin)”.
+                                                                                    [21] A. Li, S. L. Song, W. Liu, X. Liu, A. Kumar, and H. Corporaal,
+      [Online]. Available: https://instinct.docs.amd.com/projects/amdgpu-
+                                                                                         “Locality-aware CTA clustering for modern GPUs,” in Proceedings of
+      docs/en/latest/gpu-partitioning/mi300x/overview.html
+                                                                                         the Twenty-Second International Conference on Architectural Support
+[6]   A. Arunkumar, E. Bolotin, B. Cho, U. Milic, E. Ebrahimi, O. Villa,                 for Programming Languages and Operating Systems (ASPLOS). ACM,
+      A. Jaleel, C.-J. Wu, and D. Nellans, “MCM-GPU: Multi-Chip-Module                   2017, pp. 297–311.
+      GPUs for Continued Performance Scalability,” in Proceedings of
+      the 44th Annual International Symposium on Computer Architecture.             [22] Llama Team, AI@Meta, “The Llama 3 herd of models,” arXiv preprint
+      Toronto ON Canada: ACM, Jun. 2017, pp. 320–332.                                    arXiv:2407.21783, 2024.
+[7]   U. Bakhtiar, A. Namjoo, and B. Asgari, “Chasoň: Supporting cross-             [23] G. H. Loh and R. Swaminathan, “The Next Era for Chiplet Innovation,”
+      HBM channel data migration to enable efficient sparse algebraic                    in 2023 Design, Automation & Test in Europe Conference & Exhibition
+      acceleration,” in Proceedings of the 58th IEEE/ACM International                   (DATE). Antwerp, Belgium: IEEE, Apr. 2023, pp. 1–6.
+      Symposium on Microarchitecture (MICRO), 2025, pp. 778–794.                    [24] U. Milic, O. Villa, E. Bolotin, A. Arunkumar, E. Ebrahimi, A. Jaleel,
+[8]   J. Cai, Z. Wu, S. Peng, Y. Wei, Z. Tan, G. Shi, M. Gao, and K. Ma,                 A. Ramirez, and D. Nellans, “Beyond the socket: NUMA-aware GPUs,”
+      “Gemini: Mapping and architecture co-exploration for large-scale                   in Proceedings of the 50th Annual IEEE/ACM International Symposium
+      DNN chiplet accelerators,” in 2024 IEEE International Symposium on                 on Microarchitecture. Cambridge Massachusetts: ACM, Oct. 2017,
+      High-Performance Computer Architecture (HPCA). IEEE, 2024, pp.                     pp. 123–135.
+      156–171.                                                                      [25] M. Musavi, E. Irabor, A. Das, E. Alarcón, and S. Abadal, “Communi-
+[9]   M. Choudhary, K. Sangaiah, S. Singh, M. Osama, L. W. Wills,                        cation characterization of AI workloads for large-scale multi-chiplet
+      and G. Dasika, “Optimizing attention on GPUs by exploiting GPU                     accelerators,” in 2025 IEEE International Symposium on Circuits and
+      architectural NUMA effects,” arXiv preprint arXiv:2511.02132, 2025.                Systems (ISCAS), 2025, pp. 1–5.
+[10] T. Dao, “Flashattention-2: Faster attention with better                        [26] J. Park, S. Jang, O. Kwon, Y. Lee, and S. Hong, “Leveraging Chiplet-
+     parallelism and work partitioning,” in International Conference                     Locality for Efficient Memory Mapping in Multi-Chip Module GPUs,”
+     on Learning Representations (ICLR), 2024. [Online]. Available:                      in Proceedings of the 2025 58th IEEE/ACM International Symposium
+     https://arxiv.org/abs/2307.08691                                                    on Microarchitecture. Seoul Korea: ACM, Oct. 2025, pp. 1040–1057.
+
+
+
+                                                                               11
+[27] P. Patel, E. Choukse, C. Zhang, A. Shah, Íñigo Goiri, S. Maleki,                       R. Silva, E. M. Smith, R. Subramanian, X. E. Tan, B. Tang, R. Taylor,
+     and R. Bianchini, “Efficient generative llm inference using phase                      A. Williams, J. X. Kuan, P. Xu, Z. Yan, I. Zarov, Y. Zhang, A. Fan,
+     splitting,” in Proceedings of the 51st Annual International Symposium                  M. Kambadur, S. Narang, A. Rodriguez, R. Stojnic, S. Edunov, and
+     on Computer Architecture (ISCA). IEEE, 2024. [Online]. Available:                      T. Scialom, “Llama 2: Open foundation and fine-tuned chat models,”
+     https://www.microsoft.com/en-us/research/publication/splitwise-                        arXiv preprint arXiv:2307.09288, 2023.
+     efficient-generative-llm-inference-using-phase-splitting/
+                                                                                       [39] D. Tripathy, A. Abdolrashidi, L. N. Bhuyan, L. Zhou, and D. Wong,
+[28] J. Power, A. Basu, J. Gu, S. Puthoor, B. M. Beckmann, M. D. Hill,                      “PAVER: Locality graph-based thread block scheduling for GPUs,”
+     S. K. Reinhardt, and D. A. Wood, “Heterogeneous system coherence                       ACM Transactions on Architecture and Code Optimization (TACO),
+     for integrated CPU-GPU systems,” in Proceedings of the 46th Annual                     vol. 18, no. 3, pp. 1–26, 2021.
+     IEEE/ACM International Symposium on Microarchitecture (MICRO),
+                                                                                       [40] P. Vellaisamy, T. Labonte, S. Chakraborty, M. Turner, S. Sury, and
+     2013, pp. 457–467.
+                                                                                            J. P. Shen, “Characterizing and Optimizing LLM Inference Workloads
+[29] B. Pratheek, N. Jawalkar, and A. Basu, “Designing Virtual Memory                       on CPU-GPU Coupled Architectures,” in 2025 IEEE International
+     System of MCM GPUs,” in 2022 55th IEEE/ACM International Sympo-                        Symposium on Performance Analysis of Systems and Software (ISPASS).
+     sium on Microarchitecture (MICRO). Chicago, IL, USA: IEEE, Oct.                        Ghent, Belgium: IEEE, May 2025, pp. 49–61.
+     2022, pp. 404–422.                                                                [41] H. Wang, X. Xiao, M. Yan, Z. Zhu, D. Han, D. Wang, W. Li, X. Ye,
+[30] A. Prodromou, M. R. Meswani, N. Jayasena, G. H. Loh, and D. M.                         C. Hu, H. Chen, and G. Sun, “A Systematic Characterization of LLM
+     Tullsen, “MemPod: A clustered architecture for efficient and scalable                  Inference on GPUs,” arXiv preprint arXiv:2512.01644, Dec. 2025.
+     migration in flat address space multi-level memories,” in 2017 IEEE               [42] D. Xu, L. Xu, J. Ren, and Y. Sun, “Exploring the Wafer-Scale GPUs,”
+     International Symposium on High Performance Computer Architecture                      in Proceedings of the 17th Workshop on General Purpose Processing
+     (HPCA), 2017, pp. 433–444.                                                             Using GPU. Las Vegas NV USA: ACM, Mar. 2025, pp. 8–13.
+[31] P. G. Recasens, F. Agulló, Y. Zhu, C. Wang, E. K.                                 [43] J. Xu, Z. Guo, J. He, H. Hu, T. He, S. Bai, K. Chen, J. Wang, Y. Fan,
+     Lee, O. Tardieu, J. Torres, and J. L. Berral, “Mind the                                K. Dang, B. Zhang, X. Wang, Y. Chu, and J. Lin, “Qwen3-omni
+     memory gap: Unveiling gpu bottlenecks in large-batch llm                               technical report,” arXiv preprint arXiv:2509.17765, 2025.
+     inference,” arXiv preprint arXiv:2503.08311, 2025. [Online]. Available:
+     https://arxiv.org/abs/2503.08311                                                  [44] L. Zheng, L. Yin, Z. Xie, J. Huang, C. Sun, C. H. Yu, S. Cao,
+                                                                                            C. Kozyrakis, I. Stoica, J. E. Gonzalez, C. Barrett, and Y. Sheng,
+[32] Y. S. Shao, J. Clemons, R. Venkatesan, B. Zimmer, M. Fojtik, N. Jiang,                 “SGLang: Efficient execution of structured language model programs,”
+     B. Keller, A. Klinefelter, N. Pinckney, P. Raina, S. G. Tell, Y. Zhang,                in Advances in Neural Information Processing Systems (NeurIPS), 2024.
+     W. J. Dally, J. S. Emer, C. T. Gray, S. W. Keckler, and B. Khailany,
+     “Simba: Scaling deep-learning inference with multi-chip-module-based              [45] B. Zhong, Z. Ye, X. Li, P. Wang, H. Huang, Z. Li, Z. Yu, and M. Wang,
+     architecture,” in Proceedings of the 52nd IEEE/ACM International                       “LRM-GPU: Alleviating synchronization overhead for multi-chiplet
+     Symposium on Microarchitecture (MICRO), 2019, pp. 14–27.                               GPU architecture,” in 2026 IEEE International Symposium on High-
+                                                                                            Performance Computer Architecture (HPCA), 2026.
+[33] A. Smith, G. H. Loh, M. J. Schulte, M. Ignatowski, S. Naffziger,
+     M. Mantor, M. F. N. Kalyanasundharam, V. Alla, N. Malaya, J. L.
+     Greathouse, E. Chapman, and R. Swaminathan, “Realizing the AMD
+     Exascale Heterogeneous Processor Vision : Industry Product,” in
+     2024 ACM/IEEE 51st Annual International Symposium on Computer
+     Architecture (ISCA). Buenos Aires, Argentina: IEEE, Jun. 2024, pp.
+     876–889.
+[34] Y. Sun, T. Baruah, S. A. Mojumder, S. Dong, X. Gong,
+     S. Treadway, Y. Bao, S. Hance, C. McCardwell, V. Zhao,
+     H. Barclay, A. K. Ziabari, Z. Chen, R. Ubal, J. L. Abellán,
+     J. Kim, A. Joshi, and D. Kaeli, “MGPUSim: enabling multi-GPU
+     performance modeling and optimization,” in Proceedings of the
+     46th International Symposium on Computer Architecture. Phoenix
+     Arizona: ACM, Jun. 2019, pp. 197–209. [Online]. Available:
+     https://dl.acm.org/doi/10.1145/3307650.3322230
+[35] R. Swann, M. Osama, X. Guo, B. Nelson, L. Zhang, A. Brown,
+     Y. Ong, A. Yazdani, S. Siddens, G. Dasika, and A. Underwood,
+     “tritonBLAS: Triton-based analytical approach for GEMM kernel
+     parameter selection,” arXiv preprint arXiv:2512.04226, 2024.
+[36] J. Tan, Z. Li, W. Wang, J. Wang, K. Yan, and X. Wei, “ACOPT: Adaptive
+     continuity-aware address translation for performance optimization
+     of MCM-GPU architectures,” Future Generation Computer Systems,
+     vol. 175, p. 108048, Feb. 2026.
+[37] Z. Tan, H. Cai, R. Dong, and K. Ma, “NN-Baton: DNN workload
+     orchestration and chiplet granularity exploration for multichip
+     accelerators,” in 2021 ACM/IEEE 48th Annual International Symposium
+     on Computer Architecture (ISCA), 2021, pp. 1013–1026.
+[38] H. Touvron, L. Martin, K. Stone, P. Albert, A. Almahairi, Y. Babaei,
+     N. Bashlykov, S. Batra, P. Bhargava, S. Bhosale, D. Bikel, L. Blecher,
+     C. C. Ferrer, M. Chen, G. Cucurull, D. Esiobu, J. Fernandes, J. Fu, W. Fu,
+     B. Fuller, C. Gao, V. Goswami, N. Goyal, A. Hartshorn, S. Hosseini,
+     R. Hou, H. Inan, M. Kardas, V. Kerkez, M. Khabsa, I. Kloumann,
+     A. Korenev, P. S. Koura, M.-A. Lachaux, T. Lavril, J. Lee, D. Liskovich,
+     Y. Lu, Y. Mao, X. Martinet, T. Mihaylov, P. Mishra, I. Molybog,
+     Y. Nie, A. Poulton, J. Reizenstein, R. Rungta, K. Saladi, A. Schelten,
+
+
+
+                                                                                  12
+

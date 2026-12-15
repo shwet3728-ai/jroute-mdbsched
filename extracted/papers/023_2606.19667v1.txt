@@ -1,0 +1,603 @@
+                                             CacheWeaver: Cache-Aware Evidence Ordering for Efficient Grounded
+                                                                     RAG Inference
+
+
+                                                                      Kaizhen Tan, Rong Gu, Mingyuan Li
+                                             Heinz College of Information Systems and Public Policy, Carnegie Mellon University, USA
+
+
+
+
+                                                                Abstract                              so in RAG, where retrieved passages overlap in
+                                                                                                      content yet appear in different orders.
+
+
+
+
+arXiv:2606.19667v1 [cs.CL] 18 Jun 2026
+                                              Retrieval-Augmented Generation (RAG) im-                   That mismatch is the problem we study. Prefix
+                                              proves factual grounding, but it also length-           caching operates at the token level, while retrieval
+                                              ens prompts and raises prefill cost. Prefix             returns documents at the chunk level. Two consecu-
+                                              caching in serving engines such as vLLM re-
+                                                                                                      tive queries may retrieve nearly the same evidence,
+                                              duces this cost only when requests share the
+                                              same token prefix. In grounded generation,              but once the first document differs the shared to-
+                                              however, adjacent queries may retrieve overlap-         ken prefix breaks and most reusable KV blocks are
+                                              ping evidence in different orders, so set overlap       lost. Document overlap is common in RAG; prefix
+                                              does not become reusable prefix overlap. We             overlap is rare.
+                                              present CacheWeaver, a lightweight prompt-                 Our idea is to change the document order rather
+                                              layer method for cache-aware evidence order-            than the serving engine. If retrieved documents
+                                              ing. The method keeps a prefix tree over re-            are reordered to follow a recently cached sequence,
+                                              cently served evidence sequences and uses a
+                                                                                                      the resulting prompt is more likely to match an
+                                              greedy walk to place the most reusable prefix
+                                              first, while leaving the serving engine and re-         existing prefix and benefit from APC. We build
+                                              trieved evidence set unchanged. Across three            CacheWeaver, a prompt-layer scheduler that main-
+                                              vLLM configurations the method lowers me-               tains a knowledge tree over recently served docu-
+                                              dian time-to-first-token (TTFT) by about 20–            ment sequences and uses a greedy walk to place the
+                                              33% relative to retrieval-order prefix caching,         longest likely-cached prefix first. The remaining
+                                              without hurting answer quality in our QA tests.         documents follow in retrieval order, so the system
+                                              The greedy policy reaches 97.5% of the me-
+                                                                                                      falls back to the original ranking whenever reuse
+                                              dian TTFT gain from oracle ordering, which
+                                              indicates that most reusable prefix locality can        is unavailable. The design rests on three working
+                                              be recovered by a simple scheduling layer be-           assumptions: consecutive queries share some doc-
+                                              tween retrieval and inference.                          uments, reordering evidence does not change cor-
+                                                                                                      rectness in extractive tasks, and the engine’s cache
+                                         1     Introduction                                           state can be approximated by recency of service.
+                                                                                                      These hold in many deployments where queries
+                                         Retrieval-Augmented Generation (RAG) grounds                 cluster around related topics. We explicitly evalu-
+                                         a large language model (LLM) by adding retrieved             ate the second assumption because evidence order
+                                         passages to the prompt before generation (Lewis              can affect grounded generation.
+                                         et al., 2020; Gao et al., 2023). The price is serving           Recent work shows that context order affects
+                                         latency: the retrieved context usually dominates the         cache reuse in long-context and RAG serving (Jin
+                                         input length, so prefill becomes the main bottleneck         et al., 2025; Agarwal et al., 2025; Jiang et al., 2026).
+                                         for interactive use.                                         Our goal is not to re-establish that ordering mat-
+                                            Serving engines address part of this cost with pre-       ters, but to ask how much of the benefit a minimal,
+                                         fix caching. Systems such as vLLM and SGLang                 engine-agnostic design can recover. The core pol-
+                                         reuse previously computed key–value (KV) states              icy stays entirely at the prompt-construction layer,
+                                         through Automatic Prefix Caching (APC) when a                requires no change to vLLM, and still performs
+                                         new request shares a token prefix with an earlier            close to exhaustive oracle ordering.
+                                         one (vLLM Project, 2025; Zheng et al., 2024). This              We study three questions. Can a pure prompt-
+                                         works well for repetitive prompts, but much less             layer policy deliver meaningful median time-to-
+
+                                                                                                  1
+first-token (TTFT) gains in APC-based grounded
+RAG inference? Is a greedy trie traversal enough,
+or does the problem demand heavier search? And
+do the median TTFT gains survive beyond a sin-
+gle synthetic benchmark, across public question
+answering (QA) slices, overlap levels, top-k values,
+and concurrent execution? Our experiments answer            Figure 1: Prefix alignment in APC-based RAG serving.
+yes on locality-bearing workloads and also identify         Request 1 is cached. Request 2 shares 80% of its docu-
+the boundary case: public slices show speedups              ments but, in retrieval order, the prefix diverges at the
+                                                            first drawn document block, yielding no reusable prefix.
+only when adjacent queries actually share retrieved
+                                                            Reordering the shared documents to the front restores
+evidence. We will release our implementation pub-           alignment. For readability each drawn block represents
+licly upon acceptance.                                      one retrieval passage; in vLLM a passage spans several
+   Concretely, we make three contributions. First,          fixed-size token blocks.
+we cast cache-aware evidence ordering as a prompt-
+layer optimization that maximizes reusable prefix
+depth while leaving the serving engine and the re-          unit passed to the prompt builder; it is also called
+trieved evidence set unchanged. Second, we give             a passage or chunk in some RAG systems. In our
+a greedy trie scheduler for this objective, with a          benchmarks this unit is one retrieved passage: syn-
+complexity analysis and an argument for why it ap-          thetic passages contain about 200 tokens, while
+proaches exhaustive ordering. Third, we evaluate it         HotpotQA passages are truncated to roughly 160
+across three measurement configurations and sev-            words to fit the context window. APC does not
+eral workloads, including HotpotQA, Natural Ques-           cache these units directly. It caches fixed-size token
+tions Open (NQ-Open), and TriviaQA public-data              blocks, so a matching document sequence maps to
+checks and a small top-k sweep. The method gives            the contiguous run of vLLM blocks produced by
+large median TTFT gains on locality-bearing traces          those passage tokens. In our vLLM runs, the token
+and little median TTFT gain on no-locality public           block size is 16 tokens. Figure 1 therefore ideal-
+slices, clarifying when cache-aware evidence order-         izes a document as one drawn block for readability;
+ing is useful, while matching retrieval-order answer        the actual measurements use vLLM’s token-block
+metrics in bounded QA checks.                               APC unchanged.
+                                                               This matters for RAG because retrieval overlap
+2     Background and Related Work                           is set-based while APC demands ordered prefix
+                                                            agreement. When two requests retrieve the same
+2.1    RAG Serving and Prefix Caching                       documents in different positions, their token pre-
+A standard RAG pipeline encodes the query, re-              fixes diverge immediately and reuse collapses. Fig-
+trieves documents, constructs a prompt, and runs            ure 1 illustrates the gap and shows why reordering
+LLM inference. Prompt construction is cheap; in-            is a natural intervention point.
+ference dominates latency. The serving problem is
+therefore not how to concatenate passages but how           2.2   Related Work
+to avoid repeated prefill work when many requests           Several recent systems study KV reuse in long-
+share context.                                              context and RAG inference at different layers.
+   vLLM manages KV-cache memory in fixed-size               RAGCache (Jin et al., 2025) is closest to ours:
+blocks through PagedAttention (Kwon et al., 2023)           it also builds a tree over document sequences, but
+and layers APC on top (vLLM Project, 2025). APC             ties the design to a richer cache-management stack
+reuses cached blocks when a new request shares              inside the serving system. We borrow the intuition
+a token prefix with an earlier one; each block is           of sequence-aware reuse and target a smaller prob-
+hashed together with its prefix history, so reuse is        lem, evidence ordering at the prompt layer, with no
+inherently prefix-sensitive. Once an early block dif-       engine change. ContextPilot (Jiang et al., 2026)
+fers, later blocks no longer line up with the cached        reuses context for long-context inference through
+chain even when the two prompts contain the same            a context index, ordering, and de-duplication, and
+documents, so a small difference near the start of a        supports the same broad message: prefill can shrink
+prompt removes most potential reuse.                        by reorganizing context rather than redesigning
+   Throughout the paper, a document is the retrieval        the model. Cache-Craft (Agarwal et al., 2025)
+
+                                                        2
+shows that plain prefix caching weakens in pro-                Algorithm 1 Cache-Aware Evidence Ordering
+duction RAG because retrieved chunks and their                 Require: Retrieved doc IDs D = {d1 , . . . , dk }
+order vary across requests, which directly moti-                   (in retrieval rank), knowledge tree T
+vates our setting. TurboRAG (Lu et al., 2025) and              Ensure: Ordered sequence O
+CacheBlend (Yao et al., 2025) tackle the harder                 1: O ← [], R ← D, node ← T.root
+problem of reusing KV even when reusable chunks                 2: while R ̸= ∅ do
+are not one contiguous prefix; these methods are                3:    found ← false
+more general but more involved than ours, which                 4:    for each d ∈ R do
+works with existing APC. CacheGen (Liu et al.,                  5:       c ← node.getChild(d)
+2024b) compresses and streams KV caches, which                  6:       if c ̸= null and c.isCached() then
+is orthogonal and could be combined with cache-                 7:          Append d to O; remove d from R
+aware ordering. Table 1 summarizes the design                   8:          node ← c; found ← true; break
+point. We ask how much reuse is recoverable                     9:       end if
+with prompt-layer ordering alone on an unmodi-                 10:    end for
+fied prefix-caching engine, and we treat exhaustive            11:    if found = false then
+oracle ordering as the upper bound for that design             12:       Append remaining R in retrieval-rank or-
+point.                                                                   der to O
+                                                               13:        break
+3     Method                                                   14:    end if
+                                                               15: end while
+3.1   Overview
+                                                               16: return O
+CacheWeaver sits between retrieval and prompt
+construction. Given a retrieved document set, it
+reorders the documents so the final prompt is more             cached root-to-node path in T . Because APC sav-
+likely to share a long prefix with recently served             ings grow with the shared prefix length, we seek
+prompts. The serving engine still performs all KV-
+                                                                           O⋆ = arg max ℓ(O, T ),               (1)
+cache allocation and reuse; our layer only decides                                    O∈Π(D)
+the document order.
+                                                               where Π(D) is the set of permutations of D, and
+3.2   Knowledge Tree                                           documents past the reused prefix keep their re-
+                                                               trieval rank. Restricting O to Π(D) keeps the top-k
+The knowledge tree is a trie whose root-to-leaf                evidence set intact, so reordering changes prefill
+paths record document orders that recently ap-                 cost without changing what the model sees.
+peared in served requests. Each node stores a doc-                Algorithm 1 gives the ordering policy. Starting
+ument ID with lightweight metadata about recent                from the trie root, it repeatedly checks whether one
+use. The tree supports two operations: after a re-             remaining retrieved document extends a cached
+quest finishes, its ordered document sequence is               path; if so, that document is placed next, and if
+inserted; when a new request arrives, the trie is              no cached continuation exists, the remaining docu-
+consulted to estimate which order is most likely to            ments are appended in retrieval order.
+align with a cached prefix. It thus acts as a com-                The policy is intentionally simple: it runs no
+pact memory of recent prompt structure, not as a               combinatorial search at runtime and instead greed-
+replacement for vLLM’s own KV cache.                           ily extends the longest usable prefix reachable from
+                                                               the current trie state. Each iteration probes at most
+3.3   Greedy Ordering Algorithm
+                                                               |R| trie children, so the walk costs O(k 2 ) child
+Problem. Let D = {d1 , . . . , dk } be the retrieved           lookups for top-k retrieval, negligible for the small
+documents in retrieval rank, and let an ordering O             k used in practice, and the tree costs O(Hk) space
+be a permutation of D used to build the prompt.                for H retained request paths, bounded by the re-
+The knowledge tree T records recently served or-               cency window. An exhaustive oracle, by contrast,
+ders, and a node is cached when its KV blocks are              searches over the k! candidate orders.
+predicted resident. For an ordering O, define its                 Greedy is optimal for the objective ℓ(O, T )
+reusable prefix depth ℓ(O, T ) as the length of the            whenever every visited node has at most one cached
+longest leading run dO(1) , . . . , dO(ℓ) that follows a       child that still lies in R: with no branch ambiguity,
+
+                                                           3
+Table 1: Positioning relative to recent cache-reuse systems. The extra-support column describes runtime or cache
+support beyond a normal prefix-caching server.
+
+Method                               Layer                       Extra runtime/cache support                 Reuse target                 Main contrast
+RAGCache (Jin et al., 2025)          Serving cache manager       Cache-manager support                       Document-sequence KV cache   Richer cache stack inside the serving system
+CacheBlend (Yao et al., 2025)        Runtime KV fusion           KV-fusion support                           Non-prefix chunk KV          Reuses cached chunks beyond shared prefixes
+TurboRAG (Lu et al., 2025)           Offline KV precomputation   Offline KV-cache generation and retrieval   Chunk-level KV               Retrieves precomputed document-chunk KV caches
+ContextPilot (Jiang et al., 2026)    Context-reuse runtime       Runtime and context-index support           Reusable context segments    General long-context reuse, ordering, and de-duplication
+Cache-Craft (Agarwal et al., 2025)   Chunk-cache management      Cache-manager support                       Chunk-level KV caches        Manages reusable chunk caches for production RAG
+CacheWeaver (ours)                   Prompt construction         No engine/cache support beyond middleware   Ordered evidence prefix      Uses existing prefix caching by reordering evidence
+
+
+
+
+                                                                                                                  Table 2: Measurement setup summary.
+
+                                                                                                                            Config A             Config B                  Config C
+                                                                                                    GPU                     RTX 4060 Ti 8 GB     RTX 4090 24 GB            RTX 4090D 24 GB
+                                                                                                    Model                   Qwen2.5-1.5B         Qwen2.5-7B                Qwen2.5-7B
+                                                                                                    vLLM                    0.8.5.post1          0.17.1                    0.8.5.post1
+                                                                                                    max_model_len           2048                 4096                      4096
+                                                                                                    gpu_mem_util            0.85                 0.90                      0.90
+
+
+
+
+                                                                                                    the observed TTFT stays close to a cold request,
+                                                                                                    the supposed cached path is probably gone, so we
+                                                                                                    mark it stale and stop relying on it. A secondary
+Figure 2: Knowledge tree example. Dark nodes are                                                    optimization can overlap retrieval with a warmup
+cached; gray nodes are evicted or on other branches.                                                of the shared system prompt, whose KV states can
+Given candidate set {A, B, C, F, D}, the greedy walk                                                be prefetched while the retriever runs; this mainly
+follows root→A→B→C→D (the longest cached path),
+                                                                                                    helps cold starts and recovery after eviction and
+yielding a 4-document prefix hit; the remaining docu-
+ment (F) is appended in retrieval-rank order.                                                       does not change the ordering policy.
+                                                                                                       We implement CacheWeaver as a Python mid-
+                                                                                                    dleware over vLLM and FastAPI. It uses only the
+following the single cached continuation yields the                                                 public LLM.generate API with APC enabled, so
+deepest reusable prefix. Sub-optimality can arise                                                   it needs no private engine internals and stays close
+only when two cached children remain retrievable                                                    to a drop-in component rather than a fork. The
+at the same node, which is rare under the bursty                                                    trie and prompt builder are decoupled from cache
+locality that motivates the method, since recent                                                    bookkeeping, so the ordering logic runs and is unit-
+orders tend to recur. This explains the result of                                                   tested without a GPU. The fallback is simple and
+Section 6, where greedy ordering trails the oracle                                                  safe: an empty trie or a missing cached continua-
+by only 0.46 ms at p50 (Table 4). Figure 2 shows                                                    tion returns retrieval order. Feedback is an imple-
+the intuition.                                                                                      mentation option for tighter cache budgets rather
+3.4        Cache-State Approximation, Feedback,                                                     than part of the headline measurement path.
+           and Implementation
+Unless stated otherwise, the headline experiments                                                   4        Experimental Setup
+use the minimal ordering path: the trie proposes
+an evidence order, and vLLM performs APC nor-                                                       Hardware and models. Table 2 summarizes all
+mally. The knowledge tree only approximates the                                                     measurement configurations. The headline con-
+live APC state: it records what was served re-                                                      trolled TTFT experiments use Configs A and B
+cently, not what remains resident in GPU memory,                                                    with Qwen2.5 models (Yang et al., 2024), while
+which vLLM controls through internal block evic-                                                    Config C is used for the public-data and top-k
+tion. The trie can therefore predict reuse for a path                                               sensitivity checks. Headline experiments use top-
+whose blocks were already evicted. We treat this                                                    k = 5 retrieval because it is a common RAG setting
+as a systems issue rather than a modeling failure.                                                  and keeps the oracle comparison exact (5! = 120
+In stable sequential runs the approximation is of-                                                  candidate orders per request); we add a small
+ten good enough on its own. For tighter memory                                                      k ∈ {3, 5, 7, 10} sensitivity sweep below. These
+budgets or heavier concurrency, the implementa-                                                     are separate measurement campaigns, so absolute
+tion also supports a TTFT-based feedback loop:                                                      TTFT values should be compared within a table
+when the trie predicts a long reusable prefix but                                                   rather than across tables.
+
+                                                                                                4
+Workload. The main benchmark uses a con-                     Table 3: Headline TTFT results. TTFT is in ms. Best
+trolled synthetic corpus in which consecutive                APC result is bold. Fast%† is a TTFT-based cache-hit
+                                                             proxy: a request counts as fast if its TTFT is below 60%
+queries within a burst retrieve overlapping doc-
+                                                             of the cold baseline.
+uments. The 100-document and 500-document
+corpora are not subset relations; they are indepen-          Setup                               Strategy                                   p50                         p95               Mean           Fast%†
+dently generated from the same region-based tem-                                                 No Cache                                   158.2                     161.4               158.3                 0.0
+
+                                                             Config A
+plate, with roughly 200-token passages grouped                                                   APC+Retrieval                               72.5                     159.9                69.9                17.9
+                                                                                                 APC+Sorted                                 108.0                     164.9               101.7                25.3
+into topical regions. The vLLM versions differ be-                                               APC+Optimized                              57.9                      161.3               68.1                 18.9
+cause these configurations were run in separate
+                                                                                                 No Cache                                   121.3                     123.7               121.4                 0.0
+
+                                                             Config B
+measurement campaigns: Config A on a local                                                       APC+Retrieval                               59.6                     117.4                55.9                12.3
+4060 Ti setup, Config B for the headline controlled                                              APC+Sorted                                  81.2                     118.7                76.3                25.6
+                                                                                                 APC+Optimized                              40.1                      117.4               51.4                 19.0
+trace on an RTX 4090, and Config C for public-
+data and top-k checks. All conclusions compare                                                       RTX 4060 Ti (Qwen2.5-1.5B)                                                RTX 4090 (Qwen2.5-7B)
+strategies within the same configuration, not abso-                                     150
+                                                                                                  158.2                                                      125       121.3
+
+
+
+
+                                                                        TTFT p50 (ms)                                                        TTFT p50 (ms)
+                                                                                                                                                             100
+lute latency across vLLM versions. For two queries                                                           108.0                                                                 81.2
+                                                                                        100                                                                   75
+                                                                                                                                                                                              59.6
+with retrieved sets A and B we measure overlap                                                                           72.5
+                                                                                                                                     57.9                     50                                          40.1
+                                                                                         50
+by the Jaccard similarity |A ∩ B|/|A ∪ B|. The                                                                                                                25
+                                                                                          0                                                                    0
+setup is deliberately simple: it isolates the systems                                     No C
+                                                                                                 ache + Sorted Retrieval
+                                                                                                                              ed (O
+                                                                                                                                   urs)
+                                                                                                                                                               No C
+                                                                                                                                                                      ache + Sorted Retrieval
+                                                                                                                                                                                                   ed (O
+                                                                                                                                                                                                        urs)
+                                                                                                     APC    APC
+                                                                                                                +        timiz                                            APC    APC
+                                                                                                                                                                                     +        timiz
+                                                                                                                    + Op                                                                 + Op
+question of whether reordering can turn document                                                                APC                                                                  APC
+
+
+overlap into APC-friendly prefix reuse.
+                                                             Figure 3: Median TTFT across strategies. Optimized or-
+Strategies. We compare four settings: no cache,              dering attains the lowest median TTFT on both headline
+APC with retrieval order, APC with lexicographic             configurations, despite not posting the highest Fast%†
+                                                             proxy.
+sorting, and APC with our optimized ordering, each
+on a fresh model instance to avoid cache-state con-
+tamination.                                                  though sorting can post a higher hit-rate proxy.
+Metrics. We focus on TTFT, since evidence or-                Not all hits are equally useful; a few deep pre-
+dering affects prefill rather than decode. We also           fix matches outweigh many shallow ones, and for
+report Fast%† , a TTFT-based cache-hit proxy:                APC-based serving deeper reuse is the more valu-
+                                                             able resource (quantified in Table 13). Tables 3, 4,
+                         N
+                   100 X                                     and 8 come from separate runs for headline compar-
+       Fast%† =          1[ti < 0.6 tbase ].      (2)        ison, oracle comparison, and profiling, respectively.
+                    N
+                        i=1
+                                                             The Config B p50 values therefore differ slightly
+Here ti is request i’s post-warmup TTFT and tbase            across these tables because each run uses a fresh
+is a single per-configuration scalar: the median             model process and a measurement goal-specific
+post-warmup TTFT of the no-cache run on the                  trace; the authoritative comparison is the within-
+same model, hardware, and workload. The 0.6                  table delta between strategies.
+threshold counts only requests at least 40% faster
+than a cold request. It is a coarse proxy for substan-       6                          Analysis
+tial APC reuse, not a block-level hit-rate measure-
+                                                             Greedy versus oracle ordering. We compare
+ment, so TTFT remains the primary metric.
+                                                             the greedy walk with alternative orderings, includ-
+5   Main Results                                             ing a recency heuristic and an exhaustive oracle
+                                                             (Table 4). The greedy method reaches 97.5% of the
+Table 3 shows the headline result, and Figure 3              oracle’s TTFT reduction (+29.6% versus the ora-
+visualizes the same median TTFT comparison: op-              cle’s +30.3%), so expensive search is unnecessary
+timized ordering consistently lowers median TTFT             at this problem size.
+on both headline configurations.
+   Two points matter more than the raw numbers.              Top-k sensitivity. The retrieval depth controls
+First, the gain concentrates at p50 rather than p95,         both the opportunity for prefix reuse and the cost
+as expected: tail cases are often cold requests where        of exploring document orders. Table 5 gives a
+no ordering policy can create reuse. Second, opti-           small sweep on the controlled trace. Config C
+mized ordering beats lexicographic sorting even              uses 100 queries, with 95 measured after warmup.
+
+                                                         5
+ Table 4: Ordering baseline comparison on Config B.                                        Table 6: Fixed public-data locality and latency diagnos-
+                                                                                           tics on Config C. These are fixed validation slices, not
+Strategy                                        p50 (ms)   Mean (ms)       vs. Retr.       natural chronological traffic. TTFT is median ms.
+No Cache                                         121.55      121.73               –
+APC+Sorted                                        81.75       77.42        −35.5%          Dataset    Locality source          Mean Jac.   TTFT Ret→Opt
+APC+Retrieval                                     60.34       57.63        baseline        HotpotQA   Dataset order            0.000       97.9→98.1
+APC+Recency                                       59.52       56.62         +1.4%          NQ-Open    TF-IDF QA-record reuse   0.068       34.3→29.5
+APC+Optimized (Ours)                              42.50       53.77        +29.6%          TriviaQA   Dataset order            0.000       144.9→146.3
+APC+Oracle                                        42.04       53.08        +30.3%
+
+                           Table 5: Top-k sensitivity on Config C.                         dataset-provided context passages, with supporting-
+                                                                                           fact titles first and distractors kept in dataset order.
+k                    Mean Jac.            Retr. p50        Opt. p50       vs. Retr.        This slice has almost no adjacent reuse (995 unique
+ 3                          0.296                58.7          58.0        +1.2%           passages among 996 retrieved passages), so it is a
+ 5                          0.522                62.6          43.7       +30.2%           no-locality sanity check: optimized ordering has no
+ 7                          0.615                71.8          67.7        +5.7%           median TTFT gain. For NQ-Open (Kwiatkowski
+10                          0.909                85.7          32.2       +62.4%
+                                                                                           et al., 2019), the public split contains questions
+                                                                                           and answers but no passage contexts, so we build a
+                                          Overlap Sensitivity                              term frequency–inverse document frequency (TF-
+                           30
+
+
+
+
+    TTFT Improvement (%)
+                                                                                           IDF) latency workload over public question-answer
+                                                              Peak: 30%                    records and do not report passage-grounded an-
+                           20                                                              swer quality. For TriviaQA (Joshi et al., 2017), we
+                                                                                           use the rc.wikipedia split and retrieve up to five
+                           10                                                              Wikipedia evidence chunks per question, placing
+                                                                                           chunks that contain answer aliases first and then
+                            0                                                              keeping the remaining evidence chunks in dataset
+                                                                                           order. HotpotQA and NQ-Open use the first 200
+                                0.0       0.2        0.4       0.6         0.8
+                                      Document Overlap Fraction                            validation examples in dataset order; TriviaQA uses
+                                                                                           the first 200 validation examples after filtering ex-
+Figure 4: TTFT improvement versus the trace genera-                                        amples with at least one Wikipedia evidence chunk.
+tor’s overlap setting.                                                                     In all three runs, the first five requests are warmup,
+                                                                                           leaving 195 measured queries.
+                                                                                              These fixed slices separate two requirements that
+The gain is not perfectly monotonic, but optimized                                         a stronger public experiment would combine. NQ-
+ordering stays positive at all tested k values and be-                                     Open gives public traffic with modest record-level
+comes largest when the retrieved sets create deeper                                        locality and a 14.0% median TTFT gain, but it
+reusable prefixes. Table 5 varies retrieval depth,                                         lacks passage contexts for our grounded QA check.
+whereas Figure 4 varies adjacent overlap, so the                                           HotpotQA and TriviaQA provide passage contexts,
+two diagnostics isolate different sources of reusable                                      but their fixed validation slices have zero adjacent
+prefix structure.                                                                          locality and therefore no median TTFT gain. We
+Overlap sensitivity. Varying the document over-                                            therefore do not claim a single public trace that si-
+lap in the trace gives an intuitive pattern (Figure 4):                                    multaneously demonstrates locality, median TTFT
+ordering helps most at moderate overlap; at very                                           gain, and matched retrieval-order-versus-optimized
+high overlap retrieval order is already close to op-                                       answer metrics.
+timal; at near-zero overlap little reusable structure
+                                                                                           Answer-Quality Invariance Checks. We report
+exists. CacheWeaver is therefore not a universal
+                                                                                           paired QA metrics for retrieval order versus opti-
+speedup but is most effective when requests share
+                                                                                           mized order with the same evidence set (Table 7).
+enough evidence to reuse, yet vary enough that
+                                                                                           The controlled extractive and two-hop checks re-
+retrieval order is no longer cache-friendly.
+                                                                                           port exact match (EM), contains-EM, and token F1.
+Public-data locality diagnostics. We add three                                             Contains-EM is a relaxed exact-match metric that
+public validation workloads as locality and la-                                            counts a prediction as correct when the normalized
+tency diagnostics (Table 6). For HotpotQA full-                                            gold answer appears anywhere in the generated
+wiki (Yang et al., 2018), each query uses up to five                                       response. We do not report citation-support rate
+
+                                                                                       6
+Table 7: Bounded answer-quality checks with the same                        Table 10: TF-IDF corpus robustness on Config B. This
+evidence set under retrieval order and optimized order.                     run uses 200 queries and 1,000 passages over 20 topics,
+Contains-EM counts a response as correct when the                           without manually imposed burst overlap. Mean adjacent
+normalized gold answer appears anywhere in the output.                      Jaccard is 0.06, and TTFT is in ms.
+
+Check                  Order          EM       Contains EM         F1          Strategy           p50      p95    Mean     vs. Retr.
+Extractive synthetic   Retrieval     1.000         1.000       1.000           No Cache           45.8     54.1    47.2       –
+Extractive synthetic   Optimized     1.000         1.000       1.000
+Two-hop natural        Retrieval     0.675         0.775       0.862
+                                                                               APC+Retrieval      33.9     46.8    34.2    baseline
+Two-hop natural        Optimized     0.675         0.775       0.862           APC+Optimized      24.8     46.5    27.2    +26.8%
+Two-hop reversed       Retrieval     0.625         0.750       0.826
+Two-hop reversed       Optimized     0.625         0.750       0.826
+                                                                            Table 11: Concurrent-load robustness on Config B.
+                                                                            TTFT is average per-request latency in ms over 200
+Table 8: Ordering overhead on Config B. This profil-
+                                                                            queries. The ordering benefit persists across all concur-
+ing run uses 195 post-warmup queries. Optimized or-
+                                                                            rency levels.
+der plus build totals 67 µs (∼26 µs over retrieval order)
+while cutting inference p50 by 29% relative to retrieval
+                                                                            Batch   No Cache     APC+Retr.        APC+Opt.     Improv.
+order; OH is the host-side ordering overhead as a frac-
+tion of total request time.                                                   1        114.7        54.7            50.7          7.3%
+                                                                              2        110.5        48.0            44.3          7.7%
+                                                                              4        103.4        41.6            37.5          9.9%
+Strategy      Order     Build      Gen. (mean)    Gen. (p50)       OH
+                                                                              8        100.9        38.3            35.7          6.8%
+APC+Retr.     4.0 µs   36.3 µs       55.5 ms        58.6 ms    0.07%
+APC+Opt.     22.2 µs   44.4 µs       52.5 ms        41.4 ms    0.13%
+
+
+Table 9: Throughput on Config B. This run uses 200                          Robustness diagnostics. Beyond the controlled
+queries with 50 output tokens each; tok/s counts prompt                     benchmark, the public-data checks clarify a bound-
+plus output tokens. Optimized ordering matches base-                        ary condition rather than establish broad public-
+line APC within 0.4%.                                                       data robustness (Table 6). HotpotQA has essen-
+                                                                            tially no adjacent document reuse in this fixed vali-
+                            Sequential             Batched                  dation slice and therefore shows no speedup; Trivi-
+    Strategy              req/s       tok/s      req/s     tok/s            aQA shows the same low-reuse boundary on public
+    No Cache              1.10       1,270        7.88      9,064           Wikipedia evidence chunks. The NQ-Open latency
+    APC+Retrieval         1.19       1,370       82.05     94,382           workload has modest reuse and shows a 14.0% me-
+    APC+Optimized         1.19       1,371       81.75     94,029
+                                                                            dian TTFT gain.
+                                                                               A second set of diagnostics tests less controlled
+because these prompts ask for short answers rather                          serving conditions. On a diverse Wikipedia-style
+than evidence IDs. This is a narrow claim: position                         synthetic corpus with TF-IDF retrieval and no man-
+can affect long-context QA quality and “lost-in-the-                        ually imposed burst overlap, Table 10 shows that
+middle” behavior (Liu et al., 2024a). Our evidence                          optimized ordering still lowers median TTFT by
+only shows that retrieval order and optimized order                         26.8% over retrieval order. Although the mean
+match on these bounded checks; it does not prove                            adjacent Jaccard is low, repeated topic-specific
+that evidence order never matters.                                          passages still create occasional reusable prefixes,
+                                                                            which the median TTFT captures. The median
+Systems cost. The middleware adds little mea-                               TTFT gain also persists under concurrent batch-
+sured host-side overhead. As shown in Table 8, pro-                         ing, shrinking but staying positive across all tested
+filing on Config B with 195 post-warmup queries                             batch sizes (Table 11), and narrows, though it stays
+shows that greedy ordering plus prompt construc-                            positive, as retrieval latency takes a larger share of
+tion adds about 26 µs per request (roughly 67 µs                            end-to-end time (Table 12).
+total) while reducing inference p50 by 29% relative
+to retrieval order. Throughput stays within 0.4%                            Compute efficiency. TTFT gains align with re-
+of baseline APC in sequential and batched execu-                            duced prefill work. On Config B, optimized or-
+tion (Table 9), so the median TTFT gain does not                            dering avoids 66.3% of median per-request prefill
+reduce serving capacity. Because ordering uses the                          versus 50.1% for retrieval-order APC, and bene-
+existing APC pool rather than adding a separate                             fits 185/195 requests versus 176/195. We use this
+GPU-resident cache, the knowledge tree lives in                             prefill-saved fraction as a compute proxy, not an
+host memory and stays small.                                                energy or carbon measurement (Table 13).
+
+                                                                        7
+Table 12: End-to-end TTFT with retrieval latency on                      ture remains. Although our bounded QA checks
+Config B. This run uses 200 queries and reports TTFT in                  match retrieval-order quality, ordering could af-
+ms. The median TTFT benefit shrinks as retrieval takes
+                                                                         fect tasks driven by positional attention patterns,
+a larger share of total time but stays positive throughout.
+                                                                         reranker order, or structured reasoning chains. We
+     Tret   Batch     APC+Retr.          APC+Opt.     Improv.            fix top-k at 5 in the headline vLLM experiments
+                                                                         to keep oracle search tractable; Table 5 only gives
+             1            69.6             51.8           25.6%
+    10 ms    4            51.8             46.9            9.5%          an initial k ∈ {3, 5, 7, 10} sweep, not a full pro-
+             8            48.9             45.9            6.1%          duction retrieval-depth study. The knowledge tree
+             1            89.7             72.4           19.3%          only approximates true cache state, and the optional
+    30 ms    4            71.8             67.8            5.6%          TTFT-based feedback loop remains an indirect sig-
+             8            68.8             66.8            2.9%
+                                                                         nal of residency. CacheWeaver fits deployment-
+             1            109.3            92.2           15.6%          specific serving, such as customer-service systems,
+    50 ms    4             91.8            87.4            4.8%
+             8             88.7            86.3            2.7%          domain assistants, and enterprise knowledge bases,
+                                                                         where users repeatedly query related topics, rather
+Table 13: Cache-efficiency proxy on Config B (195                        than general assistants handling diverse, uncorre-
+queries). Optimized ordering saves deeper prefill on                     lated queries. Our evaluation is also limited in
+more requests than retrieval order.                                      scale: we do not test large multi-tenant or produc-
+                                                                         tion traces, and we study only a few models and
+Strategy    Saved (p50)    Saved (mean)     Saved (p95)    Benefit
+                                                                         retrieval settings.
+APC+Retr.     50.1%              52.8%        75.6%        176/195
+APC+Opt.      66.3%              57.6%        77.7%        185/195
+                                                                         Future work. The next step is to evaluate
+                                                                         CacheWeaver on real session traces, where tem-
+7      Conclusion                                                        poral locality comes from user behavior rather than
+                                                                         controlled construction. When serving engines ex-
+CacheWeaver reorders retrieved evidence so                               pose direct cache-state signals, the middleware can
+prompts are more likely to match recently cached                         use them to align the knowledge tree with actual
+prefixes, improving KV reuse without changing the                        residency rather than relying only on prompt his-
+serving engine. In APC-based RAG, cache effi-                            tory.
+ciency depends not only on the model or backend
+but also on evidence order, making evidence or-                          Societal impact. This work targets serving effi-
+dering a lightweight scheduling problem between                          ciency rather than application-level decision mak-
+retrieval and serving. The broader implication                           ing, and it does not change the retrieved evidence
+is that efficient grounded generation depends not                        set, model, or safety policy. Lower RAG serv-
+only on retrieval quality and model choice, but                          ing cost, however, can make automated customer-
+also on whether evidence is arranged to preserve                         service and decision-support systems cheaper to
+reusable computational context. A simple greedy                          deploy at larger scale. Such systems should retain
+trie walk reduces median TTFT under locality-                            domain-appropriate human oversight, logging, ac-
+bearing traces, recovers much of the lost locality,                      cess control, and grounding checks. The bounded
+stays close to oracle ordering, adds negligible host-                    answer-quality checks in this paper should not be
+side overhead, and matches retrieval-order answer                        read as a general safety guarantee for downstream
+metrics in our bounded QA checks.                                        applications.
+Limitations. Several limits temper our claims:
+headline traces are synthetic and bursty, and                            References
+the public-data coverage is limited to fixed 200-
+example locality and latency slices rather than a                        Shubham Agarwal, Sai Sundaresan, Subrata Mitra, De-
+                                                                           babrata Mahapatra, Archit Gupta, Rounak Sharma,
+sessionized public trace that jointly reports latency                      Nirmal Joshua Kapu, Tong Yu, and Shiv Saini. 2025.
+and bounded QA metrics. Absolute median TTFT                               Cache-Craft: Managing chunk-caches for efficient
+gains therefore need not transfer unchanged to pro-                        retrieval-augmented generation. Proceedings of the
+duction traffic. The benefit also depends on tempo-                        ACM on Management of Data, 3(3):136:1–136:28.
+ral locality and moderate document overlap: when                         Yunfan Gao, Yun Xiong, Xinyu Gao, Kangxiang Jia,
+overlap is very high, retrieval order often suffices,                      Jinliu Pan, Yuxi Bi, Yi Dai, Jiawei Sun, Meng Wang,
+and when overlap is truly low, little reusable struc-                      and Haofen Wang. 2023. Retrieval-augmented gen-
+
+
+                                                                     8
+  eration for large language models: A survey. CoRR,           Songshuo Lu, Hua Wang, Yutian Rong, Zhi Chen,
+  abs/2312.10997.                                                and Yaohua Tang. 2025. TurboRAG: Accelerating
+                                                                 retrieval-augmented generation with precomputed
+Yinsicheng Jiang, Yeqi Huang, Liang Cheng, Cheng                 KV caches for chunked text. In Proceedings of the
+  Deng, Xuan Sun, and Luo Mai. 2026. ContextPilot:               2025 Conference on Empirical Methods in Natural
+  Fast long-context inference via context reuse. In              Language Processing, pages 6588–6601, Suzhou,
+  Proceedings of Machine Learning and Systems.                   China. Association for Computational Linguistics.
+Chao Jin, Zili Zhang, Xuanlin Jiang, Fangyue Liu, Shu-         vLLM Project. 2025. Automatic Prefix Caching.
+  fan Liu, Xuanzhe Liu, and Xin Jin. 2025. RAGCache:             https://docs.vllm.ai/en/stable/features/automatic_
+  Efficient knowledge caching for retrieval-augmented            prefix_caching/. Accessed: 2026-04-16.
+  generation. ACM Transactions on Computer Systems,
+  44(1):2:1–2:27.                                              An Yang, Baosong Yang, Beichen Zhang, Binyuan
+                                                                 Hui, Bo Zheng, Bowen Yu, Chengyuan Li, Dayi-
+Mandar Joshi, Eunsol Choi, Daniel S. Weld, and Luke              heng Liu, Fei Huang, Haoran Wei, Huan Lin, Jian
+ Zettlemoyer. 2017. TriviaQA: A large scale distantly            Yang, Jianhong Tu, Jianwei Zhang, Jianxin Yang, Ji-
+ supervised challenge dataset for reading comprehen-             axi Yang, Jingren Zhou, Junyang Lin, Kai Dang, and
+ sion. In Proceedings of the 55th Annual Meeting of              23 others. 2024. Qwen2.5 Technical Report. CoRR,
+ the Association for Computational Linguistics (Vol-             abs/2412.15115.
+ ume 1: Long Papers), pages 1601–1611, Vancouver,
+ Canada. Association for Computational Linguistics.            Zhilin Yang, Peng Qi, Saizheng Zhang, Yoshua Bengio,
+                                                                 William Cohen, Ruslan Salakhutdinov, and Christo-
+Tom Kwiatkowski, Jennimaria Palomaki, Olivia Red-                pher D. Manning. 2018. HotpotQA: A dataset for
+  field, Michael Collins, Ankur Parikh, Chris Alberti,           diverse, explainable multi-hop question answering.
+  Danielle Epstein, Illia Polosukhin, Jacob Devlin, Ken-         In Proceedings of the 2018 Conference on Empiri-
+  ton Lee, Kristina Toutanova, Llion Jones, Matthew              cal Methods in Natural Language Processing, pages
+  Kelcey, Ming-Wei Chang, Andrew M. Dai, Jakob                   2369–2380, Brussels, Belgium. Association for Com-
+  Uszkoreit, Quoc Le, and Slav Petrov. 2019. Natu-               putational Linguistics.
+  ral Questions: A benchmark for question answering
+  research. Transactions of the Association for Compu-         Jiayi Yao, Hanchen Li, Yuhan Liu, Siddhant Ray, Yi-
+  tational Linguistics, 7:452–466.                                hua Cheng, Qizheng Zhang, Kuntai Du, Shan Lu,
+                                                                  and Junchen Jiang. 2025. CacheBlend: Fast large
+Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying                      language model serving for RAG with cached knowl-
+ Sheng, Lianmin Zheng, Cody Hao Yu, Joseph E. Gon-                edge fusion. In Proceedings of the Twentieth Euro-
+ zalez, Hao Zhang, and Ion Stoica. 2023. Efficient                pean Conference on Computer Systems, EuroSys ’25,
+ memory management for large language model serv-                 pages 94–109, Rotterdam, Netherlands. Association
+ ing with PagedAttention. In Proceedings of the 29th              for Computing Machinery.
+ Symposium on Operating Systems Principles, SOSP
+ ’23, pages 611–626. Association for Computing Ma-             Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue
+ chinery.                                                         Sun, Jeff Huang, Cody Hao Yu, Shiyi Cao, Christos
+                                                                  Kozyrakis, Ion Stoica, Joseph E. Gonzalez, Clark W.
+Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio              Barrett, and Ying Sheng. 2024. SGLang: Efficient
+  Petroni, Vladimir Karpukhin, Naman Goyal, Hein-                 execution of structured language model programs. In
+  rich Küttler, Mike Lewis, Wen-tau Yih, Tim Rock-               Advances in Neural Information Processing Systems,
+  täschel, Sebastian Riedel, and Douwe Kiela. 2020.              volume 37.
+  Retrieval-augmented generation for knowledge-
+  intensive NLP tasks. In Advances in Neural Infor-
+  mation Processing Systems, volume 33, pages 9459–
+  9474.
+
+Nelson F. Liu, Kevin Lin, John Hewitt, Ashwin Paran-
+  jape, Michele Bevilacqua, Fabio Petroni, and Percy
+  Liang. 2024a. Lost in the middle: How language
+  models use long contexts. Transactions of the Asso-
+  ciation for Computational Linguistics, 12:157–173.
+
+Yuhan Liu, Hanchen Li, Yihua Cheng, Siddhant Ray,
+  Yuyang Huang, Qizheng Zhang, Kuntai Du, Jiayi
+  Yao, Shan Lu, Ganesh Ananthanarayanan, Michael
+  Maire, Henry Hoffmann, Ari Holtzman, and Junchen
+  Jiang. 2024b. CacheGen: KV cache compression
+  and streaming for fast large language model serv-
+  ing. In Proceedings of the ACM SIGCOMM 2024
+  Conference, ACM SIGCOMM ’24, pages 38–56. As-
+  sociation for Computing Machinery.
+
+
+                                                           9
+

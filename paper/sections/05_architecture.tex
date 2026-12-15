@@ -1,0 +1,123 @@
+% -------------------------------------------------
+% Section: Proposed System Architecture
+% -------------------------------------------------
+\section{Proposed System Architecture}
+
+This section describes the proposed two-tier control plane for energy-efficient LLM serving, including the overall architecture, system components, data flow, and the combined J-ROUTE/MDB-Sched design.
+
+\subsection{Overall Architecture}
+
+The proposed system implements a two-tier control plane for energy-efficient LLM serving:
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\linewidth]{fig6_combined_architecture.png}
+\caption{Integrated architecture combining quality-constrained routing (J-ROUTE) and memory-locality scheduling (MDB-Sched) with runtime telemetry feedback.}
+\label{fig:combined-architecture}
+\end{figure}
+
+The two tiers are:
+
+\begin{description}
+  \item [Global tier (lightweight, frequency-aware dispatching):] On each request arrival, the global scheduler performs fast, SLO-safe, energy-aware placement using constant-time lookups from offline profiles and GPU state summaries. It selects an SLO-feasible GPU whose current operating point, available SMs, memory capacity, and queued work best match the incoming request. This avoids placing requests on GPUs where they would either violate SLOs or create unnecessary operating-point mismatch.
+  
+  \item [Local tier (per-GPU, phase-aware runtime adaptation):] Each GPU runs a local scheduler that continuously observes the live batch composition and jointly decides which prefill and decode tasks to run, how to partition SMs among them, and which shared operating point to use. This runtime adaptation tracks prefill/decode shifts and workload drift without relying on static per-model configurations.
+  
+  \item [Cluster-level consolidation (EWR-aware scale-in):] The global scheduler periodically evaluates cluster-wide load to identify opportunities for workload consolidation and deactivating underutilized GPUs via SLO-aware migration with Energy Waste Ratio (EWR) checks.
+\end{description}
+
+Both tiers are unified by the same offline-profiled look-up table (LUT), turning energy and latency reasoning into constant-time table queries plus lightweight state checks that scale with cluster size.
+
+\subsection{System Components}
+
+The system has five major components, implemented as described in the following subsections.
+
+% --- 5.1 Request Input ---
+%\subsection{5.1 Request Input}
+
+% --- 5.2 Request Feature Extraction ---
+%\subsection{5.2 Request Feature Extraction}
+
+% --- 5.3 Candidate-Path Evaluation ---
+%\subsection{5.3 Candidate-Path Evaluation}
+
+% --- 5.4 Quality Estimation ---
+%\subsection{5.4 Quality Estimation}
+
+% --- 5.5 Energy Estimation ---
+%\subsection{5.5 Energy Estimation}
+
+% --- 5.6 J-ROUTE Decision ---
+%\subsection{5.6 J-ROUTE Decision}
+
+% --- 5.7 MDB-Sched Decision ---
+%\subsection{5.7 MDB-Sched Decision}
+
+% --- 5.8 Memory-Locality Information ---
+%\subsection{5.8 Memory-Locality Information}
+
+% --- 5.9 Execution ---
+%\subsection{5.9 Execution}
+
+% --- 5.10 Telemetry ---
+%\subsection{5.10 Telemetry}
+
+% --- 5.11 Feedback ---
+%\subsection{5.11 Feedback}
+
+% --- 5.12 Combined Data Flow ---
+%\subsection{5.12 Combined Data Flow}
+
+% --- 5.13 System Initialization ---
+%\subsection{5.13 System Initialization}
+
+% --- 5.14 Runtime Reconfiguration ---
+%\subsection{5.14 Runtime Reconfiguration}
+
+\subsection{Working Mechanism (Chronological Execution Order)}
+
+The system executes in the following chronological steps:
+
+\begin{enumerate}
+  \item \textbf{Receive input request:} An incoming query $x$ arrives with metadata (question, category, estimated input length).
+  
+  \item \textbf{Extract request features:} Derive features from $x$: input token length, estimated output token length (via prediction with 5\% safety margin), query category, and domain.
+  
+  \item \textbf{Identify feasible inference paths:} Using the offline LUT, query per-GPU state summaries (available SMs, current frequency, memory occupancy) to construct the set of feasible actions $\mathcal{A}(x)$ that satisfy TTFT/TBT SLO constraints under the GPU's current operating point.
+  
+  \item \textbf{Estimate quality and energy:} For each feasible action $a \in \mathcal{A}(x)$, compute the calibrated quality probability $p_{\text{cal}}(C=1 \mid x,a)$ and the expected energy $\mathbb{E}[J(x,a) \mid x]$. The quality probability is derived from benchmark-specific evaluator scores; the energy estimate uses the proxy model $E_{\text{proxy}} = P_{\text{idle}}\cdot\text{latency} + \text{token terms}$.
+  
+  \item \textbf{Apply the quality constraint:} Filter $\mathcal{A}(x)$ to retain only actions where $p_{\text{cal}}(C=1 \mid x,a) \geq \tau$. The threshold $\tau$ is a risk-controlled value (e.g., $\tau = 0.95$); actions below $\tau$ are excluded even if they offer lower energy.
+  
+  \item \textbf{Select a routing decision (J-ROUTE):} From the feasible set, select $a^* = \underset{a \in \text{feasible}}{\arg\min} \; \mathbb{E}[J(x,a) \mid x]$. If no action satisfies the quality constraint, invoke the fallback policy (e.g., select the action with the highest calibrated quality, or route to the largest model).
+  
+  \item \textbf{Pass eligible work to the scheduling layer (MDB-Sched):} Given the selected inference path $a^*$, estimate the memory requirements: KV-cache size $B_{\text{KV}} \approx 2 \cdot L \cdot d_{\text{KV}} \cdot b \cdot n_{\text{tokens}}$, where $L$ is the number of layers, $d_{\text{KV}}$ is the KV head dimension, $b$ is the bytes per element, and $n_{\text{tokens}}$ is the number of tokens. Compute the bytes-moved proxy $\text{deltaB}(r,g) = I[\text{cold\_model}(g)] \cdot W_m + \text{KV\_miss}(r,g) + \text{Spill}(r,g) - \text{PrefixReuse}(r,g)$ for each candidate GPU $g$.
+  
+  \item \textbf{Estimate memory and latency requirements:} Compute the scheduling policy $\pi$ that minimizes $\mathbb{E}[\text{BytesMoved}_{\text{high-cost}}(\pi)]$ subject to TTFT $\leq D_{\text{TTFT}}$ and TBT $\leq D_{\text{TBT}}$.
+  
+  \item \textbf{Schedule according to memory locality:} Select the GPU placement and SM partitioning that minimizes deltaB while satisfying SLO constraints. The local scheduler jointly chooses GPU clock frequency and SM partitioning to minimize energy while meeting the batch's SLO constraints.
+  
+  \item \textbf{Execute the workload:} Dispatch the request to the selected GPU with the allocated SM partition and GPU frequency. Execute prefill and decode tasks with the unified priority score (Slack Consumption Ratio) for batch construction.
+  
+  \item \textbf{Collect runtime telemetry:} After execution, record TTFT, TBT, actual energy consumption (proxy), correctness indicator, and deltaB. Feed these observations into subsequent estimates and decisions.
+  
+  \item \textbf{Periodic consolidation:} Evaluate cluster-wide workload for scale-in opportunities using the EWR metric. If EWR exceeds threshold and capacity planning (with safety margin $\delta = 5\%$) shows the workload can be served with fewer GPUs, trigger SLO-aware migration with EWR-driven swapping.
+\end{enumerate}
+
+\subsection{Data Flow Between J-ROUTE and MDB-Sched}
+
+The data flow between the two contributions is as follows:
+
+1. J-ROUTE receives the request and identifies feasible inference paths, selecting $a^*$ based on quality-constrained energy minimization.
+
+2. J-ROUTE passes the selected path $a^*$ to MDB-Sched, which estimates the memory-locality requirements for the scheduled workload.
+
+3. MDB-Sched computes deltaB for each candidate placement, applies the KV-cache size approximation $B_{\text{KV}} \approx 2 \cdot L \cdot d_{\text{KV}} \cdot b \cdot n_{\text{tokens}}$, and selects the placement minimizing bytes moved on high-cost paths subject to TTFT/TBT SLO constraints.
+
+4. MDB-Sched returns the optimal placement, SM partitioning, and GPU frequency to J-ROUTE's execution layer.
+
+5. The executed workload generates runtime telemetry (TTFT, TBT, proxy energy, deltaB, correctness) that feeds back into both J-ROUTE's quality/energy estimates and MDB-Sched's memory-movement predictions for subsequent requests.
+
+This closed-loop design ensures that routing and scheduling decisions are informed by actual execution outcomes, not just offline profiles.
+
+\clearpage

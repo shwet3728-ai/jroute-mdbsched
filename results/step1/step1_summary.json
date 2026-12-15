@@ -1,0 +1,30 @@
+{
+  "generated_at": "2026-12-06T02:19:38",
+  "step": "Step 1 - mathematical simulation (laptop-friendly)",
+  "location": "/Users/shwet/Device-A/research/energy-efficient-ai/results/step1",
+  "jroute_summary_file": "jroute_math_simulation_summary.json",
+  "mdbsched_summary_file": "mdbsched_math_simulation_summary.json",
+  "jroute_counts": {
+    "total_combinations": 82944,
+    "feasible_decisions": 67584,
+    "fallback_no_feasible": 15360,
+    "constraint_or_math_violations": 0,
+    "feasible_with_energy_saved_vs_always_large": 41472,
+    "feasible_with_quality_ge_large": 32256,
+    "chosen_action_type_counts": {
+      "single": 82944
+    }
+  },
+  "mdbsched_counts": {
+    "total_cases": 768,
+    "feasible_cases": 768,
+    "fallback_no_feasible": 0,
+    "violations": 0,
+    "feasible_with_bytes_saved_vs_cold": 768,
+    "feasible_with_proxy_energy_saved_vs_cold": 768,
+    "feasible_where_min_bytes_also_min_energy": 768,
+    "chosen_placement_counts": {
+      "gpu_hot_same_model_prefix": 768
+    }
+  }
+}

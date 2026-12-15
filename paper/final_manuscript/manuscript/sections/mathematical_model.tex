@@ -1,0 +1,170 @@
+\section{Mathematical Model and Algorithms}
+
+\subsection{J-ROUTE Objective}
+
+For request $x$ and action $a\in A(x)$, J-ROUTE solves
+\begin{equation}
+\begin{aligned}
+a^*(x)=\arg\min_{a\in A(x)}\;& \mathbb{E}[J_{\mathrm{total}}(x,a)\mid x] \\
+\text{s.t.}\;& P(C(x,a)=1\mid x)\ge\tau.
+\end{aligned}
+\label{eq:jr}
+\end{equation}
+The objective uses expected energy because actual energy can vary with runtime state, cache hits, and output length. The constraint uses correctness probability because the router decides before observing the final answer.
+
+The total energy can be decomposed as
+\begin{equation}
+\begin{aligned}
+J_{\mathrm{total}}(x,a)=&J_{\mathrm{router}}+J_{\mathrm{prefill}}+J_{\mathrm{decode}}\\
+&+J_{\mathrm{verify}}+J_{\mathrm{tools}}\\
+&+J_{\mathrm{retry/escalation}}+J_{\mathrm{host}}.
+\end{aligned}
+\label{eq:jtotal}
+\end{equation}
+Any term may be zero for an action that does not use that component. In a measured deployment, terms are obtained from instrumentation. In this project, $J_{\mathrm{total}}$ is approximated by $E_{\mathrm{proxy}}$ (Eq.~\eqref{eq:eproxy}) in local runs and by parameterized proxy values in simulation.
+
+\subsection{Cascade Energy and Success}
+
+For a cascade action with stages $i=1,\ldots,k$ (e.g., small model then large model), the expected energy is
+\begin{equation}
+\mathbb{E}[J_{\mathrm{total}}(x,a)] = \sum_{i=1}^{k} P(\mathrm{reach}_i \mid x,a)\,\mathbb{E}[J_i(x)\mid x,\mathrm{reach}_i].
+\label{eq:cascade-energy}
+\end{equation}
+Here $P(\mathrm{reach}_i\mid x,a)$ is the probability that stage $i$ executes. For a two-stage cascade, $P(\mathrm{reach}_1)=1$ and $P(\mathrm{reach}_2)$ is the escalation probability.
+
+The success probability is
+\begin{equation}
+P(C=1\mid x,a)=\!\sum_{i=1}^{k}\! P(\mathrm{reach}_i,\mathrm{accept}_i,\mathrm{correct}_i\mid x,a).
+\label{eq:cascade-success}
+\end{equation}
+This expression is model-agnostic; a concrete implementation must define acceptance and escalation rules. The Step 1 v2 simulation used an explicit accept-gate proxy: if a stage's predicted correctness proxy passes threshold, it is accepted; otherwise it escalates; if no stage is accepted, the last stage output is used. This is a simulation assumption, not a claim about real verifier behavior.
+
+\subsection{Practical Estimator Form}
+
+The deployable form replaces unknowns with estimators:
+\begin{equation}
+\begin{aligned}
+\widehat{a}(x)=\arg\min_{a\in A(x)}\;& \widehat{J}(x,a)\\
+\text{s.t.}\;& p_{\mathrm{cal}}(C=1\mid x,a)\ge t_\tau.
+\end{aligned}
+\label{eq:practical}
+\end{equation}
+The threshold $t_\tau$ may include a safety margin over $\tau$ to compensate for calibration error. If calibration is poor, $t_\tau$ should be more conservative.
+
+\subsection{Calibration and Uncertainty}
+
+Raw confidence scores are often miscalibrated. Therefore, $p_{\mathrm{cal}}$ should be obtained by post-hoc calibration (e.g., temperature scaling, isotonic regression, or binning-based calibration) on labeled validation data. The project does not implement this calibration; it is required future work. Without calibration, a router may route too aggressively to cheap actions.
+
+When no action satisfies Eq.~\eqref{eq:practical}, fallback is required:
+\begin{equation}
+ a_{\mathrm{fb}}(x)=\arg\max_{a\in A(x)} p_{\mathrm{cal}}(C=1\mid x,a),
+\label{eq:fallback}
+\end{equation}
+with ties broken by lower $\widehat{J}(x,a)$. This preserves a safety-first policy.
+
+\subsection{MDB-Sched Objective}
+
+MDB-Sched selects a schedule/placement policy $\pi$:
+\begin{equation}
+\begin{aligned}
+\min_{\pi}\;& \mathbb{E}[\mathrm{BytesMoved}_{\mathrm{hi\_cost}}(\pi)]\\
+\text{s.t.}\;& TTFT(\pi)\le D_{TTFT},\; TBT(\pi)\le D_{TBT}.
+\end{aligned}
+\label{eq:mdb}
+\end{equation}
+The bytes term is decomposed by Eq.~\eqref{eq:bytes}. For a request $r$ and placement $g$, a practical score is
+\begin{equation}
+\begin{aligned}
+\delta B(r,g)=&\mathbb{I}[\mathrm{cold}(g)]W_m + B_{\mathrm{KVmiss}}(r,g)\\
+&+B_{\mathrm{spill}}(r,g)-B_{\mathrm{reuse}}(r,g).
+\end{aligned}
+\label{eq:deltab}
+\end{equation}
+The selected placement is
+\begin{equation}
+ g^*(r)=\arg\min_{g\in G_{\mathrm{feasible}}(r)} \delta B(r,g).
+\label{eq:gstar}
+\end{equation}
+$G_{\mathrm{feasible}}(r)$ contains placements satisfying SLO and memory constraints.
+
+\subsection{KV-Cache Derivation}
+
+For each token in each layer, the cache stores key and value vectors. If $d_{kv}$ is the per-token KV dimension in bytes-equivalent elements and $b$ bytes are used per element, then per token per layer bytes are $2\cdot d_{kv}\cdot b$. Across $L$ layers and $n_{\mathrm{tokens}}$ tokens:
+\begin{equation}
+B_{\mathrm{KV}} \approx 2L d_{kv} b n_{\mathrm{tokens}}.
+\label{eq:kvderive}
+\end{equation}
+If the model uses $H_{kv}$ heads of dimension $D_h$, then $d_{kv}=H_{kv}D_h$ and
+\begin{equation}
+B_{\mathrm{KV}} \approx 2L H_{kv} D_h b\, n_{\mathrm{tokens}}.
+\label{eq:kvderive2}
+\end{equation}
+For batch $B_{batch}$, multiply by $B_{batch}$ as an upper-bound working-set approximation. GQA/MQA reduces $H_{kv}$ relative to full attention heads.
+
+\subsection{Algorithm 1: J-ROUTE}
+
+\begin{algorithm}[!htbp]
+\caption{J-ROUTE routing decision}
+\label{alg:jroute}
+\begin{algorithmic}[1]
+\Require request $x$, actions $A(x)$, threshold $\tau$, margin $m$
+\Ensure selected action $a^*$
+\State $F \gets \emptyset$; $t_\tau \gets \min(1,\tau+m)$
+\For{each $a \in A(x)$}
+  \State estimate $\widehat{J}(x,a)$ and $p_{\mathrm{cal}}(C=1\mid x,a)$
+  \If{$p_{\mathrm{cal}}(C=1\mid x,a) \ge t_\tau$}
+    \State $F \gets F \cup \{a\}$
+  \EndIf
+\EndFor
+\If{$F \neq \emptyset$}
+  \State $a^* \gets \arg\min_{a\in F} \widehat{J}(x,a)$
+\Else
+  \State $a^* \gets \arg\max_{a\in A(x)} p_{\mathrm{cal}}(C=1\mid x,a)$
+\EndIf
+\State \Return $a^*$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Algorithm 2: MDB-Sched}
+
+\begin{algorithm}[!htbp]
+\caption{MDB-Sched placement decision}
+\label{alg:mdb}
+\begin{algorithmic}[1]
+\Require request $r$, candidate placements $G$, SLOs $D_{TTFT},D_{TBT}$
+\Ensure selected placement $g^*$
+\State $G_f \gets \emptyset$
+\For{each $g \in G$}
+  \State estimate $\delta B(r,g), TTFT(r,g), TBT(r,g)$
+  \If{$TTFT(r,g)\le D_{TTFT}$ and $TBT(r,g)\le D_{TBT}$ and memory feasible}
+    \State $G_f \gets G_f \cup \{g\}$
+  \EndIf
+\EndFor
+\If{$G_f \neq \emptyset$}
+  \State $g^* \gets \arg\min_{g\in G_f} \delta B(r,g)$
+\Else
+  \State $g^* \gets$ safest feasible/fallback placement
+\EndIf
+\State \Return $g^*$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Algorithm 3: Combined Workflow}
+
+\begin{algorithm}[!htbp]
+\caption{Combined J-ROUTE + MDB-Sched workflow}
+\label{alg:combined}
+\begin{algorithmic}[1]
+\Require request $x$
+\State extract features (length, context, uncertainty, prefix, SLO)
+\State $a^* \gets \mathrm{JROUTE}(x,A(x),\tau,m)$
+\State $g^* \gets \mathrm{MDBSCHED}(x,G,D_{TTFT},D_{TBT})$
+\State execute $a^*$ on $g^*$
+\State record latency, tokens, proxy energy, and decision logs
+\State update calibration/scheduler statistics (future online loop)
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Optimality and Proof Status}
+
+The optimality claim is conditional. If $\widehat{J}(x,a)=\mathbb{E}[J_{\mathrm{total}}(x,a)\mid x]$ and $p_{\mathrm{cal}}(C=1\mid x,a)=P(C(x,a)=1\mid x)$ for all actions, and the feasible set is non-empty, then J-ROUTE returns an optimal feasible action by definition of constrained minimization. In practice, estimators are noisy and may be miscalibrated, so optimality is not guaranteed. Similarly, MDB-Sched is optimal over the evaluated candidate set only when $\delta B$, TTFT, and TBT estimates are accurate and the candidate set includes the true best feasible placement. No global physical optimality is claimed.

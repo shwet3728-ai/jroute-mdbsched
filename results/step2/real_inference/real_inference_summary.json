@@ -1,0 +1,54 @@
+{
+  "generated_at": "2026-12-06T11:43:07.086214",
+  "model": "qwen2.5-coder:3b",
+  "machine": "MacBook Air M3 8GB (local, no NVIDIA/NVML)",
+  "sample_n_requested": 20,
+  "real_llm_calls": 40,
+  "questions_with_real_inference": 20,
+  "routing_direction_summary": {
+    "always_small": {
+      "n": 20,
+      "correct_n": 6,
+      "incorrect_n": 10,
+      "unknown_n": 4,
+      "accuracy_on_known": 0.375,
+      "avg_E_proxy_j": 3.80327,
+      "avg_latency_s": 0.45719
+    },
+    "always_large": {
+      "n": 20,
+      "correct_n": 6,
+      "incorrect_n": 10,
+      "unknown_n": 4,
+      "accuracy_on_known": 0.375,
+      "avg_E_proxy_j": 60.76831,
+      "avg_latency_s": 7.165195
+    },
+    "heuristic_cascade": {
+      "n": 20,
+      "correct_n": 6,
+      "incorrect_n": 10,
+      "unknown_n": 4,
+      "accuracy_on_known": 0.375,
+      "avg_E_proxy_j": 45.68034,
+      "avg_latency_s": 5.386355
+    },
+    "jroute_proxy": {
+      "n": 20,
+      "correct_n": 6,
+      "incorrect_n": 10,
+      "unknown_n": 4,
+      "accuracy_on_known": 0.375,
+      "avg_E_proxy_j": 60.76831,
+      "avg_latency_s": 7.165195
+    }
+  },
+  "limitations": [
+    "Only one local model installed; small/large are prompt-mode proxies, not different models.",
+    "Energy is proxy (P_idle*latency + token terms), NOT measured hardware joules.",
+    "Scheduling is proxy simulation, not real KV/HBM byte counters.",
+    "Sampled run, not full 10k x 4 real-model-direction matrix.",
+    "External GPU server + NVML/DCGM + multiple real models needed for physical validation."
+  ],
+  "full_run_command": "SAMPLE_N=10000 python3 scripts/run_real_llm_sample.py (slow on this laptop)"
+}

@@ -1,0 +1,97 @@
+{
+  "generated_at": "2026-12-06T02:19:38",
+  "what": "J-ROUTE mathematical PnC simulation",
+  "parameter_sets": {
+    "small": {
+      "name": "small",
+      "p_correct": [
+        0.4,
+        0.6,
+        0.8
+      ],
+      "E_j": [
+        1.0,
+        2.0
+      ],
+      "latency_s": [
+        0.5,
+        1.0
+      ]
+    },
+    "medium": {
+      "name": "medium",
+      "p_correct": [
+        0.6,
+        0.8,
+        0.9
+      ],
+      "E_j": [
+        3.0,
+        5.0
+      ],
+      "latency_s": [
+        1.0,
+        2.0
+      ]
+    },
+    "large": {
+      "name": "large",
+      "p_correct": [
+        0.85,
+        0.95,
+        0.99
+      ],
+      "E_j": [
+        8.0,
+        12.0
+      ],
+      "latency_s": [
+        2.0,
+        3.5
+      ]
+    },
+    "taus": [
+      0.7,
+      0.8,
+      0.9
+    ],
+    "t_tau_margins": [
+      0.0,
+      0.05
+    ],
+    "verify_overhead_j": [
+      0.05,
+      0.2
+    ],
+    "accept_thresholds": [
+      0.5,
+      0.7
+    ],
+    "router_overhead_j": [
+      0.01,
+      0.05
+    ],
+    "cascade_lengths": [
+      2,
+      3
+    ],
+    "cascade_order": "all permutations (PnC) of 2 and 3 models from [small,medium,large]"
+  },
+  "counts": {
+    "total_combinations": 82944,
+    "feasible_decisions": 67584,
+    "fallback_no_feasible": 15360,
+    "constraint_or_math_violations": 0,
+    "feasible_with_energy_saved_vs_always_large": 41472,
+    "feasible_with_quality_ge_large": 32256,
+    "chosen_action_type_counts": {
+      "single": 82944
+    }
+  },
+  "notes": [
+    "This is a mathematical/proxy simulation, not real hardware measurement.",
+    "Cascade accept rule is simplified for math checking: accept when p_correct >= accept_threshold.",
+    "Real system must use calibrated p_cal and measured J_total.",
+    "All permutations were included intentionally (PnC) including non-sensible orders; results show which are selected/feasible."
+  ]
+}

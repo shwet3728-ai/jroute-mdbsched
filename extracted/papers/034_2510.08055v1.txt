@@ -1,0 +1,863 @@
+                                            F ROM T OKENS TO L AYERS : R EDEFINING S TALL -F REE S CHEDULING FOR
+                                                           LLM S ERVING WITH L AYERED P REFILL
+
+
+                                                               Gunjun Lee 1 Jiwon Kim 1 Jaiyoung Park 1 Younjoo Lee 1 Jung Ho Ahn 1
+
+
+                                                                                                    A BSTRACT
+                                                Large Language Model (LLM) inference in production must meet stringent service-level objectives for both
+                                                time-to-first-token (TTFT) and time-between-token (TBT) while maximizing throughput under fixed compute,
+
+
+
+
+arXiv:2510.08055v1 [cs.LG] 9 Oct 2025
+                                                memory, and interconnect budgets. Modern serving systems adopt stall-free scheduling techniques such as
+                                                chunked prefill, which splits long prompt processing along the token dimension and interleaves prefill with
+                                                ongoing decode iterations. While effective at stabilizing TBT, chunked prefill incurs substantial overhead in
+                                                Mixture-of-Experts (MoE) models: redundant expert weight loads increase memory traffic by up to 39% and
+                                                inflate energy consumption. We propose layered prefill, a new scheduling paradigm that treats transformer layer
+                                                groups as the primary scheduling unit. By vertically partitioning the model into contiguous layer groups and
+                                                interleaving prefill and decode across the groups, layered prefill sustains stall-free decoding while eliminating
+                                                chunk-induced MoE weight reloads. It reduces off-chip bandwidth demand, lowering TTFT by up to 70%,
+                                                End-to-End latency by 41% and per-token energy by up to 22%. Evaluations show that layered prefill consistently
+                                                improves the TTFT–TBT Pareto frontier over chunked prefill, reducing expert-load traffic and energy cost while
+                                                maintaining stall-free decoding. Overall, shifting the scheduling axis from tokens to layers unlocks a new operating
+                                                regime for high-efficiency, energy-aware LLM serving in co-located environments.
+
+                                        1       I NTRODUCTION                                               subset of experts. Because only a fraction of experts are
+                                                                                                            activated per token, the number of arithmetic operations per
+                                        Transformer-based (Vaswani et al., 2017) large language             token remains comparable to a standard FFN block, while
+                                        models (LLMs) have demonstrated remarkable performance              the total parameter count can grow dramatically. This sparse
+                                        across domains once thought to require exclusively human            activation enables models to scale to trillions of parameters,
+                                        capabilities, including question answering, code generation,        which in turn translates into consistent improvements in
+                                        and mathematical problem solving (Guo et al., 2025; Yang            downstream performance (Shazeer et al., 2017; Lepikhin
+                                        et al., 2025; Agarwal et al., 2025). Beyond solving discrete        et al., 2021; Fedus et al., 2022).
+                                        tasks, they are now widely used to assist or automate work
+                                        ranging from complex reasoning to repetitive operations.            LLM inference is governed by two stages that stress dif-
+                                        Rapid adoption of LLMs has led cloud providers to build             ferent hardware bottlenecks. The prefill stage processes
+                                        massive accelerator clusters, or AI factories, and has si-          the entire input sequence at once to create the key-value
+                                        multaneously sparked intensive systems research on LLM              (KV) cache and generate the first output token. Since LLM
+                                        serving (Pope et al., 2022; Zhong et al., 2024; Mitra et al.,       weights are reused over all tokens of an input prompt, this
+                                        2025; Yun et al., 2025; Yu et al., 2022; Agrawal et al., 2024).     stage is typically compute-bound. The decode stage then
+                                                                                                            forwards the last token, updates the KV cache, and gener-
+                                        LLM performance improves consistently with model size,              ates the next output token, repeating the process one token
+                                        and Mixture-of-Experts (MoE) has emerged as the domi-               at a time. This stage is typically memory-bound as it in-
+                                        nant strategy for scaling. Instead of a single feed-forward         volves loading the key-value cache and other parameters
+                                        network (FFN) block, MoE replaces it with multiple experts          for each token being generated. Consequently, batching is
+                                        and a routing mechanism that assigns each token to a small          highly effective for decode, where weight reuse improves
+                                            1
+                                             Seoul National University, Seoul, South Korea. Cor-            throughput, but provides little benefit for prefill, creating an
+                                        respondence to: Gunjun Lee <kevin970401@snu.ac.kr>, Ji-             inherent asymmetry in LLM serving.
+                                        won Kim <jeewonbob@gmail.com>, Jaiyoung Park <jy-
+                                        park@snu.ac.kr>, Younjoo Lee <younjoo0614@snu.ac.kr>,               LLM serving performance is primarily characterized by two
+                                        Jung Ho Ahn <gajh@snu.ac.kr>.                                       latency metrics: time to first token (TTFT) and time between
+                                                                                                            token (TBT). TTFT measures the total time from a request’s
+                                                                                                            arrival to the generation of its first token, encompassing
+                From Tokens to Layers: Redefining Stall-Free Scheduling for LLM Serving with Layered Prefill
+
+both the queuing and prefill phases. TBT is the time interval         • We treat layer as a first-class scheduling unit and en-
+between subsequent output token generations during the                  force a one-group-per-iteration rule that preserves stall-
+decode phase, which reflects how the system can sustain                 free decoding.
+token generation once the first token has been produced.
+                                                                      • We eliminate chunk-amplified MoE weight reloads
+The dual goals of maintaining stable TTFT and TBT are                   through layered prefill, systematically reducing redun-
+often in conflict. If prefill work cannot be sufficiently over-         dant parameter traffic and improving the TTFT–TBT
+lapped with decode, the additional work inflates per-step               trade-off in long-context, small-batch settings.
+latency and triggers TBT violations. This constraint forces
+a trade-off: either tolerate higher TTFT (e.g., by deferring          • We reduce energy consumption during serving by cut-
+or batching prefill) or sacrifice throughput (e.g., by reduc-           ting redundant MoE reloads, lowering off-chip param-
+ing concurrency or batch size). Thus, the core challenge in             eter movement, and decreasing GPU DRAM activity.
+LLM serving is to push the Pareto frontier among TTFT,
+TBT, and throughput under fixed hardware resources.               2     L ARGE L ANGUAGE M ODEL (LLM)
+Early serving systems such as FasterTransformer (NVIDIA,          2.1   LLM Architecture
+2019) adopted a straightforward approach: process requests
+from start to finish in fixed batches. This guarantees stall-     Contemporary LLMs such as GPT (Brown et al., 2020;
+free decoding and stable TBT, but new requests must wait          Achiam et al., 2024), Llama (Grattafiori et al., 2024), and
+until the current batch completes, inflating TTFT. More           Qwen (Yang et al., 2025) typically adopt a decoder-only
+fine-grained schedulers, such as those in Orca (Yu et al.,        Transformer architecture (Vaswani et al., 2017). A model
+2022) and vLLM (Kwon et al., 2023), moved to iteration-           maps a sequence of token IDs into continuous vector repre-
+level scheduling. Specifically, Orca’s continuous batching        sentations, processes them through a stack of Transformer
+inserts prefill of new requests immediately after each decode     decoder blocks, and finally projects the resulting hidden
+iteration, reducing TTFT while preserving throughput via a        states into vocabulary logits to predict the next tokens.
+steady pool of active decode work.                                Each decoder block follows the same structure: a self-
+The shift towards long prompts, however, exposed a new            attention layer followed by a feed-forward network (FFN),
+bottleneck: decode batches often stall while waiting for a        with residual connections and normalization applied around
+single, large prefill to finish, triggering TBT SLO violations.   both. Self-attention enables each token (represented as a
+Chunked prefill (Agrawal et al., 2024) addresses this by          vector) to integrate contextual information from earlier to-
+splitting long prompts into smaller chunks and interleaving       kens in the sequence. It projects input hidden states to query,
+their prefills with decode. By keeping per-iteration prefill      key, and value matrices via learned projection weights (WQ ,
+work within the available slack, chunked prefill suppresses       WK , WV ), applies a causal mask to ensure that tokens at-
+TBT spike and restores stall-free execution.                      tend only to past and current positions, and derives attention
+                                                                  weights through softmax-normalized dot products between
+However, this benefit of chunking comes with a structural         queries and keys. These weights guide a weighted sum over
+cost in MoE models. Dividing by tokens forces each chunk          the values, producing a context-aware token representation.
+to traverse the same transformer layers and repeatedly reload     A rich line of work accelerates the attention operator—for
+expert weights, amplifying expert-load counts; the problem        example, FlashAttention and its successors (Dao et al., 2022;
+is exacerbated as chunk size shrinks to meet tight TBT SLOs.      Dao, 2024; Shah et al., 2024)—which reduce attention I/O
+In contrast, scheduling on layer boundaries aligns with MoE       and improve kernel efficiency on modern AI accelerators,
+expert load units and eliminates redundant KV-cache scans         such as GPUs (Choquette, 2023; Tirumala & Wong, 2024)
+and weight loads, while still allowing stall-free execution.      and TPUs (Jouppi et al., 2023; Norrie et al., 2021).
+This paper proposes layered prefill, which treats the layer       FFN refines each token’s hidden state independently. It
+dimension rather than the prompt (token) dimension as the         consists of two or more fully connected (FC) layers with
+primary scheduling resource. The decoder stack is divided         non-linear activations, such as ReLU or SwiGLU (Shazeer,
+into G contiguous layer groups. In each iteration, prefill is     2020). Conventionally, the first FC layer expands the hidden
+performed alongside decode for exactly one group, while the       dimension by a factor of 2–4 to increase representational
+remaining groups perform decode only. This design ensures         capacity, while the last layer projects it back to the original
+that prefill completes in exactly G iterations without stalling   size to preserve dimensional consistency across layers.
+decode. During prefill, each layer is traversed exactly once,
+which fundamentally avoids memory-access amplification            2.2   LLM Inference Structure: Prefill and Decode
+from repeatedly loading experts.
+                                                                  An ordinary LLM inference—unless using diffusion or sim-
+Our contributions are as follows:                                 ilar methods—is autoregressive; it generates output tokens
+                 From Tokens to Layers: Redefining Stall-Free Scheduling for LLM Serving with Layered Prefill
+
+one by one while depending on previously generated tokens.         since decode requests are no longer blocked behind lengthy
+The process consists of multiple passes through a full stack       prefills. Further, by setting the chunk size—typically 256 or
+of decoder blocks, referred to as iterations. These iterations     512 tokens—the scheduler both satisfies the TBT constraint
+are grouped into two distinct stages: prefill and decode.          and distributes prefill work more evenly across iterations,
+                                                                   which improves hardware utilization.
+The prefill stage corresponds to the first iteration. It pro-
+cesses the entire sequence of prompt tokens in parallel along      As depicted in Figure 1 (left), chunked prefill processes
+the sequence dimension, passing all tokens through every           one chunk per iteration, processing all decoder layers of
+decoder block. This stage achieves the high compute uti-           the current chunk before moving to the next one. Each
+lization of AI accelerators due to its parallelism (Du et al.,     chunk reuses the KV cache from preceding chunks, contin-
+2025); however, it also incurs high latency as all prompt          uing until full prompt is processed. To improve efficiency,
+tokens must be processed before producing the first output         short requests may be coalesced into a single chunk. The
+token (TTFT).                                                      chunk size is capped to meet tail-latency SLOs, limiting
+                                                                   per-iteration batch size. Consequently, chunked prefill sig-
+The decode stage consists of all subsequent iterations, each
+                                                                   nificantly improves service-level objectives (e.g., TTFT and
+generating a new token per request. As the sequence length
+                                                                   TBT), and we adopt it as the baseline in our evaluation.
+per iteration is only one token, compute units are underuti-
+lized (Park et al., 2024), and efficiency depends heavily on
+memory access patterns. To improve utilization, systems            2.4   Recent Trends in LLM Architecture and Usage
+typically batch decode iterations from multiple requests.          Mixture of Experts (MoE): MoE architectures (Shazeer
+                                                                   et al., 2017; Lepikhin et al., 2021; Fedus et al., 2022) have
+2.3       Prior LLM Serving Approaches and Challenges              emerged as a promising approach to scaling model size
+                                                                   without proportionally increasing computational complexity.
+LLM serving systems have evolved rapidly to sustain grow-
+                                                                   Unlike dense FFNs, which activate all parameters even with
+ing request volumes under strict latency service level ob-
+                                                                   small decode batches, MoE routes tokens to a small subset of
+jectives (SLOs). A series of recent works (Yu et al., 2022;
+                                                                   independent FFNs, referred to as experts, via routers. This
+Kwon et al., 2023; Agrawal et al., 2024; Zhong et al., 2024;
+                                                                   sparsity efficiently scales parameter count by activating only
+Patel et al., 2024; Mitra et al., 2025; Kamath et al., 2025;
+                                                                   a fraction of the model’s parameters per token; however,
+Wang et al., 2025a) proposed increasingly sophisticated
+                                                                   it also introduces challenges in scheduling and memory
+scheduling policies aimed at improving utilization while
+                                                                   access (Zoph et al., 2022; Rajbhandari et al., 2022).
+preserving responsiveness.
+                                                                   Long Context: Recent LLM workloads involve processing
+Early systems such as FasterTransformer (NVIDIA, 2019)
+                                                                   much longer input prompts than in the past. Prior systems
+relied on static or per-request batching: each batch was fixed
+                                                                   typically handled prompts in hundreds of tokens (Brown
+and processed independently, without dynamically merg-
+                                                                   et al., 2020), whereas modern applications driven by multi-
+ing arriving requests. While straightforward to implement,
+                                                                   turn conversations, retrieval-augmented generation, and
+this design yields poor hardware utilization in the decode
+                                                                   chain-of-thought style reasoning require contexts of tens of
+stage, where only a small number of vectors are processed
+                                                                   thousands of tokens. This trend is accelerated by the deploy-
+concurrently, and decode batches can stall behind long pre-
+                                                                   ment of long-context LLMs such as Claude 3 (Anthropic,
+fills, causing high time-between-token (TBT) latency for
+                                                                   2024), Gemini 2.5 (Comanici et al., 2025), GPT-OSS (Agar-
+concurrent requests.
+                                                                   wal et al., 2025), and DeepSeek-R1 (Guo et al., 2025), ex-
+To mitigate these inefficiencies, systems such as Orca (Yu         ceeding a 100k-token context window. Consequently, the
+et al., 2022) introduced continuous batching, which merges         prefill stage has become more computationally expensive
+prefill and decode requests and schedules them together            and memory-intensive, exacerbating the bottlenecks in con-
+at the iteration level, substantially improving inference          temporary, co-located serving systems where both prefill
+throughput. However, this approach still suffers from stalls       and decode are processed by the same AI accelerators.
+when long prefills delay subsequent decode steps.
+                                                                   These advances in LLM architecture and workloads both
+Sarathi-Serve (Agrawal et al., 2024) addresses this issue          increase the computational and memory demands of LLM
+through chunked prefill. Instead of processing an entire long      serving, underscoring the need for new scheduling and par-
+input in one pass, the sequence is split into smaller chunks       allelism techniques to maintain SLO compliance.
+that are interleaved with decode requests to form hybrid
+batches. This restructuring enables stall-free1 execution,         2.5   Energy Consumption in LLM Serving
+      1
+    We define stall-free scheduling as the state where, for each   Power and energy efficiencies are first-order concerns for
+request, every TBT does not exceed a model-specific threshold.     large-scale LLM serving. Beyond meeting latency-oriented
+                                From Tokens to Layers: Redefining Stall-Free Scheduling for LLM Serving with Layered Prefill
+
+                           Service-Level Objectives                         Chunked Prefill Scheduling                                            1st chunk
+                                                                                                                                                                  1
+                                                                                                                                                                                 LLM Model
+
+                                 Is there
+
+
+
+                                                                                                                                   hybrid batch
+  Prefill             enque
+                                 caffeine-                                                                         1st chunk
+  queue                            free
+                                                                                      Prefill
+                                                                                                                                                  2nd chunk
+                                                                                                                                                                  2
+                                 matcha?              LLM                                                          2nd chunk                                                     LLM Model
+                                                      Model                          request                            ⋮
+
+   decode                                                                                                          nth chunk                                  ⋮
+                                                                                                                                                  nth chunk       n
+  requests                                                                                                                                                                       LLM Model
+                                     Time-between-token (TBT)
+
+                                     Time-to-first-token (TTFT)
+                                                                            Layered Prefill Scheduling
+                              LLM Model Execution                                                                                                                 1    1st     2nd            nth
+                                                                                                       LLM Model                                                      Layer   Layer          Layer
+                                                                                                                                                                      Group   Group
+                                                                                                                                                                                        …    Group
+
+                                                                             embed
+                                                                                                ⋯            …
+                                                                                                                                                                  2    1st     2nd            nth
+
+
+
+   embedding
+               Attention                         Layer 2          Layer L
+                                                                                                                                                                      Layer                  Layer
+                                                                                                                                                                              Layer     …
+                               FFN                         …                                                                                                          Group   Group          Group
+
+
+                                                                                                                                                         ⋮
+                                                                                      1st            2nd                  nth                                          1st     2nd            nth
+                                                                                                                                                                  n
+                                                                                     Layer          Layer   …            Layer                                        Layer   Layer          Layer
+                                                                                     Group          Group                Group                                        Group   Group     …    Group
+
+
+
+
+Figure 1. (Upper right) Per iteration, chunked prefill splits an input prompt into multiple chunks, and at each iteration one chunk is
+processed in order from the beginning with the decode. (Lower right) For layered prefill, exactly one layer group performs both prefill and
+decode, while the others perform decode only. Prefill advances by one group per iteration, maintaining stall-free decoding.
+
+
+SLOs, service providers must minimize the energy required                                                            means that the system utilizes both memory and compute
+to serve requests for saving both operating cost and carbon                                                          efficiently. Modern AI accelerators typically have ridge
+footprint (Stojkovic et al., 2025).                                                                                  points on the order of 100 to 300 Op/B (Yun et al., 2025).
+                                                                                                                     This implies a batch size of roughly 200 to 600 for a 2-byte
+Energy Breakdown and Accounting: The energy cost of
+                                                                                                                     datatype.
+LLM serving on AI accelerators can primarily be viewed as
+the sum of four components: (i) a static baseline that keeps                                                         With this in mind, although MoE activates only a subset
+the device active even when idle, (ii) compute energy domi-                                                          of experts per token, whether this sparsity actually reduces
+nated by matrix–multiply/accumulate engines (e.g., Tensor                                                            latency and energy in serving system requires careful anal-
+Cores in GPUs (Navarro et al., 2020; Hanindhito & John,                                                              ysis. Consider an MoE model with 128 experts and top-
+2024) and MXUs from TPUs (Armoni, 2023; Wang et al.,                                                                 k of 8 such as Qwen3-30B-A3B. For an input prompt of
+2020)), (iii) memory energy from moving parameters and                                                               2048 tokens, each expert on average processes about 128
+KV cache through the memory hierarchy (on-chip SRAM                                                                  tokens. This falls below the ridge point of contemporary
+and off-chip DRAM such as HBM or GDDR), and (iv) com-                                                                accelerators, so each expert’s FC compute remains memory-
+munication energy from interconnects that link devices or                                                            bound and end-to-end latency and energy are dominated by
+hosts (e.g., NVLink, PCIe, InfiniBand, and Ethernet).                                                                loading MoE weights from HBM. Making MoE computa-
+                                                                                                                     tion compute-bound requires more than 8192 tokens, which
+In practice, data movement accounts for a large share of en-
+                                                                                                                     would cause a sharp increase in latency (TBT).
+ergy, since each generated token repeatedly rereads substan-
+tial portions of the model parameters. This observation can
+be verified by comparing the power consumption of a 4-bit                                                             3          L IMITATIONS OF C HUNKED P REFILL ON
+quantized model (W4A16) with that of a higher-precision                                                                          LLM S WITH M O E
+counterpart (Shi & Ding, 2025). A practical accounting,
+thus, is to track the total bytes moved at each level of the                                                          3.1        MoE Weight Load Model
+memory hierarchy and multiply by the empirically measured                                                             Chunked prefill introduces a conflict for MoE layers. To sat-
+energy-per-byte for that level, with the off-chip DRAM term                                                           isfy tail-latency SLOs, a chunked prefill scheduler limits per-
+typically setting the overall scale.                                                                                  iteration batch sizes (§5.2) whereas efficient MoE weight-
+MoE Implications: Whether the GEMM is compute-bound                                                                   loading requires much larger batches to maximize reusing
+or memory-bound can be checked by comparing the batch-                                                                loaded experts. This mismatch makes expert weights
+implied arithmetic intensity against the accelerator’s ridge                                                          broadly activated but poorly reused, leaving execution bot-
+point. The ridge point is defined as peak arithmetic through-                                                         tlenecked by memory traffic rather than computation.
+put divided by peak memory bandwidth and marks the Op-                                                                Suppose a batch size is 128, top-k is 8, and the number
+per-Byte (Op/B) at which execution shifts from memory-                                                                of experts is 128; on average, only 8 samples are routed
+bound to compute-bound. Operating near the ridge point                                                                to each expert per iteration. Eight is far below the ridge
+                 From Tokens to Layers: Redefining Stall-Free Scheduling for LLM Serving with Layered Prefill
+                                                                                                     MoE Load                                       Runtime per Operation
+                                                                                      800
+Table 1. Expert weight coverage ratio as a function of decode batch                                   Total MoE load                                                          Etc
+                                                                                                      Per-chunk MoE load                   500                                MoE
+size, measured on Qwen with the ShareGPT dataset.                                     600
+
+
+
+                                                                      MoE load (GB)
+                                                                                                                                           400
+
+
+                                                                                                                            Runtime (ms)
+Batch Size      1    2    4    8    16   32    64   128 256 ≥512                      400                                                  300
+Coverage (%) 6.25 11.7 21.3 29.0 44.5 54.7 69.4 86.3 93.4 ≥98                                                                              200
+                                                                                      200
+                                                                                                                                           100
+                                                                                        0                                                    0
+                                                                                             512 1024 2048 4096 8192                               512 1024 2048 4096 8192
+point of modern AI accelerators. Thus, we formulate this                                        Chunk size (tokens)                                     Chunk size (tokens)
+issue as a sparsity erosion problem; chunking inflates expert
+                                                                      Figure 2. (Left) MoE weight loading vs. chunk size. The hatched
+coverage while suppressing reuse, eroding the very sparsity           region indicates the MoE weights loaded by a single chunk. (Right)
+benefits that make MoE efficient. In the following, we quan-          runtime of each kernel vs. chunk size. We fix the input length
+tify expert activation under realistic serving conditions and         fixed at 8,192 tokens.
+analyze how chunking disrupts MoE’s sparsity advantages.
+Measurements on Qwen3-30B-A3B (Yang et al., 2025)
+                                                                      Table 2. Chunk size trade-offs for Qwen on the arXiv workload.
+(Qwen) evaluated on the ShareGPT dataset (ShareGPT,
+                                                                      Larger chunks improve runtime and energy efficiency but inflate
+2023) showcase this issue (see Table 1). Details of the               tail TBT.
+model and dataset are provided in Table 3 and Table 4. At
+small batch sizes (below 16), fewer than half of the experts               Chunk              Req.     TTFT (s)             TBT (ms)                        Load        Energy
+are loaded, and even with a moderate batch size of 64, the                  Size              Rate    Mean p99             Mean p99                       (GB/req)     (mJ/tok)
+average expert coverage remains under 70%. As shown in                          512            1.3     2.68     8.05       29.0                  48.4        955         60.2
+Figure 3, in stable serving regimes (e.g., where SLO attain-                   1024            1.7     2.32     5.83       43.6                  83.4        631         45.4
+ment exceeds 90%), the average batch size is below 32 on                       2048            2.6     2.56     5.58       73.6                  129         304         32.4
+the arXiv dataset (Cohan et al., 2018) and below 128 on
+the ShareGPT dataset, implying that only a limited fraction
+of experts are activated per decode batch. In pure decod-             tokens, MoE load drops below 100 GB and prefill runtime
+ing, this limited activation is beneficial: it reduces memory         stabilizes near 200 ms, with MoE no longer dominating
+traffic relative to dense models.                                     execution. Other kernels show a modest dependence on
+                                                                      chunk size, largely due to lower arithmetic intensity at small
+In contrast, chunked prefill creates hybrid batches that are
+                                                                      problem sizes, but the effect is far less pronounced than in
+typically much larger (the batch size often exceeding 256),
+                                                                      MoE kernels.
+which activates most experts and erodes the sparsity benefit.
+At the same time, TBT SLO constraints cap the chunk size;             These results demonstrate that chunk sizes strongly governs
+thus, the number of tokens routed to each expert remains              MoE efficiency: small chunks trigger sparsity erosion and
+insufficient to saturate compute resources, leaving MoE               memory-bound slowdowns, whereas larger chunks mitigate
+layers memory-bound. Therefore, memory traffic dominates              the problem by enabling efficient expert reuse.
+system behavior, amplifying per-iteration latency and energy
+cost in proportion to prompt length and chunk count.                  3.3                   Chunk Size Trade-offs in LLM Serving
+                                                                      In a serving scenario, chunk size shapes three key aspects
+3.2   Microbenchmark: Runtime vs. Chunk Size
+                                                                      of system behavior: expert reuse, serving capacity, and
+To understand how chunk size shapes MoE efficiency, we                iteration latency. Larger chunks improve MoE efficiency by
+isolate the its effect on kernel performance. Figure 2 reports        increasing reuse and reducing redundant weight load, and
+MoE weight loading and kernel runtimes as a function of               they also sustain higher request rates. At the same time,
+prefill chunk size on Qwen (evaluation setup described in             however, larger chunks extend iteration duration, which
+§5.1), with the input length fixed at 8,192 tokens to approxi-        inflates tail latency and risks violating SLOs.
+mate the average prompt length in the arXiv dataset.
+                                                                      Table 2 summarizes this trade-off for serving Qwen on the
+When the chunk size is 512, MoE runtime accounts for over             arXiv workload. Request rates for each chunk size are ad-
+50% of the prefill runtime, and the prefill runtime exceeds           justed to keep TTFT approximately 2.5 s. As chunk size
+500 ms. As chunk size increases, weight-loading over-                 increases, prefill runtime decreases. Thus, holding TTFT
+head falls sharply, roughly in inverse proportion to chunk            constant across chunk sizes implies that larger chunks can
+size, and runtime per operation decreases correspondingly.            sustain higher request rates so that the sum of queuing de-
+Larger chunks route more tokens to each expert, improv-               lay and prefill runtime remains 2.5 s. From an efficiency
+ing reuse and reducing redundant transfers. By 4096–8192              perspective, larger chunks reduce energy consumption per
+                From Tokens to Layers: Redefining Stall-Free Scheduling for LLM Serving with Layered Prefill
+
+token—defined as total energy divided by the sum of prompt        whereas Groups 2–4 perform decode only. In the next itera-
+and generated tokens (Wilhelm et al., 2025; Wang et al.,          tion, prefill advances to Group 2, co-scheduled with decode,
+2025b)—from 60 mJ/tok at 512 to 32 mJ/tok at 2048 (-46%).         and so on. This process repeats until the request has tra-
+This improvement arises because fewer chunks per request          versed all groups. After G (the number of groups) iterations,
+lower the expert weight reloads and increase reuse. Through-      the prefill of that request completes, while decoding remains
+put also improves with larger chunks; the system sustains         stall-free throughout.
+1.3 req/s at a chunk size of 512 but increases to 2.6 req/s at
+                                                                  Unlike chunked prefill—which induces redundant MoE
+2048, consistent with the runtime trends in Figure 2.
+                                                                  weight reloads across chunks—the layered prefill sched-
+However, this conflicts with Sarathi-Serve’s original config-     ule ensures that each layer processes the input prompt only
+uration, as large chunk sizes lead to violations of the TBT       once. As a result, decoding stays stall-free while avoiding
+constraint. As chunk size increases, p99 TBT rises sharply        the amplified memory overheads of token-level partitioning.
+from 48 ms at 512 tokens to 129 ms at 2048 tokens, exceed-
+                                                                  Decode is never blocked because every iteration includes
+ing SLO. It is a direct consequence of longer iteration times,
+                                                                  decode work across all layer groups, so TBT remains low
+which delay the scheduling of concurrent decode requests
+                                                                  enough to meet the SLO constraint. In short, moving from
+and inflate the tail of the distribution. Thus, the chunk size
+                                                                  chunked prefill to layered prefill preserves stall-free decod-
+that appears optimal from the standpoint of efficiency and
+                                                                  ing while substantially reducing redundant MoE weight
+throughput is infeasible under strict latency requirements.
+                                                                  movement and energy consumption.
+
+4     L AYERED P REFILL D ESIGN                                   4.3   Generalization with Chunked Prefill
+4.1   Overview                                                    Layered prefill divides the model vertically into several
+To address the aforementioned limitations, we propose lay-        contiguous layer groups, whereas chunked prefill partitions
+ered prefill. The key idea is to shift the scheduling axis        the input prompt into multiple chunks along the token axis.
+from tokens to layers. Instead of partitioning the input se-      Thus, the two methods are orthogonal, meaning that chun-
+quence into chunks along the token dimension, the model           ked prefill and layered prefill can be applied simultaneously.
+is vertically partitioned into contiguous layer groups (see       Applying both strategies together increases scheduling flex-
+Figure 1). This group-based layer partitioning naturally          ibility and provides two key benefits. First, it enables the
+aligns with decoder-only Transformers, where layers are           efficient processing of very long input sequences. Chun-
+homogeneous and executed sequentially.                            ked Pipeline Parallelism, proposed in (Mitra et al., 2025),
+During execution, layered prefill follows a one-group-per-        addresses the challenge of handling extremely long input
+iteration scheduling rule: in each iteration, only one des-       lengths by partitioning the input into relatively small chunks
+ignated layer group performs both decode and prefill for          and pipelining the prefill of each chunk. This method has
+newly admitted requests, while all other groups perform de-       been shown to be an optimal approach to meeting TTFT
+code only. Therefore, prefill is distributed across iterations,   constraints for long inputs without requiring complicated
+while decoding proceeds continuously without stalls.              parallelism strategies. Since layered prefill is also compat-
+                                                                  ible with chunking, it inherits the advantages of chunked
+This design guarantees that each input prompt traverses           pipeline parallelism in processing long inputs.
+the prefill path of each layer exactly once as opposed to
+chunked prefill, which forces every layer to reprocess the        Second, it allows chunk size to be substantially increased.
+prompt once per chunk. Consequently, redundant expert-            Increasing the chunk size directly reduces the number of
+weight reloads across chunks are eliminated, which reduces        chunks for a given input prompt. Because the MoE weight
+memory-bandwidth consumption and energy while preserv-            read overhead grows with the number of chunks, fewer
+ing stall-free decoding under strict TBT SLOs.                    chunks dramatically reduce memory bandwidth consump-
+                                                                  tion and energy cost. Moreover, when the chunk size be-
+                                                                  comes sufficiently large, the batch size per expert in MoE
+4.2   Scheduling Mechanism
+                                                                  layers also becomes large enough to saturate compute, shift-
+At every iteration, up to a single designated layer group         ing the operation from a memory-bound to a compute-bound
+jointly processes the ongoing decode batch and the prefill        regime. For example, in a model with 128 experts and top-
+of incoming requests; the remaining groups execute decode-        k = 8, a chunk size of 8192 already yields an effective batch
+only computation. Thus, prefill progresses group by group         size of 512 tokens per expert, which is sufficient to make the
+across iterations, while decoding remains uninterrupted.          MoE layer compute-bound. Once the chunk size becomes
+                                                                  large enough to shift the MoE layer into the compute-bound
+Figure 1 illustrates the process with four layer groups. In the
+                                                                  regime, an important advantage emerges: partitioning the
+first iteration, prefill for a new request runs within Group 1,
+                From Tokens to Layers: Redefining Stall-Free Scheduling for LLM Serving with Layered Prefill
+
+
+Table 3. Specifications of the evaluated MoE models, reorganized   Table 4. Input and output length statistics for evaluation datasets
+by metric. GQA stands for grouped-query attention.                 (ShareGPT and arXiv Summarization).
+
+                         Metric     Qwen        GPT                 Dataset           Input Length              Output Length
+                                                                                   Mean    p90     Std         Mean p90 Std
+                     Parameters      30B      20B
+         Number of total experts     128       32                   ShareGPT       2340     5696      2088      438      834    265
+          Top-k (active experts)      8         4                   arXiv          9194     17152     5754      231      386    104
+          Experts-to-top-k ratio     16:1      8:1
+         KV cache size per token    48 KB    <34 KB2
+                       Attention    GQA       GQA                  Models: We evaluated two representative MoE models with
+              Hidden dimension       2048     2880                 similar architectures but different routing configurations.
+                                                                   We abbreviate Qwen3-30B-A3B as Qwen and GPT-OSS-
+                                                                   20B as GPT for brevity. Qwen comprises 128 experts, and
+input prompt into multiple chunks for MoE computation no           each token activates top-8 experts. GPT comprises 32 ex-
+longer leads to a surge in latency.                                perts, and each token activates top-4 experts. Detailed spec-
+                                                                   ifications are summarized in Table 3. Both employ bfloat16
+Through this generalization, the system can selectively com-
+                                                                   precision for weights and activations.
+bine chunked prefill and layered prefill, leveraging the
+strengths of both approaches while mitigating their indi-          Datasets: To analyze the effectiveness of layered prefill,
+vidual drawbacks.                                                  we evaluate on two datasets with distinct characteristics,
+                                                                   summarized in Table 4. ShareGPT contains multi-turn con-
+4.4   Implementation Details                                       versations between users and ChatGPT. ShareGPT exhibits
+                                                                   a wide spread in input lengths—from a few hundred tokens
+We adapt the number of layer groups to the input length.           to more than 10,000-resulting in a large input—length stan-
+Concretely, we choose the number of groups G so that               dard deviation. On average, its input prompts are roughly
+the prefill work per iteration approximately matches a 512-        six times longer than their outputs. arXiv Summarization
+token chunk in the chunked prefill baseline:                       (arXiv in short, hereafter) is a summarization benchmark in
+               G(L) = max 1, ⌈L/512⌉ .
+                                                                  which inputs are much longer than outputs; on average, the
+                                                                   input length is about forty times the output length.
+Hence, for a long prompt of length 8,192 we set G = 16,            Traffic model: We define the request rate as the exogenous
+whereas for a short prompt of length 512 we set G = 1. This        arrivals per second (req/s). In our experiments, we generate
+choice aligns the processing granularity with chunked prefill      arrivals with a Poisson process.
+at a chunk size of 512, making iteration time and admission
+cadence comparable across schedulers and isolating the             SLOs: Following the convention of prior work (Agrawal
+effect of switching the scheduling axis (layers vs. tokens).       et al., 2024; Kamath et al., 2025; Feng et al., 2025), the TBT
+Here, 512 is an arbitrary value and could just as well be 256      SLO is set to ∼5× the time to process 32 decode batches
+or 1024. We use 512 in our experiments to ensure a fair            at 4096 tokens. The TTFT SLO is chosen separately for
+comparison with chunked prefill configured with a chunk            each model-dataset pair to reflect an appropriate operating
+size of 512. When multiple small inputs arrive concurrently,       point. All SLO settings are summarized in Table 5. SLO
+we merge them into a single batch to improve efficiency.           attainment is evaluated per request: a request attains the
+                                                                   SLO if its TTFT meets the TTFT SLO and, thereafter, the
+We implement layered prefill on top of vLLM (Kwon                  TBT of all generated tokens meets the TBT SLO.
+et al., 2023). Attention is implemented with FlashAttention-
+3 (Shah et al., 2024); most computations use custom CUDA           Energy: We measured the total energy consumed by
+kernels, and remaining layers use torch.compile. We                the GPU devices during LLM serving using NVML’s
+adopt CUDA Graphs to accelerate prefill and decode stages.         API (NVIDIA, 2025). Because NVML’s API returns the
+                                                                   cumulative energy used from the time the driver was loaded
+                                                                   to the time of the call, we obtain a task’s energy by invoking
+                                                                   it at the start and end of the task and taking the difference.
+5     E VALUATION
+                                                                   Energy per token was measured as the total energy divided
+5.1   Experimental Setup                                           by the total number of prompt and generated tokens.
+Environment: We conducted all experiments on a server
+                                                                   5.2   End-to-end SLO attainment
+equipped with two NVIDIA H100 GPUs (80 GB each) con-
+nected via NVLink. We implemented model parallelism                Layered prefill delivers higher SLO attainment across mod-
+using tensor parallelism.                                          els and workloads. Figure 3 compares chunked prefill and
+                                        From Tokens to Layers: Redefining Stall-Free Scheduling for LLM Serving with Layered Prefill
+
+
+Table 5. SLO constraints for the ShareGPT and arXiv datasets.                                                                                                               Table 6. Qwen on arXiv (at 1.3 req/s)
+
+                              Model          Dataset                 TTFT (s)       TBT (ms)                                                                            Schedule     TTFT (s)           TBT (ms)
+                              Qwen          ShareGPT                    5                  125                                                                                      Mean   p99         Mean p99
+                              Qwen            arXiv                    10                  125                                                                          Chunked      2.803    8.651     32.9    51.1
+                              GPT           ShareGPT                    5                  100                                                                          Layered      1.237    4.098     21.5    37.1
+                              GPT             arXiv                    10                  100
+
+
+                                              Chunked prefill            Layered prefill
+                               (a) arXiv - Qwen3-30B-A3B                 (b) arXiv - GPT-OSS-20B                                                               the prompt length, chunking-induced degradation becomes
+
+
+
+
+                                                                                                         Average decode batch size Average decode batch size
+                       100
+                                                                                                    250                                                        more severe, and layered prefill mitigates this effect. These
+
+
+  SLO Attainment (%)
+                        80                                      100
+                                                                                                    200                                                        trends are consistent with the detailed TTFT/TBT statistics
+                                                                80
+                        60                                                                          150
+                                                                60                                                                                             in Table 6, which show that layered prefill achieves both
+                        40                                                                          100
+                                                                40                                                                                             lower mean latency and tighter tail behavior compared to
+                        20                                      20                                  50
+                         0                                                                          0                                                          chunked prefill under the same workload conditions.
+                               1.3 1.4 1.5 1.6 1.7 1.8                   2.1 2.3 2.5 2.7 2.9 3.1
+                             (c) ShareGPT - Qwen3-30B-A3B              (d) ShareGPT - GPT-OSS-20B                                                              Finally, in chunked prefill, increasing the chunk size from
+                       100                                      200                                 250
+
+
+
+
+  SLO Attainment (%)
+                        80                                                                          200
+                                                                                                                                                               512 to 1024 reduced the number of chunks and lowered
+                                                                150
+                        60                                                                                                                                     TTFT; however, the longer prefill time increased TBT and
+                                                                                                    150
+                        40                                      100                                                                                            led to more frequent TBT violations, resulting in lower
+                        20                                                                          100
+                                                                                                                                                               overall SLO attainment.
+                         0                                      50
+                               4.0 4.2 4.4 4.6 4.8 5.0                   5.8 6.0 6.2 6.4 6.6 6.8
+                                  Request rate (req/s)                      Request rate (req/s)
+                                                                                                                                                               5.3   Breakdown of SLO Attainment
+Figure 3. SLO attainment under different request rates. The red                                                                                                Layered prefill maintains higher overall SLO attainment
+horizontal line marks the effective SLO attainment threshold                                                                                                   mainly by preserving TTFT under load, while both sched-
+(90%).                                                                                                                                                         ulers already keep TBT near perfect. Figure 4 decomposes
+                                                                                                                                                               end-to-end SLO attainment into its two components—TTFT
+                                                                                                                                                               and TBT—over increasing request rates, comparing chun-
+layered prefill across request rates for two models (Qwen                                                                                                      ked prefill against layered prefill. Across both models and
+and GPT) and two workloads (arXiv and ShareGPT).                                                                                                               datasets, layered prefill sustains near-perfect TTFT attain-
+Qwen: (a) On arXiv, layered prefill sustains ≈ 100% SLO                                                                                                        ment over a wider operating region than chunked prefill. As
+attainment through 1.7 req/s, while chunked prefill collapses                                                                                                  the system approaches saturation, layered prefill exhibits a
+by 1.5; at 1.8 req/s layered prefill remains well above chun-                                                                                                  more gradual decline in TTFT attainment, implying lower
+ked prefill. (c) On ShareGPT, layered prefill retains a clear                                                                                                  queuing delay and shorter prefill runtime relative to chunked
+advantage at 4.8 req/s whereas chunked prefill drops at                                                                                                        prefill.
+4.4 req/s.                                                                                                                                                     The TBT curves for both chunked prefill and layered pre-
+GPT: (b) On arXiv, layered prefill maintains 100% SLO                                                                                                          fill remains near 100% across request rates, indicating that
+attainment across 2.1–2.7 req/s, whereas chunked prefill de-                                                                                                   both schedulers effectively provide stall-free scheduling.
+grades quickly beyond 2.3 req/s. (d) On ShareGPT, layered                                                                                                      Even as the request rate increases toward saturation, the
+prefill also remains above 90% across 5.8–6.4 req/s, while                                                                                                     TBT attainment exhibits little to no degradation, suggest-
+chunked prefill declines steeply at 6.2 req/s.                                                                                                                 ing that both approaches can maintain stable TBT under
+                                                                                                                                                               severe load conditions. Exceptionally, when evaluate GPT
+The dotted lines denote the average decode batch size. As                                                                                                      on ShareGPT, high request rates inflate decode-batch size
+shown, while maintaining SLO attainment above 90%, the                                                                                                         and trigger TBT violations in both chunked prefill and lay-
+average decode batch size remains at most 32 for arXiv and                                                                                                     ered prefill. However, TTFT violations begin for chunked
+128 for ShareGPT. According to Table 1, a decode batch size                                                                                                    prefills at 6.2,req/s, whereas layered prefills remain robust
+of 32 activates only about 55% of experts, whereas a batch                                                                                                     with no TTFT violation up to 6.6,req/s.
+size of 128 activates roughly 86%. Taken together, these ob-
+servations indicate that layered prefill improves performance
+                                                                                                                                                               5.4   MoE Expert Load Traffic
+over chunked prefill by approximately 14–45%, depending
+on the workload. Moreover, comparing within the same                                                                                                           Layered prefill lowers expert-weight load traffic compared
+model, the performance gap is larger on arXiv—where the                                                                                                        to chunked prefill, and the reduction is most significant on
+prefill-to-decode length ratio is higher—than on ShareGPT.                                                                                                     long-prompt workloads. We quantified the memory pres-
+This suggests that as the number of chunks grows relative to                                                                                                   sure induced by expert activation using a simple counter:
+                                            From Tokens to Layers: Redefining Stall-Free Scheduling for LLM Serving with Layered Prefill
+                                                 Chunked prefill TTFT          Chunked prefill TBT                                                                        Token Generation Over Time
+                                                 Layered prefill TTFT          Layered prefill TBT                                                   350.0
+                             (a) arXiv - Qwen3-30B-A3B                            (b) arXiv - GPT-OSS-20B
+                     100                                                100
+                                                                                                                                                     300.0
+
+
+
+SLO Attainment (%)
+                      80                                                 80
+
+
+
+
+                                                                                                                             # of Generated Tokens
+                      60                                                 60                                                                          250.0
+                      40                                                 40                                                                          200.0
+                      20                                                 20
+                                                                                                                                                     150.0
+                       0                                                  0
+                           1.3     1.4     1.5    1.6     1.7   1.8               2.2     2.4     2.6   2.8    3.0
+                           (c) shareGPT - Qwen3-30B-A3B                       (d) shareGPT - GPT-OSS-20B                                             100.0
+                     100                                                100
+                                                                                                                                                                                                    Chunked prefill
+
+
+
+SLO Attainment (%)
+                                                                                                                                                      50.0
+                      80                                                 80                                                                                                                         Layered prefill
+                      60                                                 60                                                                            0.0
+                                                                                                                                                             0.0   2.5   5.0   7.5    10.0   12.5   15.0   17.5   20.0
+                      40                                                 40                                                                                                          Time (s)
+                      20                                                 20
+                       0                                                  0                                            Figure 5. Token generation over time on arXiv with Qwen.
+                           4.00     4.25     4.50       4.75    5.00       5.75     6.00        6.25    6.50    6.75
+                                   Request rate (req/s)                                 Request rate (req/s)
+
+    Figure 4. Breakdown of SLO attainment by component across re-                                                      pare cumulative token output for a single request on Qwen
+    quest rates.                                                                                                       using the arXiv workload at a request rate of 1.3 req/s un-
+                                                                                                                       der chunked prefill and layered prefill. The steeply rising
+                                                                                                                       middle interval reflects the period when layered prefill has
+    Table 7. Total expert weight loads for 100 requests on Qwen.                                                       quickly finished other requests’ prefills and runs in decode-
+                                                                                                                       only mode, so token generation accelerates. These factors
+                           Dataset               Scheduler             Total Loads              Reduction
+                                                                                                                       reduced the average end-to-end latency from 9.4 to 5.5 s
+                                                 Chunked                28.5 TB                      -                 (-41%). Overall, layered prefill reduces effective TTFT
+                           ShareGPT
+                                                 Layered                25.1 TB                   -12.0%               and increases throughput, which lowers end-to-end latency
+                                                 Chunked                35.6 TB                      -                 while preserving stall-free decoding.
+                           arXiv
+                                                 Layered                21.7 TB                   -39.0%
+                                                                                                                       5.6                   Energy per Output Token
+
+    the total number of expert weight load bytes observed while                                                        Table 8 reports energy per output token (mJ/tok) together
+    processing a fixed trace of 100 requests. A load byte is accu-                                                     with latency metrics (mean/p99 TTFT and TBT) at steady-
+    mulated whenever an MoE expert’s parameters are brought                                                            state operating points on arXiv. We select for each scheduler
+    into device memory for execution (either during prefill or                                                         the highest request rate that still satisfies our latency SLO
+    decode). Table 7 reports this metric for the Qwen model on                                                         targets (TTFT and TBT), so differences in req/s reflect us-
+    ShareGPT and arXiv under two schedulers: chunked prefill                                                           able capacity under the same QoS envelope.
+    with 512-token chunks and layered prefill.                                                                         Qwen: Relative to chunked prefill at 1.3 req/s, layered pre-
+    There are two key observations. First, for ShareGPT, lay-                                                          fill sustains 1.6 req/s (+23%) while reducing energy per
+    ered prefill reduces expert loads by 12%, consistent with                                                          token from 56.6 to 44.2 mJ/tok (−22%). Latency QoS is
+    fewer redundant reloads when prefill is distributed across                                                         maintained or improved (TTFT decreasing; TBT compa-
+    layer groups and chunk-induced repetition is avoided. Sec-                                                         rable within the SLO). Even at the same request rate, we
+    ond, the effect is much larger on arXiv (39% reduction),                                                           observed a 9% reduction in energy per token. In this setting,
+    where long prompts would otherwise force many chunks,                                                              mean TTFT drops by more than 50% compared to chunked
+    whereas layered prefill with large chunks preserves the spar-                                                      prefill at the same rate.
+    sity benefit of MoE. These reductions align with the SLO                                                           GPT: Relative to chunked prefill at 2.1 req/s, layered prefill
+    results in Figure 3 and Figure 4: lower expert-load traffic                                                        sustains 2.7 req/s (+29%) while reducing energy per token
+    correlates with higher SLO attainment at elevated request                                                          from 37.4 to 29.8 mJ/tok (−20%). Latency remains within
+    rates, particularly on workloads with high prefill-to-decode                                                       the SLO envelope, with improved TTFT and comparable
+    ratios.                                                                                                            TBT. In this case as well, when the request rate is the same,
+                                                                                                                       energy per token decreases by 8%. Under the same request
+     5.5                   Token Generation Over Time                                                                  rate, mean TTFT decreases by more than 70% compared to
+                                                                                                                       chunked prefill.
+    Layered prefill emits tokens earlier and maintains a higher
+    generation rate than chunked prefill, yielding more tokens                                                         Takeaways: Across both models, layered prefill delivers
+    within the same wall-clock window. In Figure 5, we com-                                                            20–22% lower energy per token at higher sustainable re-
+                 From Tokens to Layers: Redefining Stall-Free Scheduling for LLM Serving with Layered Prefill
+
+                                                                       ergy per token. However, most prior work evaluates dense
+Table 8. Normalized energy on arXiv. We report energy per output
+                                                                       transformer models; relatively little attention has been given
+token (J/tok; lower is better) together with mean/p99 TTFT and
+TBT at steady-state, SLO-compliant operating points. For each          to the unique energy behavior of MoE models, where expert
+scheduler, the listed request rate is the highest that satisfies the   weight loading can significantly amplify off-chip memory
+latency SLO, so req/s reflects usable capacity.                        energy consumption. Our work complements this line by
+                                                                       quantifying the energy overhead of MoE under different
+                   Req. Rate   TTFT (s)      TBT (s)                   prefill scheduling policies, and by demonstrating that lay-
+Model Scheduler                                           J / tok
+                    (req/s)                                            ered prefill can reduce both latency and energy costs in
+                               Mean p99 Mean p99
+         Chunked       1.3     2.80 8.65 0.032 0.051     56.6          long-context workloads.
+Qwen     Layered       1.3     1.23 4.09 0.021 0.037 51.7 (-9%)
+         Layered       1.6     2.46 8.01 0.028 0.041 44.2 (-22%)
+                                                                       7    C ONCLUSION
+         Chunked       2.1     3.00 8.57 0.025 0.030     37.4
+GPT      Layered       2.1     0.87 2.82 0.018 0.032 34.3 (-8%)
+                                                                       Conventional chunked prefill scheduling is inefficient for
+         Layered       2.7     2.18 6.86 0.025 0.033 29.8 (-20%)
+                                                                       MoE models, as it amplifies redundant expert weight loads,
+                                                                       increasing both latency and energy consumption. This paper
+                                                                       introduces layered prefill, a new scheduling strategy that
+quest rates, with equal-or-better TTFT and comparable TBT.             partitions a model along the layer dimension rather than
+Because these normalized gains are consistent with our mi-             the token dimension. This approach fundamentally elim-
+crobenchmarks: avoiding repeated expert-weight reloads                 inates the redundant memory traffic caused by chunking.
+reduces HBM/NVLink traffic in MoE layers, translating                  Our evaluation on representative MoE models shows that
+into lower per-token energy without sacrificing latency.               layered prefill consistently improves SLO attainment, re-
+                                                                       duces expert-load traffic by up to 39%, and lowers TTFT
+                                                                       by up to 70%, End-to-End latency by 41% and per-token
+6     R ELATED W ORK                                                   energy by up to 22% on long-context workloads. These re-
+6.1    LLM Serving Systems                                             sults underscore the importance of co-designing scheduling
+                                                                       policies with emerging model architectures.
+The rapid proliferation of large language models has spurred
+extensive work on efficient serving infrastructures. Early             Future work can extend this approach to complex multi-
+systems such as FasterTransformer (NVIDIA, 2019) and                   GPU environments and explore adaptive layer grouping
+DeepSpeed-Inference (Rajbhandari et al., 2022) introduced              strategies, particularly for models where the layer count is
+kernel-level optimizations (e.g., fused attention and tensor           not an even multiple of the group count. Further research
+parallelism) to accelerate single-model inference. Recent              could also jointly optimize for throughput, latency, and
+work has focused on improving multi-user serving efficiency            energy efficiency at a data-center scale.
+under resource contention. For example, vLLM (Kwon
+et al., 2023) proposes PagedAttention to manage KV                     R EFERENCES
+cache with fine-grained memory virtualization, enabling
+high-throughput decoding with large batches. Sarathi-                  Achiam, J., Adler, S., Agarwal, S., Ahmad, L., Akkaya, I.,
+Serve (Agrawal et al., 2024) introduces adaptive batching                Aleman, F. L., Almeida, D., Altenschmidt, J., Altman, S.,
+and request scheduling to balance latency and throughput.                Anadkat, S., et al. GPT-4 Technical Report, 2024. URL
+Our work builds on this line by revisiting the scheduling of             https://arxiv.org/abs/2303.08774.
+prefill workloads, specifically addressing inefficiencies that
+arise in MoE models under chunked prefill.                             Agarwal, S., Ahmad, L., Ai, J., Altman, S., Applebaum, A.,
+                                                                         Arbus, E., Arora, R. K., Bai, Y., Baker, B., Bao, H., et al.
+                                                                         gpt-oss-120b & gpt-oss-20b Model Card. arXiv preprint
+6.2    Energy Efficiency of LLM
+                                                                         arXiv:2508.10925, 2025.
+Beyond raw performance, energy efficiency has emerged
+as a critical concern in large-scale deployment. Prior stud-           Agrawal, A., Kedia, N., Panwar, A., Mohan, J., Kwatra,
+ies (Wolters et al., 2024; Raha et al., 2025) report that mem-           N., Gulavani, B., Tumanov, A., and Ramjee, R. Tam-
+ory traffic dominates the energy footprint of modern accel-              ing Throughput-Latency tradeoff in LLM inference with
+erators, motivating techniques that reduce parameter move-               Sarathi-Serve. In 18th USENIX Symposium on Operat-
+ment or KV cache access. Architectural proposals such                    ing Systems Design and Implementation (OSDI 24), pp.
+as MLA (Liu et al., 2024) compress KV caches to lower                   117–134, 2024.
+both memory capacity and power demand. Serving-level
+approaches, including early-exit strategies and speculative            Anthropic. The Claude 3 Model Family: Opus, Sonnet,
+decoding, have been analyzed for their potential to cut en-              Haiku. https://api.semanticscholar.org/
+               From Tokens to Layers: Redefining Stall-Free Scheduling for LLM Serving with Layered Prefill
+
+  CorpusID:268232499, 2024. Accessed: 2025-10-                   Feng, J., Huang, Y., Zhang, R., Liang, S., Yan, M., and
+  01.                                                              Wu, J. WindServe: Efficient Phase-Disaggregated LLM
+                                                                   Serving with Stream-based Dynamic Scheduling. In Pro-
+Armoni, M. Tensor Processing Units (TPU): A Techni-                ceedings of the 52nd Annual International Symposium on
+  cal Analysis and Their Impact on Artificial Intelligence.        Computer Architecture, pp. 1283–1295, 2025.
+  Tech4Future Information Technology Report, 2023.
+                                                                 Grattafiori, A., Dubey, A., Jauhri, A., Pandey, A., Kadian,
+Beltagy, I., Peters, M. E., and Cohan, A. Longformer:
+                                                                   A., Al-Dahle, A., Letman, A., Mathur, A., Schelten, A.,
+  The Long-Document Transformer, 2020. URL https:
+                                                                   Vaughan, A., et al. The llama 3 herd of models. arXiv
+  //arxiv.org/abs/2004.05150.
+                                                                   preprint arXiv:2407.21783, 2024.
+Brown, T. B., Mann, B., Ryder, N., Subbiah, M., Kaplan,
+  J., Dhariwal, P., Neelakantan, A., Shyam, P., Sastry, G.,      Guo, D., Yang, D., Zhang, H., Song, J., Zhang, R., Xu, R.,
+  Askell, A., Agarwal, S., Herbert-Voss, A., Krueger, G.,          Zhu, Q., Ma, S., Wang, P., Bi, X., et al. Deepseek-r1: In-
+  Henighan, T., Child, R., Ramesh, A., Ziegler, D. M., Wu,         centivizing reasoning capability in llms via reinforcement
+  J., Winter, C., Hesse, C., Chen, M., Sigler, E., Litwin, M.,     learning. arXiv preprint arXiv:2501.12948, 2025.
+  Gray, S., Chess, B., Clark, J., Berner, C., McCandlish,
+                                                                 Hanindhito, B. and John, L. K. Accelerating ml workloads
+  S., Radford, A., Sutskever, I., and Amodei, D. Language
+                                                                   using gpu tensor cores: The good, the bad, and the ugly.
+  Models are Few-shot Learners. In Proceedings of the
+                                                                   In Proceedings of the 15th ACM/SPEC International Con-
+  34th International Conference on Neural Information
+                                                                   ference on Performance Engineering, pp. 178–189, 2024.
+  Processing Systems, 2020. ISBN 9781713829546.
+Choquette, J. NVIDIA Hopper H100 GPU: Scaling Perfor-            Jouppi, N. P., Kurian, G., Li, S., Ma, P., Nagarajan, R., Nai,
+  mance. IEEE Micro, 43(3):9–17, 2023.                             L., Patil, N., Subramanian, S., Swing, A., Towles, B.,
+                                                                   Young, C., Zhou, X., Zhou, Z., and Patterson, D. Tpu v4:
+Cohan, A., Dernoncourt, F., Kim, D. S., Bui, T., Kim, S.,          An optically reconfigurable supercomputer for machine
+  Chang, W., and Goharian, N. A discourse-aware attention          learning with hardware support for embeddings. In Pro-
+  model for abstractive summarization of long documents.           ceedings of the 50th annual international symposium on
+  arXiv preprint arXiv:1804.05685, 2018.                           computer architecture, pp. 1–14, 2023.
+Comanici, G., Bieber, E., Schaekermann, M., Pasupat, I.,         Kamath, A. K., Prabhu, R., Mohan, J., Peter, S., Ramjee,
+  Sachdeva, N., Dhillon, I., Blistein, M., Ram, O., Zhang,         R., and Panwar, A. Pod-attention: Unlocking full prefill-
+  D., Rosen, E., et al. Gemini 2.5: Pushing the frontier           decode overlap for faster llm inference. In Proceedings of
+  with advanced reasoning, multimodality, long context,            the 30th ACM International Conference on Architectural
+  and next generation agentic capabilities. arXiv preprint         Support for Programming Languages and Operating Sys-
+  arXiv:2507.06261, 2025.                                          tems, Volume 2, pp. 897–912, 2025.
+Dao, T. FlashAttention-2: Faster Attention with Better           Kwon, W., Li, Z., Zhuang, S., Sheng, Y., Zheng, L., Yu,
+  Parallelism and Work Partitioning. In The Twelfth In-           C. H., Gonzalez, J., Zhang, H., and Stoica, I. Effi-
+  ternational Conference on Learning Representations,             cient Memory Management for Large Language Model
+  2024. URL https://openreview.net/forum?                         Serving with PagedAttention. In Proceedings of the
+  id=mZn2Xyh9Ec.                                                  29th Symposium on Operating Systems Principles, SOSP
+Dao, T., Fu, D., Ermon, S., Rudra, A., and Ré, C. Flashat-       ’23, pp. 611–626, New York, NY, USA, 2023. Associa-
+  tention: Fast and memory-efficient exact attention with         tion for Computing Machinery. ISBN 9798400702297.
+  io-awareness. Advances in neural information processing         doi: 10.1145/3600006.3613165. URL https://doi.
+  systems, 35:16344–16359, 2022.                                  org/10.1145/3600006.3613165.
+
+Du, K., Wang, B., Zhang, C., Cheng, Y., Lan, Q., Sang,           Lepikhin, D., Lee, H., Xu, Y., Chen, D., Firat, O., Huang, Y.,
+  H., Cheng, Y., Yao, J., Liu, X., Qiao, Y., Stoica, I., and       Krikun, M., Shazeer, N., and Chen, Z. Gshard: Scaling
+ Jiang, J. PrefillOnly: An Inference Engine for Prefill-only       giant models with conditional computation and automatic
+ Workloads in Large Language Model Applications. arXiv             sharding. International Conference on Learning Repre-
+  preprint arXiv:2505.07203, 2025.                                 sentations, 2021.
+
+Fedus, W., Zoph, B., and Shazeer, N. Switch transformers:        Liu, A., Feng, B., Wang, B., Wang, B., Liu, B., Zhao, C.,
+  Scaling to trillion parameter models with simple and ef-         Dengr, C., Ruan, C., Dai, D., Guo, D., et al. Deepseek-v2:
+  ficient sparsity. Journal of Machine Learning Research,          A strong, economical, and efficient mixture-of-experts
+  23(120):1–39, 2022.                                              language model. arXiv preprint arXiv:2405.04434, 2024.
+                From Tokens to Layers: Redefining Stall-Free Scheduling for LLM Serving with Layered Prefill
+
+Mitra, T., Borkar, R., Bhatia, N., Matas, R., Raj, S., Mudi-       ShareGPT. ShareGPT, 2023. URL https://sharegpt.
+ gere, D., Zhao, R., Golub, M., Dutta, A., Madduri, S.,              com/.
+ Jani, D., Pharris, B., and Rouhani, B. D. Beyond the
+ Buzz: A Pragmatic Take on Inference Disaggregation.               Shazeer, N. Glu variants improve transformer. arXiv
+ arXiv preprint arXiv:2506.05508, 2025.                              preprint arXiv:2002.05202, 2020.
+Navarro, C. A., Carrasco, R., Barrientos, R. J., Riquelme,         Shazeer, N., Mirhoseini, A., Maziarz, K., Davis, A., Le,
+  J. A., and Vega, R. GPU tensor cores for fast arithmetic re-       Q., Hinton, G., and Dean, J. Outrageously large neural
+  ductions. IEEE Transactions on Parallel and Distributed            networks: The sparsely-gated mixture-of-experts layer.
+  Systems, 32(1):72–84, 2020.                                        International Conference on Learning Representations,
+Norrie, T., Patil, N., Yoon, D. H., Kurian, G., Li, S., Laudon,      2017.
+  J., Young, C., Jouppi, N., and Patterson, D. The design
+  process for Google’s training chips: TPUv2 and TPUv3.            Shi, T. and Ding, Y. Systematic Characterization of LLM
+  IEEE Micro, 41(2):56–63, 2021.                                     Quantization: A Performance, Energy, and Quality Per-
+                                                                     spective, 2025. URL https://arxiv.org/abs/
+NVIDIA. FasterTransformer, 2019. URL https://                        2508.16712.
+ github.com/NVIDIA/FasterTransformer.
+NVIDIA.    NVIDIA Management Library (NVML).                       Stojkovic, J., Zhang, C., Goiri, Í., Torrellas, J., and Choukse,
+ https://developer.nvidia.com/                                       E. Dynamollm: Designing llm inference clusters for
+ management-library-nvml, 2025. Accessed:                            performance and energy efficiency. In 2025 IEEE In-
+ 2025-10-01.                                                         ternational Symposium on High Performance Computer
+                                                                     Architecture (HPCA), pp. 1348–1362. IEEE, 2025.
+Park, J., Choi, J., Kyung, K., Kim, M. J., Kwon, Y., Kim,
+  N. S., and Ahn, J. AttAcc! Unleashing the Power of               Tirumala, A. and Wong, R. Nvidia blackwell platform:
+  PIM for Batched Transformer-based Generative Model                 Advancing generative ai and accelerated computing. In
+  Inference. In Proceedings of the 29th ACM International            2024 IEEE Hot Chips 36 Symposium (HCS), pp. 1–33.
+  Conference on Architectural Support for Programming                IEEE Computer Society, 2024.
+  Languages and Operating Systems, Volume 2, pp. 103–
+  119, 2024.                                                       Vaswani, A., Shazeer, N., Parmar, N., Uszkoreit, J., Jones,
+                                                                     L., Gomez, A. N., Kaiser, Ł., and Polosukhin, I. At-
+Patel, P., Choukse, E., Zhang, C., Shah, A., Goiri, Í., Maleki,     tention is all you need. Advances in neural information
+  S., and Bianchini, R. Splitwise: Efficient generative llm          processing systems, 30, 2017.
+  inference using phase splitting. In 2024 ACM/IEEE 51st
+  Annual International Symposium on Computer Architec-             Wang, C., Zuo, P., Chen, Z., Liang, Y., Yu, Z., and Yang, M.-
+  ture (ISCA), pp. 118–132. IEEE, 2024.                             C. Prefill-Decode Aggregation or Disaggregation? Uni-
+Pope, R., Douglas, S., Chowdhery, A., Devlin, J., Bradbury,         fying Both for Goodput-Optimized LLM Serving. arXiv
+  J., Levskaya, A., Heek, J., Xiao, K., Agrawal, S., and            preprint arXiv:2508.01989, 2025a.
+  Dean, J. Efficiently Scaling Transformer Inference, 2022.
+  URL https://arxiv.org/abs/2211.05102.                            Wang, D., Liu, B., Lu, R., Zhang, Z., and Zhu, S. StoreLLM:
+                                                                    Energy Efficient Large Language Model Inference with
+Raha, A., Mathaikutty, D. A., Kundu, S., and Ghosh, S. K.           Permanently Pre-stored Attention Matrices. In Proceed-
+  FlexNPU: A dataflow-aware flexible deep learning ac-              ings of the 16th ACM International Conference on Future
+  celerator for energy-efficient edge devices. Frontiers in         and Sustainable Energy Systems, pp. 398–406, 2025b.
+  High Performance Computing, 3:1570210, 2025.
+Rajbhandari, S., Li, C., Yao, Z., Zhang, M., Aminabadi,            Wang, Y., Wang, Q., Shi, S., He, X., Tang, Z., Zhao, K.,
+  R. Y., Awan, A. A., Rasley, J., and He, Y. Deepspeed-moe:         and Chu, X. Benchmarking the performance and energy
+  Advancing mixture-of-experts inference and training to            efficiency of AI accelerators for AI training. In 2020 20th
+  power next-generation ai scale. In International con-             IEEE/ACM International Symposium on Cluster, Cloud
+  ference on machine learning, pp. 18332–18346. PMLR,               and Internet Computing (CCGRID), pp. 744–751. IEEE,
+  2022.                                                             2020.
+
+Shah, J., Bikshandi, G., Zhang, Y., Thakkar, V., Ramani, P.,       Wilhelm, P., Wittkopp, T., and Kao, O. Beyond Test-Time
+  and Dao, T. Flashattention-3: Fast and accurate attention         Compute Strategies: Advocating Energy-per-Token in
+  with asynchrony and low-precision. Advances in Neural             LLM Inference. In Proceedings of the 5th Workshop on
+  Information Processing Systems, 37:68658–68685, 2024.             Machine Learning and Systems, pp. 208–215, 2025.
+                From Tokens to Layers: Redefining Stall-Free Scheduling for LLM Serving with Layered Prefill
+
+Wolters, C., Yang, X., Schlichtmann, U., and Suzumura,
+ T. Memory is all you need: An overview of compute-
+ in-memory architectures for accelerating large language
+ model inference. arXiv preprint arXiv:2406.08413, 2024.
+Yang, A., Li, A., Yang, B., Zhang, B., Hui, B., Zheng,
+  B., Yu, B., Gao, C., Huang, C., Lv, C., et al. Qwen3
+  Technical Report, 2025. URL https://arxiv.org/
+  abs/2505.09388.
+Yu, G.-I., Jeong, J. S., Kim, G.-W., Kim, S., and Chun, B.-
+  G. Orca: A distributed serving system for {Transformer-
+  Based} generative models. In 16th USENIX Symposium
+  on Operating Systems Design and Implementation (OSDI
+  22), pp. 521–538, 2022.
+Yun, S., Park, S., Nam, H., Lee, Y., Lee, G., Kyung, K., Kim,
+  S., Kim, N. S., Kim, J., Kim, H., Cho, J., Baek, S., and
+  Ahn, J. The New LLM Bottleneck: A Systems Perspec-
+  tive on Latent Attention and Mixture-of-Experts, 2025.
+  URL https://arxiv.org/abs/2507.15465.
+Zhong, Y., Liu, S., Chen, J., Hu, J., Zhu, Y., Liu, X., Jin, X.,
+  and Zhang, H. {DistServe}: Disaggregating prefill and
+  decoding for goodput-optimized large language model
+  serving. In 18th USENIX Symposium on Operating Sys-
+  tems Design and Implementation (OSDI 24), pp. 193–210,
+  2024.
+Zoph, B., Bello, I., Kumar, S., Du, N., Huang, Y., Dean,
+  J., Shazeer, N., and Fedus, W. St-moe: Designing stable
+  and transferable sparse expert models. arXiv preprint
+  arXiv:2202.08906, 2022.
+

@@ -1,0 +1,72 @@
+corpus_id,type,id,title,matched_questions,coverage_pct
+paper:2608.28044v1,paper,2608.28044v1,Characterization of Request and Token Energy Costs,14762,147.62
+paper:2608.28044v1,paper,2608.28044v1,Characterization of Request and Token Energy Costs,14762,147.62
+paper:2607.16473v2,paper,2607.16473v2,Enabling Spatially Fine-Grained DVFS in Neural,13332,133.32
+paper:2607.16473v2,paper,2607.16473v2,Enabling Spatially Fine-Grained DVFS in Neural,13332,133.32
+paper:2603.17280v2,paper,2603.17280v2,The 1/W Law: An Analytical Study of,12698,126.98
+paper:2603.17280v2,paper,2603.17280v2,The 1/W Law: An Analytical Study of,12698,126.98
+paper:2508.16449v1,paper,2508.16449v1,GreenLLM: SLO-Aware Dynamic Frequency Scaling for,11902,119.02
+paper:2508.16449v1,paper,2508.16449v1,GreenLLM: SLO-Aware Dynamic Frequency Scaling for,11902,119.02
+paper:2601.22362v1,paper,2601.22362v1,arXiv preprint,10954,109.54
+paper:2601.22362v1,paper,2601.22362v1,arXiv preprint,10954,109.54
+paper:2605.21427v1,paper,2605.21427v1,PALS: Power-Aware LLM Serving for,10954,109.54
+paper:2605.21427v1,paper,2605.21427v1,PALS: Power-Aware LLM Serving for,10954,109.54
+paper:2609.23085v1,paper,2609.23085v1,"Measured Joules, Learned Routes: Learning to Route for",10954,109.54
+paper:2609.23085v1,paper,2609.23085v1,"Measured Joules, Learned Routes: Learning to Route for",10954,109.54
+paper:2610.08373v1,paper,2610.08373v1,ECO: E NERGY-O RIENTED C ONFIGURATION O PTI -,10954,109.54
+paper:2610.08373v1,paper,2610.08373v1,ECO: E NERGY-O RIENTED C ONFIGURATION O PTI -,10954,109.54
+paper:2607.26491v1,paper,2607.26491v1,LLMET: Enabling Cross-Layer Evaluation of Emerging M3D,10950,109.5
+paper:2607.26491v1,paper,2607.26491v1,LLMET: Enabling Cross-Layer Evaluation of Emerging M3D,10950,109.5
+paper:2608.12915v1,paper,2608.12915v1,"Author copy of paper published at 34th International Symposium on the Modeling, Analysis, and Simulation of Computer",9522,95.22
+paper:2608.12915v1,paper,2608.12915v1,"Author copy of paper published at 34th International Symposium on the Modeling, Analysis, and Simulation of Computer",9522,95.22
+paper:2609.05565v1,paper,2609.05565v1,Toward Sustainable Distributed LLM Inference:,8571,85.71
+paper:2608.01891v1,paper,2608.01891v1,Energy-Efficient LLM Serving via Disaggregated,8412,84.12
+paper:2608.01891v1,paper,2608.01891v1,Energy-Efficient LLM Serving via Disaggregated,8412,84.12
+paper:2611.18570v2,paper,2611.18570v2,Towards Energy-Efficient Large Language Model Inference: A Systematic,8253,82.53
+paper:2603.21354v1,paper,2603.21354v1,The Workload–Router–Pool Architecture,7856,78.56
+paper:2606.30391v1,paper,2606.30391v1,Energy-Aware Scheduling for Serverless LLM Serving,7540,75.4
+paper:2609.23130v1,paper,2609.23130v1,From Inference Engine to Inference Control Plane:,7063,70.63
+paper:2610.34731v1,paper,2610.34731v1,MCF: A Memory- and Communication-Aware,7063,70.63
+paper:2608.03555v1,paper,2608.03555v1,Heterogeneous LLM Serving with,6666,66.66
+paper:2606.01839v1,paper,2606.01839v1,"O BSERVATION , N OT P REDICTION : C ONVERSATION -L EVEL",6507,65.07
+paper:2609.39131v2,paper,2609.39131v2,Characterizing High Bandwidth Flash for LLM Serving,6348,63.48
+paper:2510.08055v1,paper,2510.08055v1,F ROM T OKENS TO L AYERS : R EDEFINING S TALL -F REE S CHEDULING FOR,5793,57.93
+paper:2512.01099v2,paper,2512.01099v2,Cost-Aware Model Orchestration for LLM-based,5478,54.78
+paper:2607.09248v1,paper,2607.09248v1,General Non-Clairvoyant KV-Cache Scheduling,5475,54.75
+paper:2607.02574v1,paper,2607.02574v1,From Tensor Buffer to Distributed Memory Hierarchy: A,5238,52.38
+paper:2602.11521v1,paper,2602.11521v1,PAM: Processing Across Memory Hierarchy for Efficient,4365,43.65
+paper:2312.07104v1,paper,2312.07104v1,Efficiently Programming Large Language Models using SGLang,4206,42.06
+paper:2406.17565v2,paper,2406.17565v2,MemServe: Context Caching for Disaggregated LLM,4205,42.05
+paper:2607.28824v1,paper,2607.28824v1,Characterizing LLM Kernel Access and Memory Interaction in,4205,42.05
+paper:2609.13592v1,paper,2609.13592v1,BOOST: Concurrent Access to Host Memory,4205,42.05
+paper:2611.31509v1,paper,2611.31509v1,TokenJoule: Energy Modeling for Distributed Training and,4048,40.48
+paper:2309.06180v1,paper,2309.06180v1,Efficient Memory Management for Large Language,3887,38.87
+paper:2605.06046v1,paper,2605.06046v1,Requests of a Feather Must Flock Together: Batch,3650,36.5
+paper:2610.14686v1,paper,2610.14686v1,Vesta: Queueing-Aware LLM Scheduling for,3650,36.5
+paper:2605.08581v1,paper,2605.08581v1,PRISM: Fast Online LLM Serving via Scheduling-Memory Co-design,3491,34.91
+paper:2606.19667v1,paper,2606.19667v1,CacheWeaver: Cache-Aware Evidence Ordering for Efficient Grounded,3491,34.91
+paper:2607.02525v1,paper,2607.02525v1,PEEK: Predictive Queue-Informed KV Cache,3491,34.91
+paper:2410.10347v1,paper,2410.10347v1,A U NIFIED A PPROACH TO ROUTING AND C ASCADING,3175,31.75
+paper:2404.14527v1,paper,2404.14527v1,Mélange: Cost Efficient Large Language Model Serving by,2619,26.19
+paper:2406.18665v1,paper,2406.18665v1,RouteLLM: Learning to Route LLMs with Preference,2460,24.6
+paper:2305.05176v1,paper,2305.05176v1,FrugalGPT: How to Use Large Language Models,2301,23.01
+paper:2408.04693v1,paper,2408.04693v1,Understanding the Performance and Estimating the,2143,21.43
+patent:CN121684014B,patent,CN121684014B,"A device-end large language model inference method, apparatus, device, and program product",1508,15.08
+patent:US20250342825A1,patent,US20250342825A1,Token-based LLM request routing system,1507,15.07
+patent:US12353912B2,patent,US12353912B2,Power/energy prediction for AI inference,715,7.15
+patent:US20250124062A1,patent,US20250124062A1,Reinforcement learning based energy-aware workload scheduling,80,0.8
+patent:US20260017568A1,patent,US20260017568A1,Workload-aware adaptive LLM routing and KV cache management,79,0.79
+patent:CN116150592B,patent,CN116150592B,Energy consumption optimization method for deep learning model reasoning/training process,0,0.0
+patent:CN121835912A,patent,CN121835912A,Efficient reasoning and optimal energy consumption arrangement method based on MoE large model,0,0.0
+patent:CN121920622B,patent,CN121920622B,An ecological environment large model hierarchical optimization method and system for energy consumption optimization,0,0.0
+patent:CN122331740B,patent,CN122331740B,"Energy-saving optimization method and device based on large language model reasoning, equipment and medium",0,0.0
+patent:CN122819481A,patent,CN122819481A,A large model inference system and method based on an end-side cloud collaborative architecture,0,0.0
+patent:DE202025106705U1,patent,DE202025106705U1,A system for energy-conscious LLM-based workflow keying with dynamic resource allocation,0,0.0
+patent:US12321779B2,patent,US12321779B2,System and method for energy-aware computing,0,0.0
+patent:US12437475B2,patent,US12437475B2,Energy-aware edge LLM deployment via mixed integer linear programming,0,0.0
+patent:US12455841B2,patent,US12455841B2,Systems and methods for determining a carbon footprint of a machine learning model,0,0.0
+patent:US20250182694A1,patent,US20250182694A1,State-aware and context-aware graph-based LLM management,0,0.0
+patent:US20250245500A1,patent,US20250245500A1,Estimating and reducing a carbon footprint of machine learning models,0,0.0
+patent:US20260030666A1,patent,US20260030666A1,Intelligent energy-aware workload distribution for on-device ML/LLM,0,0.0
+patent:WO2025236996A1,patent,WO2025236996A1,Energy consumption management method and apparatus for artificial intelligence model,0,0.0
+patent:WO2026006164A1,patent,WO2026006164A1,Sustainable and low latency inferencing in partitioned model on edge devices,0,0.0

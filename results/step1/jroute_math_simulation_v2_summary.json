@@ -1,0 +1,20 @@
+{
+  "generated_at": "2026-12-06T11:22:27",
+  "what": "J-ROUTE math PnC v2 (clearer cascade semantics, broader regime)",
+  "total": 93312,
+  "feasible": 77760,
+  "fallback": 15552,
+  "violations": 0,
+  "chosen_type_counts": {
+    "single": 93312
+  },
+  "feasible_chosen_type_counts": {
+    "single": 77760
+  },
+  "feasible_saved_energy_vs_large": 58320,
+  "feasible_quality_ge_large": 31698,
+  "notes": [
+    "Cascade semantics: accept gate q=1 if p>=ath else 0; escalate only when not accepted; if no acceptance, last output used.",
+    "Includes regimes where small model is cheap+good enough so cascades/small can beat always-large."
+  ]
+}

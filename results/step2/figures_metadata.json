@@ -1,0 +1,73 @@
+{
+  "fig1_landauer": {
+    "title": "Figure 1: Landauer Physics Floor vs CMOS Switch Approximation",
+    "description": "Bar chart comparing minimum theoretical energy (Landauer limit k_B\u00b7T\u00b7ln(2) \u2248 2.88\u00d710\u207b\u00b2\u00b9 J at 300K) against CMOS switch energy estimate (\u224810\u207b\u00b9\u00b2 J). Shows physics floor for irreversible computation.",
+    "type": "physics_energy_floor",
+    "keywords": [
+      "Landauer",
+      "k_B",
+      "T",
+      "ln(2)",
+      "irreversible computation",
+      "thermodynamics"
+    ],
+    "flowchart": false
+  },
+  "fig2_energy_model": {
+    "title": "Figure 2: Task Energy Decomposition (Proxy Units)",
+    "description": "Bar chart showing relative energy shares: Compute ~10%, Data Movement ~25%, Memory ~15%, Control ~3%, Overhead ~7%. Illustrates energy allocation in LLM inference tasks.",
+    "type": "energy_decomposition",
+    "keywords": [
+      "energy",
+      "compute",
+      "data movement",
+      "memory",
+      "control",
+      "overhead",
+      "proxy units"
+    ],
+    "flowchart": false
+  },
+  "fig3_bytes_model": {
+    "title": "Figure 3: Bytes-Moved Decomposition",
+    "description": "Bar chart showing relative bytes moved: Weight load ~60%, KV read ~40%, KV write ~35%, KV swap/spill ~15%, Activation spill ~8%. Illustrates memory hierarchy traffic in LLM serving.",
+    "type": "bytes_movement",
+    "keywords": [
+      "bytes moved",
+      "KV cache",
+      "weights",
+      "activation",
+      "memory hierarchy",
+      "spill"
+    ],
+    "flowchart": false
+  },
+  "fig4_validation_flow": {
+    "title": "Figure 4: Validation Flow Status",
+    "description": "Flowchart-style bar chart showing validation stages: J-ROUTE math check \u2713, Crosscheck 10k\u00d771 \u2713, Real inference sample \u2713, File/hash validation \u2713. All statuses marked as completed/validated.",
+    "type": "validation_flow",
+    "keywords": [
+      "validation",
+      "math checks",
+      "crosscheck",
+      "real inference",
+      "file hash",
+      "PDF magic"
+    ],
+    "flowchart": true
+  },
+  "fig5_comparison": {
+    "title": "Figure 5: Proposed vs Baseline Proxy Comparison",
+    "description": "Bar chart comparing average proxy energy/latency across J-ROUTE directions (always_small, always_large, heuristic_cascade, jroute_proxy) and MDB-Sched directions (no_locality, kv_only, weight_only, mdb_unified). Illustrates energy-latency tradeoffs in routing/scheduling decisions.",
+    "type": "comparison",
+    "keywords": [
+      "J-ROUTE",
+      "MDB-Sched",
+      "energy proxy",
+      "latency",
+      "routing directions",
+      "scheduling directions"
+    ],
+    "flowchart": true
+  }
+}

@@ -1,0 +1,1070 @@
+                                                          Efficiently Programming Large Language Models using SGLang
+
+                                             Lianmin Zheng2,∗ Liangsheng Yin3 Zhiqiang Xie1 Jeff Huang4 Chuyue Sun1 Cody Hao Yu5 Shiyi Cao2
+                                                       Christos Kozyrakis1 Ion Stoica2 Joseph E. Gonzalez2 Clark Barrett1 Ying Sheng1,*
+
+                                                                      1 Stanford University 2 UC Berkeley 3 Shanghai Jiao Tong University
+                                                                               4 Texas A&M University 5 Independent Researcher
+
+
+
+
+arXiv:2312.07104v1 [cs.AI] 12 Dec 2023
+                                                                                                                dimensions = ["Clarity", "Originality", "Evidence"]
+
+                                                                                                                @function
+                                                                       Abstract                                 def essay_judge(s, essay):
+                                                                                                                  s += "Please evaluate the following essay. " + essay
+                                         Large language models (LLMs) are increasingly used for                   # Evaluate an essay from multiple dimensions in parallel
+                                         complex tasks requiring multiple chained generation calls,               forks = s.fork(len(dimensions)) 1
+                                                                                                                  for f, dim in zip(forks, dimensions):
+                                         advanced prompting techniques, control flow, and interac-                  f += (
+                                         tion with external environments. However, efficient systems                  "Evaluate based on the following metric: " +
+                                         for programming and executing these applications are lack-                   dim + ". End your judgement with the word 'END'")
+                                                                                                                    f += "Judgment: " + f.gen("judgment", stop="END") 2
+                                         ing. To bridge this gap, we introduce SGLang, a Structured               # Merge judgments
+                                         Generation Language for LLMs. SGLang is designed for the                 for f, dim in zip(forks, dimensions):
+                                                                                                                    s += dim + ": " + f["judgment"] 3
+                                         efficient programming of LLMs and incorporates primitives                # Generate a summary and give a score
+                                         for common LLM programming patterns. We have imple-                      s += "In summary," + s.gen("summary")
+                                         mented SGLang as a domain-specific language embedded in                  s += "I give the essay a letter grade of " +
+                                                                                                                  s += s.gen("grade", choices=["A", "B", "C", "D"]) 4
+                                         Python, and we developed an interpreter, a compiler, and a
+                                         high-performance runtime for SGLang. These components                  ret = essay_judge.run(essay="A long essay ...") 5
+                                                                                                                print(ret["grade"])
+                                         work together to enable optimizations such as parallelism,
+                                         batching, caching, sharing, and other compilation techniques.         Figure 1: The implementation of a multi-dimensional essay
+                                         Additionally, we propose RadixAttention, a novel technique            judge in SGLang utilizes the branch-solve-merge prompt-
+                                         that maintains a Least Recently Used (LRU) cache of the Key-          ing technique [48]. This function uses LLMs to evaluate the
+                                         Value (KV) cache for all requests in a radix tree, enabling           quality of an essay from multiple dimensions, merges the
+                                         automatic KV cache reuse across multiple generation calls             judgments, generates a summary, and assigns a final grade.
+                                         at runtime. SGLang simplifies the writing of LLM programs             The highlighted regions illustrate the use of SGLang APIs.
+                                         and boosts execution efficiency. Our experiments demonstrate          (1) fork creates multiple parallel copies of a prompt. (2) gen
+                                         that SGLang can speed up common LLM tasks by up to 5×,                invokes an LLM generation and stores the result in a variable.
+                                         while reducing code complexity and enhancing control.                 (3) [variable_name] retrieves the result of the generation.
+                                                                                                               (4) choices imposes constraints on the generation. (5) run
+                                                                                                               executes a SGLang function with its arguments.
+                                         1     Introduction
+                                         Recent increases in the capabilities of LLMs have broadened
+                                                                                                               multiple, often dependent, LLM generation calls, and criti-
+                                         their utility, enabling them to tackle a wider range of general
+                                                                                                               cally, the control flow of these programs may depend on the
+                                         tasks and act as autonomous agents [6, 40, 42, 61]. In such ap-
+                                                                                                               output of LLMs [71]. The emergence of these complex pat-
+                                         plications, LLMs engage in multi-round planning, reasoning,
+                                                                                                               terns signifies a shift in our interaction with LLMs, moving
+                                         and interaction with external environments. This is accom-
+                                                                                                               from simple turn-based chatting to a more sophisticated form
+                                         plished through tool usage [49], multiple input modalities [1],
+                                                                                                               of programmatic usage of LLMs (see Section 2.2). Figure 1
+                                         and a wide-range of prompting techniques [31], like few-shot
+                                                                                                               shows an example of such an LLM program, where multiple
+                                         learning [5], self-consistency [63], skeleton-of-thought [37],
+                                                                                                               generation calls are used to accomplish a task. The example
+                                         and tree-of-thought [70]. All of these new use cases require
+                                                                                                               uses SGLang, a new domain-specific language we introduce
+                                              ∗ Equal contribution.                                            in this paper and explain in Section 4.
+
+
+                                                                                                           1
+   To align with emerging trends, the community has seen the            in the context of LLM programming.
+development and rising popularity of new interfaces such as                On the back end, we propose a novel technique called
+LangChain [24], LMQL [4], Guidance [16], and DSPy [21].                 RadixAttention to automatically reuse the KV cache across
+These tools help users manage prompt templates and program              multiple generation calls. In existing systems, the KV cache
+pipelines with ease. However, their primary focus on front-end          of a request is discarded after processing is completed, which
+design often results in compromised runtime performance.                prevents KV cache from being reused across multiple genera-
+   Conversely, while back-end inference engines like NVIDIA             tion calls. Instead, our system maintains an LRU cache of the
+TensorRT-LLM [38], Hugging Face TGI [19], Orca [74], and                KV cache for all requests within a radix tree. This approach
+vLLM [23] continue to reduce latency and improve through-               allows the runtime to efficiently achieve automatic sharing
+put, their design largely remains anchored in traditional single-       for various reuse patterns. Additionally, to increase the cache
+generation call interfaces. They typically support APIs similar         hit rate, we utilize a cache-aware scheduling policy.
+to the OpenAI Completion API [39], where a user prompt is                  In summary, we make the following contributions:
+processed and a response is returned in a stateless manner.                • We present SGLang, a domain-specific language with
+   While both front-end and back-end technologies are ad-                     primitives for LLM programming, supporting paral-
+vancing rapidly, they are evolving along separate trajectories.               lelism, control flow, nested calls, and external calls.
+The front end largely remains oblivious to the LLM inference               • We develop an interpreter capable of executing SGLang
+processes, while the back end often lacks awareness of the                    programs in tandem with the Python interpreter and man-
+application’s structure and is unable to optimize across mul-                 aging prompt states as asynchronous streams.
+tiple calls. This disjointed development leads to numerous                 • We build a compiler capable of compiling programs
+missed opportunities for performance optimization, such as                    into computational graphs and explore classical com-
+KV cache sharing and parallelism, as discussed in Section 2.3.                piler techniques in the context of LLM programming.
+   In this paper, we present a holistic approach for an efficient          • We propose RadixAttention, a novel technique for auto-
+LLM programming system by co-designing both the front-                        matic KV cache reuse across multiple generation calls
+end language and the back-end runtime. The process involves                   at runtime.
+three key challenges: (i) creating a flexible, domain-specific             • Using SGLang, we implement various LLM applications,
+language with primitives suitable for LLM programming and                     including agent control, logical reasoning, content gen-
+ecosystem integration; (ii) ensuring efficient program execu-                 eration, benchmarking, and long document processing.
+tion via automatic parallelism, batching, caching, and sharing                Our experiments demonstrate that SGLang can accel-
+across multiple calls and multiple programs; and (iii) enhanc-                erate common LLM tasks by up to 5×, while reducing
+ing program performance through compiler optimizations like                   code complexity and enhancing control.
+code movement and prefetching annotations.
+   On the front end, we introduce SGLang, a domain-specific
+language embedded in Python. It provides a set of primitives            2     Background
+specifically designed to facilitate programming LLMs. These
+primitives enable the manipulation of prompts and genera-               2.1    The Inference Process of LLMs
+tions (e.g., extend, gen, select) and the control of paral-
+lelism (e.g., fork, join). Furthermore, SGLang is compati-              Most LLMs in use today, such as GPT-3 [5], PaLM [8], and
+ble with Python’s control flow and libraries. Leveraging these          LLaMA [58], are based on the autoregressive Transformer
+primitives along with native Python syntax, users can intu-             architecture [60]. The models predict the probability of the
+itively develop sophisticated prompting strategies and agents,          next token in a sequence based on the preceding tokens. Dur-
+while obviating the need for manual optimization. Moreover,             ing inference, the model first processes a sequence of input
+the unified language enhances portability, enabling users to            tokens through a forward pass. It then sequentially decodes
+transition easily between different open-source and propri-             output tokens, with each token depending on prior tokens. We
+etary models, such as those from OpenAI and Anthropic.                  refer to the process of taking a sequence of input tokens and
+   We develop both an interpreter and a compiler for SGLang.            generating a sequence of output tokens as a single genera-
+The interpreter is responsible for managing the prompt state            tion call. Throughout this process, each token generates some
+and executing SGLang programs. Specifically, it treats a                intermediate tensors, which are used for decoding further to-
+prompt as a stream and submits primitive operations to this             kens. These intermediate tensors, known as the "KV Cache",
+stream for asynchronous execution, ensuring proper control              are named for the key-value pairs in the self-attention mecha-
+over synchronization and intra-program parallelism. Addition-           nism. An observation that will be important when discussing
+ally, we can trace a SGLang program and utilize the compiler            optimizations later is that the computation of the KV cache
+to compile it into a computational graph. This approach opens           only depends on all previous tokens, so different sequences
+opportunities for more aggressive optimizations. We explore             with the same prefix can reuse the KV cache of the prefix
+several classical compiler optimizations, e.g., code movement,          tokens and avoid redundant computation.
+
+
+                                                                    2
+                                                                                      Prompt 1          Few-shot examples                   Question 1              Answer 1
+2.2    The Paradigm of Programming LLMs                                               Prompt 2          Few-shot examples                   Question 2              Answer 2
+
+As LLMs become more powerful, they are increasingly em-                               Prompt 3          Few-shot examples                   Question 3              Answer 3
+
+ployed as versatile task solvers in complex systems. In these                                                      (a) Few-shot learning
+contexts, it is imperative that LLMs operate as dependable
+and intelligent components. This evolves the use of LLMs                                                                                                 Answer 1        Generation 1
+
+from single, straightforward generation calls to multiple, inter-            Prompt                 Question                                             Answer 2        Generation 2
+
+dependent generation calls interleaved with control flow, lead-                                                                                          Answer 3        Generation 3
+ing to the emergence of the "Programming LLMs" paradigm.                                                              (b) Self-consistency
+Programming LLMs refers to the development of computer
+                                                                         Turn 1 (Q)    Turn 1 (A)
+programs that control the generation processes of LLMs. This
+concept can be exemplified in several ways.                                    Chat History           Turn 2 (Q)       Turn 2 (A)
+
+   First, advanced prompting techniques are examples of pro-                                  Chat History                             Turn 3 (Q)    Turn 3 (A)
+
+gramming LLMs. An exemplary case is meta-reasoning [73].                                                     Chat History                                           Turn 4 (Q)      Turn 4 (A)
+
+To solve a problem, the LLM initially generates multiple                                                              (c) Multi-turn chat
+solutions through chain-of-thought prompting. It then per-
+forms meta-reasoning across these solutions to derive the                                       Branch 1       Branch 1
+
+final resolution. Another example is skeleton-of-thought [37].                                       Search History            Branch 1.1       Branch 1.1
+
+To answer a question, the LLM first generates a skeleton of                                                           Search History                          Branch 1.1.1       Branch 1.1.1
+the answer. It then issues multiple parallel calls to elaborate                                      Search History            Branch 1.2       Branch 1.2
+the skeleton into a detailed explanation. A more complex case
+                                                                                                                      Search History                          Branch 1.2.1       Branch 1.2.1
+is the tree-of-thought approach [70], which integrates LLM                Question
+                                                                                                Branch 2       Branch 2
+calls within tree search algorithms (e.g., breadth-first search).
+                                                                                                     Search History            Branch 2.1       Branch 2.1
+   Second, in LLM-based agents, the programmatic use of
+LLMs is crucial. Take the ReAct agent [71], for example. The                                                          Search History                          Branch 2.1.1       Branch 2.1.1
+
+behavior of the agent is controlled by loops and conditional                                         Search History            Branch 2.2       Branch 2.2
+
+statements. The agent performs one action per iteration. In                                                           Search History                          Branch 2.2.1       Branch 2.2.1
+each iteration, the agent chooses the action type (search or fin-                                                     (d) Tree-of-thought
+ish), generates action parameters, and processes observations
+from the external environment.                                          Figure 2: KV cache sharing examples. Blue boxes represent
+   Third, simpler prompting forms also fall under the scope of          shareable prompt parts, green boxes indicate non-shareable
+programming LLMs. Techniques like few-shot prompting [5],               parts, and yellow boxes mark non-shareable model outputs.
+chain-of-thought prompting [64], and retrieval-augmented                Shareable elements include few-shot learning examples, ques-
+generation [26] are basic elements in programming LLMs.                 tions in self-consistency [63], chat history in multi-turn chats,
+                                                                        and search history in tree-of-thought [70].
+
+2.3    Challenges and Opportunities                                           complex memory management.
+                                                                            • Batching: The decoding process in LLMs is primar-
+Designing programming systems for LLMs presents unique                        ily memory-bound, meaning increasing the batch size
+challenges and opportunities. A good system should help                       can significantly enhance throughput. Running a large
+a programmer be productive, offering an intuitive and ex-                     number of LLM programs in a batch, and utilizing the
+pressive interface for common programming tasks, includ-                      contiguous batching technique [74] can be beneficial.
+ing LLM state management, decoding process control, and                     • Sharing: It is common in LLM programs to generate
+smooth integration with external tools. Furthermore, it is es-                multiple outputs from a single prompt or to fork a new
+sential to ensure performance by optimizing for low latency                   prompt from the current state. Basic prefix sharing has
+and high throughput execution. In particular, the rich struc-                 been investigated in vLLM [23]. More advanced sharing
+ture of LLM programs and the unique properties of LLM                         patterns like irregular tree-structured sharing can also be
+inference provide plenty of opportunities for runtime opti-                   employed. Figure 2 shows four typical patterns of KV
+mizations. These include:                                                     cache sharing across multiple calls; none of the existing
+   • Caching: Often in LLM programs, multiple text seg-                       systems can automatically handle all of them.
+     ments and generation calls are appended to a single                    • Parallelism: An LLM program often includes multiple
+     prompt. Caching the computed KV cache for previous                       generation calls. By creating a dependency graph for
+     tokens across multiple chained calls can reduce redun-                   these calls, we can identify independent calls and execute
+     dant computation. This optimization, however, is neither                 them in parallel. This creates intra-program parallelism,
+     free nor trivial, as it requires additional storage and more             which adds additional parallelism to the straightforward
+
+
+                                                                    3
+      Language   Syntax   Primitives                        Runtime Backends                                                    Execution Modes
+      LMQL       Custom   extend, gen, select               Hugging Face Transformers, llama.cpp, OpenAI                        Compiler
+      Guidance   Python   extend, gen, select               Hugging Face Transformers, llama.cpp, OpenAI, VertexAI              Interpreter
+      SGLang     Python   extend, gen, select, fork, join   SGVM, OpenAI, Anthropic, Hugging Face TGI∗ , llama.cpp∗             Interpreter and compiler
+           Table 1: Comparison among LMQL, Guidance, and SGLang. The backends marked with ∗ are experimental.
+
+      inter-program parallelism. For example, in Figure 1, the                     SGLang Program                 Interpreter                  SGVM Runtime
+                                                                                                                                              w/ RadixAttention
+      generation of multiple judgments can be parallelized.
+   • Compilation: Once a full program is available, it can be                                          Compiler            Graph Executor
+      compiled into an optimized intermediate representation
+      for more efficient execution. More aggressive optimiza-                                  Figure 3: The overview of the system.
+      tions can also be implemented, such as automatically
+      adjusting the original prompts based on user-provided                    3      Overview
+      test cases. These optimizations may include expanding,
+      compressing, rearranging parts of the prompts, and se-                   Figure 3 shows an overview of our system. At the user level,
+      lecting different models for different calls.                            SGLang programs are written in Python with embedded
+   To systematically explore these opportunities, it is essential              SGLang primitives for managing prompts and generation
+to co-design the programming interface and runtime. How-                       calls. The syntax and primitives of SGLang will be introduced
+ever, inference engines like Orca and vLLM fall short, as they                 in Section 4.1. SGLang programs can be executed in two
+optimize only for single generation calls. This limitation leads               ways: either using an interpreter or a compiler. When using
+to redundant computations and missed opportunities when                        the interpreter, SGLang programs, which are also valid Python
+executing LLM programs that involve multiple calls.                            programs, are processed by both the Python and SGLang in-
+                                                                               terpreters. The SGLang interpreter handles specific SGLang
+                                                                               primitives. The design of this interpreter is explained in Sec-
+2.4     Existing LLM Programming Systems                                       tion 4.2. Alternatively, a limited set of SGLang programs can
+                                                                               be compiled, enabling further optimizations. Section 4.3 is
+Given the significance of LLM programming, specialized
+                                                                               dedicated to the SGLang compiler. Both the interpreter and
+programming systems have been developed. The top layer
+                                                                               the compiler work with the SGVM, which is our custom serv-
+comprises high-level application development libraries with
+                                                                               ing engine for LLM generation calls (Section 5). A key aspect
+pre-built modules, such as LangChain [24]. The middle layer
+                                                                               of SGVM is its RadixAttention feature, which automatically
+features more flexible pipeline programming frameworks like
+                                                                               reuses KV caches across multiple calls.
+DSPy [21]. At the bottom layer, there are domain-specific
+languages designed for controlling a single prompt, including
+LMQL [4] and Guidance [16].                                                    4      Language, Interpreter, and Compiler
+   SGLang, uniquely positioned between the middle and bot-
+tom layers, shares similarities with LMQL and Guidance.                        4.1       Syntax and Primitives
+However, unlike LMQL and Guidance, which primarily focus
+on language design while often overlooking runtime effi-                       SGLang is implemented as an embedded domain-specific
+ciency, SGLang thoughtfully integrates front-end language                      language in Python.
+features with back-end runtime optimizations. This approach                       Figure 1 shows an example of a SGLang program. This pro-
+significantly enhances runtime efficiency, sometimes by an                     gram evaluates the quality of an essay from multiple dimen-
+order of magnitude or more. For its front-end, LMQL em-                        sions using the branch-solve-merge prompting method [48].
+ploys an SQL-like custom syntax, contrasting with the more                     The function essay_judge takes two arguments: s and
+intuitive Python syntax. Guidance initially used the Handle-                   essay. The variable s manages the state of a prompt, al-
+bars template language and later transitioned to a Pythonic                    lowing new strings and SGLang primitives to be appended
+language embedded within Python. The front-end language                        using +=. In the function, it first adds the essay to the prompt,
+of SGLang, inspired by Guidance, is being developed concur-                    and then forks the prompt into three copies. These forks run
+rently with the new version of Guidance.                                       in parallel, generating judgments from different dimensions.
+   SGLang introduces new primitives for enhanced expressive-                   Finally, it merges these judgments, generates a summary, and
+ness and runtime efficiency. It also offers the flexibility of both            assigns a letter grade to the essay.
+interpreter and compiler modes. A comparison among LMQL,                          Figure 4 presents another example. This program generates
+Guidance, and SGLang is presented in Table 1. We omit the                      two tips in parallel for a given topic using the skeleton-of-
+comparison with LangChain and DSPy because they are at                         thought prompting method [37]. It employs two functions:
+a higher level. It is possible to compile high-level pipelines                 expand, which elaborates a short tip into a detailed paragraph,
+from LangChain and DSPy to SGLang.                                             and tip_suggestion, which orchestrates the entire process.
+
+
+                                                                         4
+ @function                                                                              Stream 1
+ def expand(s, tip):                                                           ConstantText ("Here are …")
+     s += (
+         "Please expand the following tip into a "                                  Argument (topic)
+         "detailed paragraph: " + tip + "\n"
+                                                                                   ConstantText (".\n")
+     )
+     s += s.gen("paragraph")                                                       ConstantText ("1.")
+                                                                                                                        Stream 2
+ @function                                                                            Gen ("tip_1")          ConstantText ("Please expand …")
+ def tip_suggestion(s, topic):                                                     ConstantText (".\n")              Variable ("tip_1")
+     s += "Here are 2 concise tips for " + topic + ".\n”
+                                                                                   ConstantText (”2.")             ConstantText (".\n")
+      # Generate a skeleton of two short tips
+                                                                                      Gen ("tip_2")                 Gen("paragraph”)
+      s += "1." + s.gen("tip_1", stop=["\n", ":", "."]) + "\n"
+      s += "2." + s.gen("tip_2", stop=["\n", ":", "."]) + "\n”                     ConstantText (".\n")                 Stream 3
+      # Expand the tips into detailed paragraphs in parallel                     ConstantText ("Tip 1: ")    ConstantText ("Please expand ..")
+      detailed_tip1 = expand(tip=s["tip_1"])
+                                                                                  Variable ("paragraph")             Variable ("tip_1")
+      detailed_tip2 = expand(tip=s["tip_2"])
+                                                                                   ConstantText (".\n")            ConstantText (".\n")
+      # Merge the results and generate a summary
+      s += "Tip 1: " + detailed_tip1["paragraph"] + "\n"                         ConstantText ("Tip 2: ")           Gen("paragraph”)
+      s += "Tip 2: " + detailed_tip2["paragraph"] + "\n"                          Variable ("paragraph")
+      s += "In summary" + s.gen("summary")
+                                                                                   ConstantText (".\n")
+ state = tip_suggestion.run(topic="staying healthy")
+                                                                               ConstantText ("In summary")
+ print(state.text())
+                                                                                 Gen (name="summary")
+Figure 4: The SGLang program for parallel tip suggestion
+with skeleton-of-thought prompting.                                    Figure 5: A computational graph for the program in Figure 4.
+                                                                       The three streams correspond to three function calls.
+
+It first generates two short tips and then calls expand to elab-       4.3       Compiler
+orate them in parallel. Finally, it generates a summary.
+    These examples illustrate the use of SGLang. In SGLang,            Another way to run SGLang programs is to compile them
+we provide the following primitives: gen for calling LLM               as computational graphs and run them with a graph executor.
+generation, select for letting the LLM choose the option               This opens the opportunity for more compilation optimiza-
+with the highest probability from a list, += or extend for             tions, as we can rewrite the graph.
+extending the current prompt, fork for forking the current
+prompt state, and join for rejoining the forked prompt states.         4.3.1      Tracing and Graph Executor
+Users can interleave these primitives with arbitrary Python
+control flow and libraries.                                            We design an intermediate representation (IR) for SGLang,
+                                                                       representing SGLang program structures and operations as a
+                                                                       computational graph. This graph includes nodes for primitive
+                                                                       operators and edges for dependencies. See Figure 5 for the
+4.2    Interpreter                                                     graph corresponding to the program in Figure 4. In the pro-
+                                                                       gram, each call to a decorated function and or fork will create
+The most basic way to execute a SGLang program is through              a new prompt state, or a stream.
+an interpreter. In SGLang, a prompt is treated as an asyn-                There are several types of nodes. Each operand of += and
+chronous stream. Executing primitives such as extend, gen,             + in a SGLang program is represented by an IR node. These
+and select on a prompt leads to the interpreter submitting             include ConstantText, Argument, Gen, Select, Variable,
+these primitives into the stream for asynchronous execution.           Fork, GetForkItem, and Join. There are two types of depen-
+These submission calls are non-blocking, allowing the Python           dencies. The first is intra-stream dependency, where opera-
+interpreter to continue executing Python code without wait-            tions submitted into a stream using += must be executed after
+ing for the LLM generation to finish. This process is akin to          all preceding operations in that stream. The second is inter-
+launching CUDA kernels to CUDA streams asynchronously.                 stream dependency, which occurs when one stream needs
+Each prompt is managed by a stream executor in a background            to fetch variable values from another stream, necessitating
+thread, enabling users to achieve parallelism.                         synchronization. Operations like fork manipulate multiple
+   When fetching the generation results from a prompt, the             streams and thus introduce inter-stream dependencies.
+fetch action will be blocked until the desired generation re-             To generate the graph, we use tracing to run the pro-
+sults are ready. This is implemented using event mechanisms,           gram with abstract arguments and construct the graph dy-
+where a generation call sets an event upon producing its out-          namically. This method is limited to programs without data-
+put. Thus, the interpreter effectively manages intra-program           dependent control flow, a limitation we plan to address in
+parallelism and synchronization.                                       future work. Once constructed, the graph can be executed
+
+
+                                                                   5
+through a graph executor, eliminating the need to reinterpret         rate. Furthermore, RadixAttention is compatible with existing
+the original Python program. This results in benefits like            techniques like continuous batching and paged attention.
+graph rewriting optimizations, reduced runtime overhead, and
+program serialization. For execution, stream executors are
+launched for each data stream, dispatching IR nodes to the
+                                                                      5.1    RadixAttention
+streams in topological order.                                         A radix tree is a data structure that serves as a space-efficient
+                                                                      alternative to a trie (prefix tree). Unlike typical trees, the edges
+4.3.2   Compilation Optimizations                                     of a radix tree can be labeled with not just single elements,
+                                                                      but also with sequences of elements of varying lengths. This
+We explore two compilation optimizations for SGLang IR.               feature significantly boosts the efficiency of radix trees. In
+The first one is noteworthy as it integrates GPT-4 into com-          our system, we utilize a radix tree to manage a mapping.
+piler optimization processes. The second one is more conven-          This mapping is between sequences of tokens, which act as
+tional. We anticipate more classical compiler techniques can          the keys, and their corresponding KV cache tensors, which
+also be applied, such as auto-tuning and instruction selection.       serve as the values. These KV cache tensors are stored in a
+   Code Movement for Improving Prefix Sharing. This op-               non-contiguous, paged layout, where the size of each page is
+timization aims to improve prefix sharing by reordering nodes         equivalent to one token.
+in the graph to increase the length of the constant prefix. It           Considering the limited capacity of GPU memory, we can-
+does not strictly preserve the original computation, classify-        not retrain infinite KV cache tensors, which necessitates an
+ing it as an aggressive optimization. For instance, changing          eviction policy. To tackle this, we implement an LRU eviction
+the prompt from “Here is a question + {question}. Please              policy that recursively evicts leaf nodes. In the continuous
+act as a math expert and solve the given question” to “Please         batching setting, we cannot evict nodes that are being used by
+act as a math expert and solve the given question. Here is            the currently running batch. Therefore, each node maintains a
+a question + {question}.” results in a longer sharable prefix.        reference counter indicating how many running requests are
+This optimization is interesting because traditional program          using it. A node is evictable if its reference counter is zero.
+analysis cannot achieve it, due to the presence of natural lan-          The front end always sends full prompts to the runtime and
+guage instructions in SGLang. Instead, we prompt GPT-4 to             the runtime will automatically do prefix matching, reuse, and
+reorder graph nodes. We write a prompt with several exam-             caching. Figure 6 illustrates how the radix tree is maintained
+ples to teach GPT-4 the concepts of SGLang IR, and we find            when processing several incoming requests. The tree structure
+that GPT-4 can successfully apply this optimization for some          is stored on the CPU and the maintenance overhead is small.
+simple SGLang programs.
+   Prefetching Annotations. This involves automatically
+adding prefetching nodes to the graph, signaling the runtime          5.2    Cache-Aware Scheduling
+to move the cached KV cache from the CPU to the GPU if the            To increase the cache hit rate, the scheduler must be cache-
+cache exists for a long prompt. This can reduce the latency           aware. Otherwise, when a large batch of requests arrives,
+for pipelines with long prompts.                                      the scheduler may switch between different requests, leading
+                                                                      to cache thrashing. Algorithm 1 presents the algorithm for
+5   Runtime with RadixAttention                                       cache-aware scheduling in RadixAttention with contiguous
+                                                                      batching. The key idea is to sort the requests by matched pre-
+The primary challenge in optimizing the execution of SGLang           fix length, as opposed to adhering to a first-come-first-serve
+programs lies in reusing the KV cache across multiple calls           schedule. There are further opportunities for the implementa-
+and programs, as discussed in Section 2.3. While some exist-          tion of more advanced scheduling strategies that assign prior-
+ing systems can handle KV cache reuse in certain scenarios,           ity based on the weights of subtrees. Essentially, this would
+this often requires manual configurations and ad-hoc adjust-          involve counting the total number of requests within each
+ments. However, even with manual configurations, no existing          sub-tree(prefix-sharing trees) and even considering requests
+system can automatically handle all scenarios due to the vari-        that have been historically evicted. The weighted priority can
+ety of possible reuse patterns.                                       fully utilize the tree-shape locality of some LLM tasks such
+   This section introduces RadixAttention, a novel technique          as tree-of-thought [70], making the least redundant evictions.
+for automatic KV cache reuse during runtime. Instead of dis-
+carding the KV cache after finishing a generation request, our        5.3    Other Optimizations
+approach retains the KV cache for both prompts and gener-
+ation results in a radix tree. This structure enables efficient       The development of new CUDA kernels is essential to en-
+prefix search, reuse, insertion, and eviction. We implement a         hance the efficiency of KV cache reuse. Existing systems
+Least Recently Used (LRU) eviction policy, complemented               mostly implement CUDA kernels for two main functions: pre-
+by a cache-aware scheduling policy, to enhance the cache hit          fill and decoding. The prefill kernel assumes that the lengths
+
+
+                                                                  6
+ (1)       (2)                                      (3)                                               (4)                                                           (5)
+
+
+                You are a helpful assistant.            You are a helpful assistant.                       You are a helpful assistant.                                  You are a helpful assistant.
+                User: Hello!                            User: Hello!
+                Assistant: Hi!                          Assistant: Hi!
+                                                                                                           User: Hello!          User: What can you do?                  User: Hello!        User: What can you do?
+            a                                       b                                                      Assistant: Hi!        Assistant: I can ...                    Assistant: Hi!      Assistant: I can ...
+                                                        User: Solve this problem …                                           d
+                                                        Assistant: Sure! …
+                                                                                                           User: Solve this question…                                                        User: Write a story …
+                                                                                                                                                                         evicted
+                                                                                                           Assistant: Sure! …                                                                Assistant: Sure! …
+                                                                                                       c                                                             X
+
+
+ (6)                                                                                          (7)
+
+                                                              Question 1: …                                                                                    Question 1: …
+      You are a helpful assistant.                            Answer 1: …                          You are a helpful assistant.                                Answer 1: …
+                                                              Question 2: ...                                                                                  Question 2: ...
+                                                              Answer 2:…                                                                                       Answer 2:…
+      User: Hello!        User: What can you do?              Question 3: ..                       User: Hello!          User: What can you do?                Question 3:
+      Assistant: Hi!      Assistant: I can ...                Answer 3: ..                         Assistant: Hi!        Assistant: I can ...
+                                                          e                                    f                     g
+                          User: Write a story …                                                                          User: Write a story …                 What …               When ...           How …
+                          Assistant: Sure! …                                                                             Assistant: Sure! …                    Answer 3: ...        Answer 3: ...      Answer 3: ...
+                                                                                                                     h
+
+
+ (8)                                                                                                                               (9)
+
+                                                        Question 1: …                                                                                                            Question 1: …
+      You are a helpful assistant.                      Answer 1: …                                                                    You are a helpful assistant.              Answer 1: …
+                                                        Question 2: ...                                                                                                          Question 2: ...
+                                                        Answer 2:…                                                                                                               Answer 2:…
+      User: Hello!                                      Question 3:                                                                    User: Hello!                              Question 3:
+                                          evicted
+      Assistant: Hi!                                                                                                                   Assistant: Hi!
+                                      X                                                                                                                                          What …
+                                                                                                                                                                                 Answer 3:         X   evicted     X
+      User: Solve this question…                        What …                When ...             How …
+      Assistant: Sure! …                                Answer 3: ...         Answer 3: ...        Answer 3: ...                       evicted
+      User: How about ..?        X                  j                     k                   l                                    X             This is ...        Let us ...          We can ...        To solve …
+      Assistant: It is a …
+  i
+
+
+Figure 6: Examples of RadixAttention operations with an LRU eviction policy, illustrated across nine time points. The figure
+demonstrates the dynamic evolution of the radix tree in response to various requests. These requests include two chat sessions, a
+batch of few-shot learning inquiries, and a self-consistency sampling. Each tree edge carries a label denoting a substring or a
+sequence of tokens. The nodes are color-coded to reflect different states: green for newly added nodes, blue for cached nodes
+accessed during the time point, and red for nodes that have been evicted. In step (1), the radix tree is initially empty. In step (2),
+the server processes an incoming user message "Hello" and responds with the LLM output "Hi". The system prompt "You are a
+helpful assistant", the user message "Hello!", and the LLM reply "Hi!" are consolidated into the tree as a single edge linked to a
+new node. In step (3), a new prompt arrives and the server finds the prefix of the prompt (i.e., the first turn of the conversation) in
+the radix tree and reuses its KV cache. The new turn is appended to the tree as a new node. In step (4), a new chat session begins.
+The node “b” from (3) is split into two nodes to allow the two chat sessions to share the system prompt. In step (5), the second
+chat session continues. However, due to the memory limit, node "c" from (4) must be evicted. The new turn is appended after
+node "d" in (4). In step (6), the server receives a few-shot learning query, processes it, and inserts it into the tree. The root node is
+split because the new query does not share any prefix with existing nodes. In step (7), the server receives a batch of additional
+few-shot learning queries. These queries share the same set of few-shot examples, so we split node ’e’ from (6) to enable sharing.
+In step (8), the server receives a new message from the first chat session. It evicts all nodes from the second chat session (node
+"g" and "h") as they are least recently used. In step (9), the server receives a request to sample more answers for the questions in
+node "j" from (8), likely for self-consistency prompting. To make space for these requests, we evict node "i", "k", and "l" in (8)."
+
+
+
+
+                                                                                                             7
+Algorithm 1 Cache-Aware Scheduling for RadixAttention                 PyTorch [43] and Triton [57].
+with Continuous Batching.                                                We evaluate the performance of SGLang across a diverse
+Input: The radix tree T , the memory pool P, the current              range of LLM workloads. Subsequently, we conduct case
+  running batch B, the waiting queue Q.                               studies and ablation studies to demonstrate the effectiveness
+Output: Finished requests and updated system state.                   of specific components.
+  // Get all requests from the waiting queue
+  requests ← Q.get_all_requests()                                     6.1     Setup
+  // Search for the prefix matching for all waiting requests
+  for req ∈ requests do                                               Models. We test the Llama 2 chat models [58], CodeLlama
+        req.pre f ix_node, req.pre f ix_len ←                         models [47], and vision language model LLaVA [29] models
+                  T.match_prefix(req.input_tokens)                    of various sizes. The number of parameters ranges from 7B
+  // Sort the requests according to the matched prefix lenghts        to 33B. We use float16 precision for Llama and CodeLlama
+  requests.sort()                                                     models, and 4-bit quantized precision for LLaVA models.
+  // Select requests for the next batch                               Hardware. Most experiments are conducted on AWS EC2 G5
+  available_size ← T.evictable_size() + P.available_size()            instances unless otherwise stated. The GPUs on G5 instances
+  current_size ← 0                                                    are NVIDIA A10G GPUs, each with 24 GB of memory. The
+  new_batch ← []                                                      CPUs are AMD EPYC processors. For most experiments, we
+  for req ∈ requests do                                               run 7B models with a single A10G GPU. To see how our
+        if req.size() + current_size < available_size then            system handles larger models, we also test a 33B model on
+             new_batch.append(req)                                    an A100 GPU (80GB).
+             delta ← T.increase_ref_counter(req.pre f ix_node)        Baseline. We compare SGLang against both high-level pro-
+             available_size ← available_size + delta                  gramming systems with their respective languages and default
+  Q.remove_requests(new_batch)                                        runtimes, as well as low-level inference engines with standard
+  // Insert requests into the current running batch                   OpenAI-like Completion APIs. The baselines include:
+  B.merge(new_batch)                                                     • Guidance [16], a language for controlling LLMs. We use
+  // Allocate new memory and do eviction if necessary                      Guidance v0.1.4 with the llama.cpp backend.
+  needed_size ← B.needed_size()                                          • LMQL [4], a query language for LLMs. We use LMQL
+  success, bu f f er ← P.alloc(needed_size)                                v0.7.3 with the Hugging Face Transformers backend.
+  if not success then                                                    • vLLM [23], a high-throughput inference engine. We use
+        T.evict(needed_size)                                               vLLM v0.2.2 and its default API server.
+        success, bu f f er ← P.alloc(needed_size)                     Metrics. We report two performance metrics: throughput and
+  B.run(bu f f er)                                                    latency. For throughput, we run a sufficiently large batch of
+  // Process finished requests                                        program instances to compute the maximum throughput, com-
+   f inished_requests ← B.drop_finished_requests()                    paring the number of program instances executed per second
+  for req ∈ f inished_requests do                                     (programs per second, p/s). For latency, we execute a single
+        T.decrease_ref_counter(req.pre f ix_node)                     program at a time without batching and report the average
+        T.insert(req)                                                 latency for multiple instances. Unless otherwise stated, most
+                                                                      of our optimizations do not change the computation results.
+  return f inished_requests
+                                                                         While our primary focus is on runtime efficiency, we also
+                                                                      conduct several case studies to compare the number of lines
+                                                                      of code for productivity.
+of the query and key are identical. Conversely, the decode ker-
+nel assumes that the query length is one. However, in the case
+of KV cache reuse, these kernels cannot be directly applied.          6.2     End-to-End Benchmark
+We introduce a new “extend” kernel for this computation, ca-
+pable of reading the KV cache from both contiguous buffers            6.2.1   Few-Shot In-Context Learning
+and non-contiguous memory pools. This fused extend kernel             We start with the most basic few-shot learning prompting. We
+operates without extra copy overhead.                                 evaluate the maximum throughput of systems during batch
+                                                                      processing of few-shot learning requests using three bench-
+6   Evaluation                                                        marks, each with 5 shots. Results are shown in Figure 7.
+                                                                         MMLU [18] is a multi-choice knowledge benchmark where
+SGLang and SGVM are implemented in approximately 9K                   the LLM outputs a single token (A/B/C/D) for answer selec-
+lines of Python code. SGVM reuses some components                     tion. LMQL exhibits the worst performance due to its slow
+from LightLLM [35], an LLM serving system based on                    backend and complex pre- and post-processing. Guidance,
+
+
+                                                                  8
+                                 LMQL      Guidance       vLLM        SGLang                                           Guidance                  vLLM             SGLang
+                                                                                                        1.5                                      10
+
+
+
+
+Normalized throughput
+                        1.00
+
+
+                                                                                     Throughput (p/s)
+                                                                                                                                       Latency (s)
+                        0.75                                                                            1.0
+                                                                                                                                                     5
+                        0.50                                                                            0.5
+                        0.25
+                        0.00                                                                            0.0                                          0
+                                  MMLU   HellaSwag    GSM-8K     Average                                      ReAct       Generative                     ReAct     Generative
+                                                                                                              Agents       Agents                        Agents     Agents
+ Figure 7: Throughput on few-shot in-context learning tasks.                                        Figure 8: Throughput and latency on agent tasks.
+
+being faster than LMQL, benefits from reduced processing                           gains, we mirrored the settings described in the papers and
+overhead and some KV cache reuse. However, both systems                            used GPT-3.5-turbo as the backbone model, and then traced
+support only a batch size of one. vLLM performs similarly to                       the input and output of LLM calls to create a dataset. For Re-
+Guidance, but it lacks automatic KV cache reuse for the shared                     Act agents, we used the HotpotQA [69] evaluation as reported
+prefix. Although the vLLM paper discusses this feature, the re-                    in the paper. For generative agents, we rewrote the top five
+leased code does not support it due to the absence of a reliable                   functions (out of forty traced) from the game using SGLang,
+high-performance kernel. Even if a high-performance kernel                         which accounts for approximately 70% of all LLM calls. We
+is implemented for vLLM, manual configuration is required to                       then replayed these traces on our experimental platform.
+use this feature. Conversely, SGLang automatically achieves                           As depicted in Figure 8, the ReAct agent, using SGLang,
+sharing with RadixAttention and attains a throughput that is                       achieves a throughput that is 5.6× higher than that of vLLM
+4.4× higher than its closest competitor.                                           and has only 13% of its latency. This improvement primarily
+    HellaSwag [76] is a multi-choice benchmark where each                          results from the agent’s process of appending current states
+option is a short string. Unlike MMLU, which decodes a                             (thoughts, actions, and observations) to the prompt for subse-
+single output token, HellaSwag requires an LLM to calculate                        quent LLM calls. Our RadixAttention mechanism effectively
+the probability of each string choice by performing a forward                      identifies and minimizes redundant computations, a capability
+pass. LMQL exhibits slowness due to high overhead. vLLM                            not present in the current inference engines. This mechanism
+lacks a “select” primitive. Instead, it concatenates each choice                   also significantly reduces memory usage, allowing more ques-
+with the prompt and computes the probability for the entire                        tions to be addressed by a greater number of agents, thereby
+concatenated prompt for all choices, leading to redundant                          optimizing GPU utilization and enhancing throughput.
+calculations. Guidance, although offering a “select” feature,                         In the case of the generative agent task, the gaming setting’s
+is limited to a batch size of 1. SGLang outperforms others by                      constraints permit only a single LLM call per simulation to
+2× with automatic KV cache sharing and batching.                                   maintain game logic consistency. In this case, SGLang still
+    GSM-8K [9] is a benchmark that requires LLMs to gener-                         outperforms vLLM by 30% in both throughput and latency.
+ate a reasoning process and produce an integer answer. Since                       This efficiency is due to the caching of agents’ predefined
+the benchmark demands longer output lengths, batching is cru-                      routines, reducing redundant computations. The task prompt
+cial for enhanced throughput. However, LMQL and guidance                           templates contain multiple arguments that vary at different
+currently lack support for batching, leading to reduced per-                       speeds based on timestamps, resulting in complex prefix reuse
+formance. vLLM is also slow due to its inability to reuse the                      patterns. Nevertheless, the SGLang runtime can automatically
+KV cache for the shared prefix. In contrast, SGLang achieves                       detect these patterns and reuse the KV cache.
+a 4.5× increase in throughput, thanks to the integration of
+RadixAttention and contiguous batching.
+                                                                                   6.2.3                 Reasoning
+    Due to its overhead, LMQL often performs significantly
+worse than other systems in both short and long-generation                         We benchmark the performance of systems using advanced
+tasks, so we will not include it in our future benchmarks.                         prompting techniques for reasoning tasks. These tasks in-
+                                                                                   volve solving GSM-8K problems in a zero-shot setting. Both
+6.2.2                          LLM-Based Agents                                    throughput and latency metrics are reported in Figure 9 (a)(b).
+                                                                                      Multi-chain reasoning [73] involves generating several so-
+We benchmark on two highly regarded agent frameworks:                              lutions to one question and using meta-reasoning across these
+ReAct agent [71], which processes tasks in an interleaved                          solutions for the final answer. This process allows for shar-
+manner by chaining multiple LLM calls with actions like web                        ing the question and parallelizing the generation of multi-
+search; and generative agents [42], employed in a gaming                           ple solutions. For each solution generation, we use various
+environment where agents interact with each other and make                         eliciting prompts such as "Think step-by-step" and "Take a
+decisions by invoking LLMs. Both original papers utilized                          deep breath". Unlike simple parallel sampling, this flexible
+OpenAI models. To accurately gauge potential performance                           approach with different eliciting prompts is not supported by
+
+
+                                                                               9
+                                                     Guidance             vLLM SGLang
+
+
+
+
+                                                                                                              Normalized Throughput
+    0.8                     200                      2.0                          30                       1.00
+
+
+Throughput (p/s)                                      Throughput (p/s)
+                                                                                  25                       0.75
+                                Latency (s)                                            Latency (s)
+    0.6                     150                      1.5                          20
+    0.4                     100                      1.0                          15                       0.50
+                                                                                  10                       0.25
+    0.2                      50                      0.5                           5
+    0.0                       0                      0.0                           0                       0.00
+        Multi-Chain Tree of     Multi-Chain Tree of         Tip        Review           Tip        Review       Multi Doc Long Document
+        Reasoning Thought       Reasoning Thought        Generation Generation       Generation Generation        QA JSON Extraction
+                   (a)                     (b)                     (c)                         (d)                        (e)
+  Figure 9: (a) Throughput on reasoning tasks. (b) Latency on reasoning tasks. (c) Throughput on content generation tasks. (d)
+  Latency on content generation tasks. (e) Throughput on long-context tasks.
+  the vLLM API. Hence, vLLM exhibits lower throughput due                     setup, running a 7B model in fp16 precision on a 24 GB GPU,
+  to its inability to share prefixes flexibly. Guidance has lower             we can store at most 15K tokens. We select inputs exceeding
+  throughput due to no batching. In contrast, SGLang allows                   10K tokens in length, meaning the system can process only
+  users to intuitively implement this technique without worry-                one request at a time at most. The first benchmark tests an-
+  ing about manual optimizations, yet achieve high throughput.                swering questions using multiple document segments from
+  The improvement in throughput is not as substantial as in pre-              a paper, akin to a retrieval augmented generation setup. The
+  vious cases of few-shot learning, due to the zero-shot setting              second benchmark involves summarizing a city’s information
+  having a shorter shareable prefix.                                          from its Wikipedia page and outputting a JSON object.
+     Regarding latency, the SGLang interpreter can automati-                     For the first benchmark, we employ the fork/join primitives
+  cally resolve dependencies and submit requests in parallel.                 in SGLang to implement parallel-context window [46]. By
+  For a fair comparison, we directly translate the SGLang pro-                using this technique, we can encode multiple documents sep-
+  gram into an equivalent Python program without explicitly                   arately in parallel and concatenate the resulting KV cache,
+  using threading or asyncio to avoid added complexity. Conse-                without letting them attend to each other. This approach re-
+  quently, the translated program does not parallelize paralleliz-            duces the quadratic computational cost of self-attention for
+  able requests, resulting in higher latency.                                 long prompts. While this optimization alters the computation,
+     Tree-of-thought [70] incorporates LLMs into the breadth-                 it does not negatively impact accuracy in our benchmark. For
+  first tree-search algorithm. The LLMs must propose the next                 the second benchmark, we reuse the KV cache of the long
+  steps for branch exploration, execute these proposals, and eval-            prompts when decoding multiple fields of the JSON object.
+  uate the solutions. This method leads to complex sharing pat-               The results are shown in Figure 9 (e). SGLang achieves 1.2×
+  terns beyond the capabilities of existing systems. Once again,              and 2.9× improvement on these two benchmarks, respectively.
+  SGLang surpasses others in terms of both higher throughput                  Since the maximum batch size is one, latency improvements
+  and lower latency in this benchmark.                                        are the same as throughput improvements.
+
+  6.2.4            Content Generation                                         6.3     Case Study
+ We evaluate two advanced prompting methods for content                       6.3.1   Vision Language Models
+ generation: tip generation and article review. The skeleton-
+ of-thought technique [37] first creates a brief outline of tips,             We conduct a case study to demonstrate the extensibility of
+ then elaborates each into a detailed paragraph. The branch-                  SGLang by supporting a new vision language model, LLaVA
+ solve-merge approach [48] assesses an article from multiple                  v1.5 [29], on a new hardware platform, Apple Silicon. To
+ dimensions and then assigns a final grade. Results are shown                 achieve this, we add a new primitive, sgl.image, to accept
+ in Figure 9 (c)(d). In both cases, there are opportunities for               image inputs, and incorporate a new backend, llama.cpp [15],
+ sharing and intra-program parallelism. SGLang systemati-                     an inference engine compatible with a wide range of hard-
+ cally exploits them through an intuitive programming model,                  ware.
+ achieving higher throughput and reduced latency.                                We integrate sgl.image as a new IR node into the inter-
+                                                                              preter and reuse the SGVM protocol to build a server based
+  6.2.5            Long Document Processing                                   on llama.cpp. This integration is achieved in around 400 lines
+                                                                              of code. Additionally, the code that uses sgl.image can be
+ We benchmark the performance on long document processing                     executed on GPT-4 Vision through the OpenAI back-end with-
+ tasks. When the document is long, KV cache reuse becomes                     out code modification. We create a cache for image tokens
+ more important as the forward pass to encode the prompt be-                  based on the image’s hash ID, similar to how we maintain
+ comes significantly longer. We use CodeLlama models, which                   RadixAttention. We run the LLaVA-Bench and report the
+ were fine-tuned on a context length of 16K tokens. On our                    throughput using SGLang and the default llama.cpp server
+
+
+                                                                         10
+on an M2 Ultra. The LLaVA-Bench contains a total of 24                                                 LPM      Random   FCFS   No Interpreter Help
+                                                                                              1.00
+
+
+
+                                                                      Normalized Throughput
+images and 60 questions, with 2.5 questions on each image
+on average. SGLang increases the throughput of llama.cpp                                      0.75
+by 1.7×. The speedup is mainly affected by the number of
+questions per shared image and the output length.                                             0.50
+                                                                                              0.25
+6.3.2   Compiler Optimizations                                                                0.00
+                                                                                          Review Generation Tree of Thought       MMLU
+We evaluate the effectiveness of two compiler optimizations.                         Figure 10: Performance of different scheduling policies.
+The first is GPT-4-assisted code movement for prefix shar-            catenation operator. Second, since the flow involves several
+ing. We collect 20 prompt templates from the internet and             calls with restricted answers, such as true/false and integers,
+implement them in SGLang. We utilize 5 of these templates             users are required to construct an appropriate logit bias to
+for few-shot training examples and the remaining 15 as test           ensure OpenAI returns one of the expected answers. In con-
+cases. Our evaluation shows that, for 12 out of the 15 tem-           trast, SGLang provides primitives that automatically construct
+plates, GPT-4 successfully reorders the graph nodes without           logit bias for this purpose, allowing users to merely specify
+altering the semantics, as confirmed by manual inspection of          the acceptable data type and choices. Third, in cases where
+the modified prompts. On average, this optimization results in        skeleton-based prompting is used to reduce end-to-end la-
+a 60-token increase in the sharable prefix length, showcasing         tency, OpenAI API users need to initiate a thread pool for
+GPT-4’s effectiveness. Failures in creating optimized prompt          parallel request submission explicitly. However, SGLang’s
+order come from an incorrect understanding of the semantic            built-in primitive fork automatically parallelizes requests.
+meaning behind the graph nodes. It is too aggressive and puts
+all constants upfront even when such ordering changes the
+original semantics. This case study aims to explore the use of        6.3.4                          Larger Models
+GPT-4 for compiler optimizations. More work is needed to              While most of our experiments are conducted using a 7B
+make these kinds of optimizations reliable in the future.             model, our techniques also perform effectively on larger mod-
+   The second optimization involves prefetching annotation            els. We test a 13B model on an A100 (40GB) and a 33B
+insertion. For frequently used long prompts, we cache them            model on an A100 (80GB) using the ReAct agent benchmark,
+in CPU memory. The compiler automatically inserts prefetch            achieving a similar speedup (5×).
+nodes into the computational graph. During runtime, when
+the server encounters a prefetch node, it evicts nodes from
+the radix tree and swaps in the cached prefix. As the cost            6.4                            Ablation Study
+of swapping can be substantially overlapped, this reduces
+                                                                      6.4.1                          Scheduling Policy
+the first-token latency of the subsequent request. We test
+SGLang programs that contain function calls with a 4k prefix          We evaluate the effectiveness of our cache-aware schedul-
+length. By prefetching the 4k prefix, the first token latency         ing by comparing it with several other policies. The results
+of the called function has been reduced from 1 second to 0.2          are shown in Figure 10. “LMP”, or longest matching pre-
+seconds, which is a 80% reduction.                                    fix, is the default policy outlined in Section 5.2. “Random”
+                                                                      employs a random order. “FCFS” adheres to a first-come-first-
+6.3.3   Productivity                                                  serve policy. “No interpreter help” omits the prefix hints from
+                                                                      the interpreter, which is explained in detail below. Although
+We conducted a case study to demonstrate SGLang’s produc-             RadixAttention can automatically detect shared prefixes, our
+tivity improvement by comparing its Lines of Code (LoC)               runtime implementation is simplified: we only compare a
+with OpenAI APIs. We designed a prompting flow for arti-              pending request with the existing cache tree. We do not con-
+cle analysis: if it’s about a celebrity, the program generates        struct a tree index for all requests in the waiting queue. This
+a bio and introduction; otherwise, it summarizes the article.         approach may lead to suboptimal performance when there is a
+Implementing this flow in both OpenAI APIs and SGLang,                large batch of pending requests that share a prefix but have yet
+we counted effective LoC, excluding comments and empty                to be processed and inserted into the tree. To mitigate this, we
+lines. The results show the OpenAI API required 206 lines,            use the interpreter to help with the scheduling. When the in-
+while SGLang needed only 91, marking a 55% reduction.                 terpreter identifies a highly likely shared prefix (e.g., during a
+   We delve into the implementations and summarize the in-            fork), it issues a forward request for this prefix first and stores
+sights regarding why SGLang is capable of using fewer LoC.            it in the tree, and then it sends out the requests that can reuse
+First, whereas users must manually extract content from Ope-          the prefix. This method leverages hints from the interpreter
+nAI API responses and chain them to form a multi-step flow,           to lessen the load on backend scheduling, underscoring the
+SGLang simplifies this process by leveraging the string con-          benefits of our co-design strategy. As depicted in Figure 10,
+
+
+                                                                 11
+                                 Full Optimization             No Extend Kernel     No Cache                                      Increase Shareable Len                                                 Increase Article Num
+                                 No Interpreter Parallelism    No Radix Tree                                                      Increase Unshareable Len                                               Increase Question Num
+                                                                                                                                  Increase Shareable Len (No Cache)                                      Increase Article Num (No Cache)
+
+
+
+
+Normalized Throughput
+                                                                                                                                  Increase Unshareable Len (No Cache)                                    Increase Question Num (No Cache)
+                        1.00
+
+
+
+
+                                                                                                    Throughput (req / s)                                                Throughput (req / s)
+                                                                                                                           15                                                                  15
+                        0.75
+                                                                                                                           12                                                                  12
+                        0.50
+                                                                                                                            9                                                                   9
+                        0.25
+                        0.00                                            X                                                   6                                                                   6
+                                  Review             Tree of   Long Document      MMLU                                      3                                                                   3
+                                 Generation         Thought    JSON Extraction                                              0                                                                   0
+                                   Figure 11: Optimization breakdown.                                                            600     1000 1400 1800 2200                                        60       90    120     150    180
+                                                                                                                                       Total Input Length                                           Total Request Number
+“LPM” exhibits superior performance, while other policies                                                    Figure 12: Improvements under Different Sharing Settings
+struggle with a lower cache hit rate and reduced throughput.
+                                                                                                       scenario, which has a shareable input length of 256, an un-
+All policies perform similarly for simple tasks like MMLU.
+                                                                                                       shareable input length of 256, and 128 requests (organized
+                                                                                                       into 16 subtrees, with 8 branches for each subtree), the for-
+6.4.2                          Optimization Breakdown                                                  ward pass in our setup takes 17.6 seconds. Meanwhile, the
+                                                                                                       tree operation only takes 0.07 seconds. We also construct a
+We study the effectiveness of optimizations by disabling each
+                                                                                                       request trace with no cache hits and observe the tree mainte-
+one individually. Figure 11 illustrates the results. “No Extend
+                                                                                                       nance incurs only a 0.5% overhead. Therefore, the overhead
+Kernel” disables our optimized kernel, leading to degraded
+                                                                                                       is negligible. Furthermore, the overhead of tree maintenance
+performance, particularly in long-context tasks. “No Inter-
+                                                                                                       can be further reduced by using a high-performance C++ im-
+preter Parallelism” turns off intra-program parallelism, result-
+                                                                                                       plementation and by overlapping CPU and GPU operations.
+ing in reduced parallelism and cache locality. “No Cache”
+deactivates the cache, significantly deteriorating throughput
+across all benchmarks. “No Radix Tree” uses a list instead of a
+tree to manage the cache, leading to increased memory usage                                             7                       Discussion and Limitations
+and copy overhead, and consequently, lower performance.
+                                                                                                        Here are SGLang’s limitations and future development plans:
+                                                                                                          • Our interpreter runs arbitrary Python code, but the trac-
+6.4.3                          Improvements under Different Sharing Settings
+                                                                                                            ing and compiler lack support for data-dependent con-
+We study how the improvement of prefix sharing is influenced                                                trol flows. Introducing new control flow nodes to the
+by different parameters, including the lengths of shareable                                                 SGLang IR, similar to TensorFlow’s dynamic flow [75],
+and unshareable inputs, and sharing structure configurations.                                               is required to address this.
+   As shown in Figure 12, in the left subfigure, we establish a                                           • The current tokenization algorithm may create artifacts
+base setting with a shareable input length of 256, an unshare-                                              at prompt and generation boundaries. Implementing the
+able input length of 256, and an output length of 256. We                                                   token healing technique [16] could resolve this.
+then gradually increase either the shareable input length or                                              • We have not yet implemented grammar-constrained de-
+the unshareable length and observe the changes in throughput.                                               coding. Efficient implementation would necessitate tech-
+The results demonstrate that the RadixAttention cache sig-                                                  niques from [22, 65] and careful batching.
+nificantly enhances throughput compared to the “No Cache”                                                 • Plans include integrating more input and output modal-
+scenario, with more notable improvements observed when the                                                  ities, such as incorporating text-to-image models into
+shareable length is longer.                                                                                 SGLang and exploring audio and video capabilities.
+   In the right subfigure, we set a base scenario with 5 articles
+and 2 questions per article, where the article comprises 1000
+tokens and each question 256 tokens. There are 5 × 2 = 10                                               8                       Related Work
+requests in this base setting, with each article being shared by
+two questions. Subsequently, we increment either the number                                             Programming with Language Models The trend in pro-
+of articles or the number of questions per article. The findings                                        gramming LLM includes the development of better prompt-
+indicate that the RadixAttention cache exhibits superior per-                                           ing techniques [3, 37, 64, 70], tools usage [44, 49, 50], agent
+formance when the number of questions per article increases,                                            frameworks [27, 41, 42, 53, 54, 67, 71], and programming sys-
+as this creates more opportunities for sharing.                                                         tems [4,16,21,24,30,65]. Among these, Guidance and LMQL
+                                                                                                        are the most similar to our work. We discuss the differences
+6.4.4                          RadixAttention Overhead Analysis                                         between SGLang and existing LLM programming systems
+                                                                                                        in Section 2.4 and evaluate their performance in Section 6.
+We analyze the overhead of maintaining the radix tree at run-                                           In short, the co-design approach of SGLang significantly en-
+time. The tree structure is maintained on the CPU. In a typical                                         hances execution efficiency.
+
+
+                                                                                               12
+Inference Optimizations for LLMs. Common inference                      [5] Tom Brown, Benjamin Mann, Nick Ryder, Melanie
+optimizations for LLMs include batching [74], memory opti-                  Subbiah, Jared D Kaplan, Prafulla Dhariwal, Arvind
+mizations [2, 23, 52], GPU kernel optimizations [10], model                 Neelakantan, Pranav Shyam, Girish Sastry, Amanda
+parallelism [45], parameter sharing [51], speculative execu-                Askell, et al. Language models are few-shot learn-
+tion [25, 34, 56], scheduling [17, 66], caching [55], quantiza-             ers. Advances in neural information processing systems,
+tion [11, 14, 28, 68], and sparsification [13]. These optimiza-             33:1877–1901, 2020.
+tions are complementary to our work and can be, or have
+already been, integrated into our backend.                              [6] Sébastien Bubeck, Varun Chandrasekaran, Ronen Eldan,
+                                                                            Johannes Gehrke, Eric Horvitz, Ece Kamar, Peter Lee,
+                                                                            Yin Tat Lee, Yuanzhi Li, Scott Lundberg, et al. Sparks
+Compilers for Machine Learning. Various domain-
+                                                                            of artificial general intelligence: Early experiments with
+specific compilers for machine learning have been developed.
+                                                                            gpt-4. arXiv preprint arXiv:2303.12712, 2023.
+These compilers are capable of optimizing a single tensor op-
+erator [7,12,33,57,62,72,77], a computational graph [20,59],            [7] Tianqi Chen, Thierry Moreau, Ziheng Jiang, Lianmin
+a distributed computation graph [32, 78], and classical algo-               Zheng, Eddie Yan, Haichen Shen, Meghan Cowan,
+rithms [36]. Distinct from these more general-purpose or low-               Leyuan Wang, Yuwei Hu, Luis Ceze, et al. {TVM}:
+level compilers, SGLang is specifically designed for LLM                    An automated {End-to-End} optimizing compiler for
+applications and incorporates LLM-specific optimizations.                   deep learning. In 13th USENIX Symposium on Oper-
+                                                                            ating Systems Design and Implementation (OSDI 18),
+9   Conclusion                                                              pages 578–594, 2018.
+
+In this paper, we introduce SGLang, an efficient programming            [8] Aakanksha Chowdhery, Sharan Narang, Jacob Devlin,
+system for LLMs. SGLang greatly accelerates common LLM                      Maarten Bosma, Gaurav Mishra, Adam Roberts, Paul
+workloads by up to 5× with reduced code complexity and                      Barham, Hyung Won Chung, Charles Sutton, Sebastian
+improved control. Through the co-design of the language and                 Gehrmann, et al. Palm: Scaling language modeling with
+runtime, we aim to present a more integrated approach to                    pathways. arXiv preprint arXiv:2204.02311, 2022.
+optimizing LLM programming paradigms.                                   [9] Karl Cobbe, Vineet Kosaraju, Mohammad Bavarian,
+                                                                            Mark Chen, Heewoo Jun, Lukasz Kaiser, Matthias Plap-
+References                                                                  pert, Jerry Tworek, Jacob Hilton, Reiichiro Nakano, et al.
+                                                                            Training verifiers to solve math word problems. arXiv
+ [1] Jean-Baptiste Alayrac, Jeff Donahue, Pauline Luc, An-                  preprint arXiv:2110.14168, 2021.
+     toine Miech, Iain Barr, Yana Hasson, Karel Lenc, Arthur
+     Mensch, Katherine Millican, Malcolm Reynolds, et al.              [10] Tri Dao, Dan Fu, Stefano Ermon, Atri Rudra, and
+     Flamingo: a visual language model for few-shot learn-                  Christopher Ré. Flashattention: Fast and memory-
+     ing. Advances in Neural Information Processing Sys-                    efficient exact attention with io-awareness. Advances
+     tems, 35:23716–23736, 2022.                                            in Neural Information Processing Systems, 35:16344–
+                                                                            16359, 2022.
+ [2] Reza Yazdani Aminabadi, Samyam Rajbhandari, Am-
+     mar Ahmad Awan, Cheng Li, Du Li, Elton Zheng,                     [11] Tim Dettmers, Mike Lewis, Younes Belkada, and Luke
+     Olatunji Ruwase, Shaden Smith, Minjia Zhang, Jeff                      Zettlemoyer. Gpt3. int8 (): 8-bit matrix multiplication
+     Rasley, et al. Deepspeed-inference: enabling efficient in-             for transformers at scale. Advances in Neural Informa-
+     ference of transformer models at unprecedented scale. In               tion Processing Systems, 35:30318–30332, 2022.
+     SC22: International Conference for High Performance
+                                                                       [12] Siyuan Feng, Bohan Hou, Hongyi Jin, Wuwei Lin, Junru
+     Computing, Networking, Storage and Analysis, pages
+                                                                            Shao, Ruihang Lai, Zihao Ye, Lianmin Zheng, Cody Hao
+     1–15. IEEE, 2022.
+                                                                            Yu, Yong Yu, et al. Tensorir: An abstraction for auto-
+ [3] Maciej Besta, Nils Blach, Ales Kubicek, Robert Ger-                    matic tensorized program optimization. In Proceedings
+     stenberger, Lukas Gianinazzi, Joanna Gajda, Tomasz                     of the 28th ACM International Conference on Architec-
+     Lehmann, Michal Podstawski, Hubert Niewiadomski,                       tural Support for Programming Languages and Operat-
+     Piotr Nyczyk, et al. Graph of thoughts: Solving elaborate              ing Systems, Volume 2, pages 804–817, 2023.
+     problems with large language models. arXiv preprint
+     arXiv:2308.09687, 2023.                                           [13] Elias Frantar and Dan Alistarh. Sparsegpt: Massive lan-
+                                                                            guage models can be accurately pruned in one-shot. In
+ [4] Luca Beurer-Kellner, Marc Fischer, and Martin Vechev.                  International Conference on Machine Learning, pages
+     Prompting is programming: A query language for large                   10323–10337. PMLR, 2023.
+     language models. Proceedings of the ACM on Program-
+     ming Languages, 7(PLDI):1946–1969, 2023.
+
+                                                                  13
+[14] Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan          [25] Yaniv Leviathan, Matan Kalman, and Yossi Matias. Fast
+     Alistarh. Optq: Accurate quantization for generative                  inference from transformers via speculative decoding. In
+     pre-trained transformers. In The Eleventh International               International Conference on Machine Learning, pages
+     Conference on Learning Representations, 2022.                         19274–19286. PMLR, 2023.
+[15] Georgi Gerganov. Llama.cpp. https://github.com/                  [26] Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio
+     ggerganov/llama.cpp. Accessed: 2023-11.                               Petroni, Vladimir Karpukhin, Naman Goyal, Heinrich
+                                                                           Küttler, Mike Lewis, Wen-tau Yih, Tim Rocktäschel,
+[16] Guidance AI.      A guidance language for control-                    et al. Retrieval-augmented generation for knowledge-
+     ling large language models. https://github.com/                       intensive nlp tasks. Advances in Neural Information
+     guidance-ai/guidance. Accessed: 2023-11.                              Processing Systems, 33:9459–9474, 2020.
+[17] Mingcong Han, Hanze Zhang, Rong Chen, and Haibo                  [27] Guohao Li, Hasan Abed Al Kader Hammoud, Hani Itani,
+     Chen. Microsecond-scale preemption for concurrent                     Dmitrii Khizbullin, and Bernard Ghanem. Camel: Com-
+     {GPU-accelerated}{DNN} inferences. In 16th USENIX                     municative agents for "mind" exploration of large lan-
+     Symposium on Operating Systems Design and Imple-                      guage model society. In Thirty-seventh Conference on
+     mentation (OSDI 22), pages 539–558, 2022.                             Neural Information Processing Systems, 2023.
+[18] Dan Hendrycks, Collin Burns, Steven Basart, Andy Zou,
+                                                                      [28] Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Xingyu
+     Mantas Mazeika, Dawn Song, and Jacob Steinhardt.
+                                                                           Dang, and Song Han. Awq: Activation-aware weight
+     Measuring massive multitask language understanding.
+                                                                           quantization for llm compression and acceleration.
+     In International Conference on Learning Representa-
+                                                                           arXiv preprint arXiv:2306.00978, 2023.
+     tions, 2020.
+                                                                      [29] Haotian Liu, Chunyuan Li, Yuheng Li, and Yong Jae
+[19] Hugging Face.         Text generation infer-
+                                                                           Lee. Improved baselines with visual instruction tuning.
+     ence.       https://github.com/huggingface/
+                                                                           arXiv preprint arXiv:2310.03744, 2023.
+     text-generation-inference.   Accessed: 2023-
+     11.                                                              [30] Jerry Liu. LlamaIndex, November 2022.
+[20] Zhihao Jia, Oded Padon, James Thomas, Todd Warsza-               [31] Xiaoxia Liu, Jingyi Wang, Jun Sun, Xiaohan Yuan, Guo-
+     wski, Matei Zaharia, and Alex Aiken. Taso: optimizing                 liang Dong, Peng Di, Wenhai Wang, and Dongxia Wang.
+     deep learning computation with automatic generation                   Prompting frameworks for large language models: A
+     of graph substitutions. In Proceedings of the 27th ACM                survey. arXiv preprint arXiv:2311.12785, 2023.
+     Symposium on Operating Systems Principles, pages 47–
+     62, 2019.                                                        [32] Wenyan Lu, Guihai Yan, Jiajun Li, Shijun Gong, Yinhe
+                                                                           Han, and Xiaowei Li. Flexflow: A flexible dataflow ac-
+[21] Omar Khattab, Arnav Singhvi, Paridhi Maheshwari,                      celerator architecture for convolutional neural networks.
+     Zhiyuan Zhang, Keshav Santhanam, Sri Vardhamanan,                     In 2017 IEEE International Symposium on High Perfor-
+     Saiful Haq, Ashutosh Sharma, Thomas T. Joshi, Hanna                   mance Computer Architecture (HPCA), pages 553–564.
+     Moazam, Heather Miller, Matei Zaharia, and Christo-                   IEEE, 2017.
+     pher Potts. Dspy: Compiling declarative language
+     model calls into self-improving pipelines. arXiv preprint        [33] Lingxiao Ma, Zhiqiang Xie, Zhi Yang, Jilong Xue,
+     arXiv:2310.03714, 2023.                                               Youshan Miao, Wei Cui, Wenxiang Hu, Fan Yang, Lintao
+                                                                           Zhang, and Lidong Zhou. Rammer: Enabling holistic
+[22] Michael Kuchnik, Virginia Smith, and George                           deep learning compiler optimizations with {rTasks}. In
+     Amvrosiadis. Validating large language models with                    14th USENIX Symposium on Operating Systems Design
+     relm. Proceedings of Machine Learning and Systems, 5,                 and Implementation (OSDI 20), pages 881–897, 2020.
+     2023.
+                                                                      [34] Xupeng Miao, Gabriele Oliaro, Zhihao Zhang, Xinhao
+[23] Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying                          Cheng, Zeyu Wang, Rae Ying Yee Wong, Zhuoming
+     Sheng, Lianmin Zheng, Cody Hao Yu, Joseph Gonzalez,                   Chen, Daiyaan Arfeen, Reyna Abhyankar, and Zhihao
+     Hao Zhang, and Ion Stoica. Efficient memory man-                      Jia. Specinfer: Accelerating generative llm serving with
+     agement for large language model serving with page-                   speculative inference and token tree verification. arXiv
+     dattention. In Proceedings of the 29th Symposium on                   preprint arXiv:2305.09781, 2023.
+     Operating Systems Principles, pages 611–626, 2023.
+                                                                      [35] Model TC.    Lightllm.    https://github.com/
+[24] LangChain AI. Langchain. https://github.com/                          ModelTC/lightllm. Accessed: 2023-11.
+     langchain-ai/langchain. Accessed: 2023-11.
+
+                                                                 14
+[36] Supun Nakandala, Karla Saur, Gyeong-In Yu, Konstanti-           [47] Baptiste Roziere, Jonas Gehring, Fabian Gloeckle, Sten
+     nos Karanasos, Carlo Curino, Markus Weimer, and Mat-                 Sootla, Itai Gat, Xiaoqing Ellen Tan, Yossi Adi, Jingyu
+     teo Interlandi. A tensor compiler for unified machine                Liu, Tal Remez, Jérémy Rapin, et al. Code llama:
+     learning prediction serving. In 14th USENIX Sympo-                   Open foundation models for code. arXiv preprint
+     sium on Operating Systems Design and Implementation                  arXiv:2308.12950, 2023.
+     (OSDI 20), pages 899–917, 2020.
+                                                                     [48] Swarnadeep Saha, Omer Levy, Asli Celikyilmaz, Mohit
+[37] Xuefei Ning, Zinan Lin, Zixuan Zhou, Huazhong Yang,                  Bansal, Jason Weston, and Xian Li. Branch-solve-merge
+     and Yu Wang. Skeleton-of-thought: Large language                     improves large language model evaluation and genera-
+     models can do parallel decoding. arXiv preprint                      tion. arXiv preprint arXiv:2310.15123, 2023.
+     arXiv:2307.15337, 2023.
+                                                                     [49] Timo Schick, Jane Dwivedi-Yu, Roberto Dessì, Roberta
+[38] NVIDIA.    Tensorrt-llm. https://github.com/                         Raileanu, Maria Lomeli, Luke Zettlemoyer, Nicola Can-
+     NVIDIA/TensorRT-LLM. Accessed: 2023-11.                              cedda, and Thomas Scialom. Toolformer: Language
+[39] OpenAI. Openai api reference. https://platform.                      models can teach themselves to use tools. arXiv preprint
+     openai.com/docs/api-reference. Accessed: 2023-                       arXiv:2302.04761, 2023.
+     11.
+                                                                     [50] Yongliang Shen, Kaitao Song, Xu Tan, Dongsheng Li,
+[40] OpenAI. Gpt-4 technical report, 2023.                                Weiming Lu, and Yueting Zhuang. Hugginggpt: Solv-
+                                                                          ing ai tasks with chatgpt and its friends in huggingface.
+[41] Charles Packer, Vivian Fang, Shishir G. Patil, Kevin                 arXiv preprint arXiv:2303.17580, 2023.
+     Lin, Sarah Wooders, and Joseph E. Gonzalez. Memgpt:
+     Towards llms as operating systems, 2023.                        [51] Ying Sheng, Shiyi Cao, Dacheng Li, Coleman Hooper,
+                                                                          Nicholas Lee, Shuo Yang, Christopher Chou, Banghua
+[42] Joon Sung Park, Joseph C. O’Brien, Carrie J. Cai,
+                                                                          Zhu, Lianmin Zheng, Kurt Keutzer, et al. S-lora: Serving
+     Meredith Ringel Morris, Percy Liang, and Michael S.
+                                                                          thousands of concurrent lora adapters. arXiv preprint
+     Bernstein. Generative agents: Interactive simulacra of
+                                                                          arXiv:2311.03285, 2023.
+     human behavior. In In the 36th Annual ACM Symposium
+     on User Interface Software and Technology (UIST ’23),           [52] Ying Sheng, Lianmin Zheng, Binhang Yuan, Zhuohan
+     UIST ’23, New York, NY, USA, 2023. Association for                   Li, Max Ryabinin, Beidi Chen, Percy Liang, Christopher
+     Computing Machinery.                                                 Ré, Ion Stoica, and Ce Zhang. Flexgen: high-throughput
+[43] Adam Paszke, Sam Gross, Francisco Massa, Adam                        generative inference of large language models with a
+     Lerer, James Bradbury, Gregory Chanan, Trevor Killeen,               single gpu. In International Conference on Machine
+     Zeming Lin, Natalia Gimelshein, Luca Antiga, et al.                  Learning, pages 31094–31116. PMLR, 2023.
+     Pytorch: An imperative style, high-performance deep             [53] Noah Shinn, Federico Cassano, Ashwin Gopinath,
+     learning library. Advances in neural information pro-                Karthik R Narasimhan, and Shunyu Yao. Reflexion:
+     cessing systems, 32, 2019.                                           Language agents with verbal reinforcement learning. In
+[44] Shishir G. Patil, Tianjun Zhang, Xin Wang, and Joseph E.             Thirty-seventh Conference on Neural Information Pro-
+     Gonzalez. Gorilla: Large language model connected                    cessing Systems, 2023.
+     with massive apis. arXiv preprint arXiv:2305.15334,
+                                                                     [54] Significant Gravitas. AutoGPT.
+     2023.
+[45] Reiner Pope, Sholto Douglas, Aakanksha Chowdhery,               [55] Xiaoniu Song, Yiwen Zhang, Rong Chen, and Haibo
+     Jacob Devlin, James Bradbury, Jonathan Heek, Kefan                   Chen. Ugache: A unified gpu cache for embedding-
+     Xiao, Shivani Agrawal, and Jeff Dean. Efficiently scal-              based deep learning. In Proceedings of the 29th Sympo-
+     ing transformer inference. Proceedings of Machine                    sium on Operating Systems Principles, pages 627–641,
+     Learning and Systems, 5, 2023.                                       2023.
+
+[46] Nir Ratner, Yoav Levine, Yonatan Belinkov, Ori Ram, In-         [56] Mitchell Stern, Noam Shazeer, and Jakob Uszkoreit.
+     bal Magar, Omri Abend, Ehud Karpas, Amnon Shashua,                   Blockwise parallel decoding for deep autoregressive
+     Kevin Leyton-Brown, and Yoav Shoham. Parallel con-                   models. Advances in Neural Information Processing
+     text windows for large language models. In Proceedings               Systems, 31, 2018.
+     of the 61st Annual Meeting of the Association for Com-
+     putational Linguistics (Volume 1: Long Papers), pages
+     6383–6402, 2023.
+
+
+
+                                                                15
+[57] Philippe Tillet, Hsiang-Tsung Kung, and David Cox.               [66] Bingyang Wu, Yinmin Zhong, Zili Zhang, Gang Huang,
+     Triton: an intermediate language and compiler for tiled               Xuanzhe Liu, and Xin Jin. Fast distributed inference
+     neural network computations. In Proceedings of the 3rd                serving for large language models. arXiv preprint
+     ACM SIGPLAN International Workshop on Machine                         arXiv:2305.05920, 2023.
+     Learning and Programming Languages, pages 10–19,
+     2019.                                                            [67] Qingyun Wu, Gagan Bansal, Jieyu Zhang, Yiran Wu,
+                                                                           Beibin Li, Erkang Zhu, Li Jiang, Xiaoyun Zhang,
+[58] Hugo Touvron, Louis Martin, Kevin Stone, Peter Albert,                Shaokun Zhang, Jiale Liu, Ahmed Hassan Awadallah,
+     Amjad Almahairi, Yasmine Babaei, Nikolay Bashlykov,                   Ryen W White, Doug Burger, and Chi Wang. Auto-
+     Soumya Batra, Prajjwal Bhargava, Shruti Bhosale, et al.               gen: Enabling next-gen llm applications via multi-agent
+     Llama 2: Open foundation and fine-tuned chat models.                  conversation framework. 2023.
+     arXiv preprint arXiv:2307.09288, 2023.
+                                                                      [68] Guangxuan Xiao, Ji Lin, Mickael Seznec, Hao Wu,
+[59] Colin Unger, Zhihao Jia, Wei Wu, Sina Lin, Mandeep                    Julien Demouth, and Song Han. Smoothquant: Accu-
+     Baines, Carlos Efrain Quintero Narvaez, Vinay Ramakr-                 rate and efficient post-training quantization for large
+     ishnaiah, Nirmal Prajapati, Pat McCormick, Jamaludin                  language models. In International Conference on Ma-
+     Mohd-Yusof, et al. Unity: Accelerating {DNN} training                 chine Learning, pages 38087–38099. PMLR, 2023.
+     through joint optimization of algebraic transformations
+     and parallelization. In 16th USENIX Symposium on Op-             [69] Zhilin Yang, Peng Qi, Saizheng Zhang, Yoshua Bengio,
+     erating Systems Design and Implementation (OSDI 22),                  William W. Cohen, Ruslan Salakhutdinov, and Christo-
+     pages 267–284, 2022.                                                  pher D. Manning. HotpotQA: A dataset for diverse, ex-
+                                                                           plainable multi-hop question answering. In Conference
+[60] Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob                      on Empirical Methods in Natural Language Processing
+     Uszkoreit, Llion Jones, Aidan N Gomez, Łukasz Kaiser,                 (EMNLP), 2018.
+     and Illia Polosukhin. Attention is all you need. Advances
+     in neural information processing systems, 30, 2017.              [70] Shunyu Yao, Dian Yu, Jeffrey Zhao, Izhak Shafran,
+                                                                           Thomas L Griffiths, Yuan Cao, and Karthik Narasimhan.
+[61] Guanzhi Wang, Yuqi Xie, Yunfan Jiang, Ajay Man-                       Tree of thoughts: Deliberate problem solving with large
+     dlekar, Chaowei Xiao, Yuke Zhu, Linxi Fan, and An-                    language models. arXiv preprint arXiv:2305.10601,
+     ima Anandkumar. Voyager: An open-ended embodied                       2023.
+     agent with large language models. arXiv preprint arXiv:
+     Arxiv-2305.16291, 2023.                                          [71] Shunyu Yao, Jeffrey Zhao, Dian Yu, Nan Du, Izhak
+                                                                           Shafran, Karthik R Narasimhan, and Yuan Cao. React:
+[62] Haojie Wang, Jidong Zhai, Mingyu Gao, Zixuan Ma,
+                                                                           Synergizing reasoning and acting in language models.
+     Shizhi Tang, Liyan Zheng, Yuanzhi Li, Kaiyuan Rong,
+                                                                           In The Eleventh International Conference on Learning
+     Yuanyong Chen, and Zhihao Jia. {PET}: Optimizing ten-
+                                                                           Representations, 2022.
+     sor programs with partially equivalent transformations
+     and automated corrections. In 15th USENIX Sympo-                 [72] Zihao Ye, Ruihang Lai, Junru Shao, Tianqi Chen, and
+     sium on Operating Systems Design and Implementation                   Luis Ceze. Sparsetir: Composable abstractions for
+     (OSDI 21), pages 37–54, 2021.                                         sparse compilation in deep learning. In Proceedings
+                                                                           of the 28th ACM International Conference on Architec-
+[63] Xuezhi Wang, Jason Wei, Dale Schuurmans, Quoc V
+                                                                           tural Support for Programming Languages and Operat-
+     Le, Ed H Chi, Sharan Narang, Aakanksha Chowdhery,
+                                                                           ing Systems, Volume 3, pages 660–678, 2023.
+     and Denny Zhou. Self-consistency improves chain of
+     thought reasoning in language models. In The Eleventh            [73] Ori Yoran, Tomer Wolfson, Ben Bogin, Uri Katz, Daniel
+     International Conference on Learning Representations,                 Deutch, and Jonathan Berant. Answering questions by
+     2022.                                                                 meta-reasoning over multiple chains of thought. arXiv
+[64] Jason Wei, Xuezhi Wang, Dale Schuurmans, Maarten                      preprint arXiv:2304.13007, 2023.
+     Bosma, Fei Xia, Ed Chi, Quoc V Le, Denny Zhou, et al.            [74] Gyeong-In Yu, Joo Seong Jeong, Geon-Woo Kim, Soo-
+     Chain-of-thought prompting elicits reasoning in large                 jeong Kim, and Byung-Gon Chun. Orca: A distributed
+     language models. Advances in Neural Information Pro-                  serving system for {Transformer-Based} generative
+     cessing Systems, 35:24824–24837, 2022.                                models. In 16th USENIX Symposium on Operating
+[65] Brandon T Willard and Rémi Louf. Efficient guided                     Systems Design and Implementation (OSDI 22), pages
+     generation for large language models. arXiv e-prints,                 521–538, 2022.
+     pages arXiv–2307, 2023.
+
+
+                                                                 16
+[75] Yuan Yu, Martín Abadi, Paul Barham, Eugene Brevdo,                  Danyang Zhuo, Koushik Sen, et al. Ansor: Generating
+     Mike Burrows, Andy Davis, Jeff Dean, Sanjay Ghe-                    {High-Performance} tensor programs for deep learn-
+     mawat, Tim Harley, Peter Hawkins, et al. Dynamic                    ing. In 14th USENIX symposium on operating systems
+     control flow in large-scale machine learning. In Pro-               design and implementation (OSDI 20), pages 863–879,
+     ceedings of the Thirteenth EuroSys Conference, pages                2020.
+     1–15, 2018.
+                                                                    [78] Lianmin Zheng, Zhuohan Li, Hao Zhang, Yonghao
+[76] Rowan Zellers, Ari Holtzman, Yonatan Bisk, Ali                      Zhuang, Zhifeng Chen, Yanping Huang, Yida Wang,
+     Farhadi, and Yejin Choi. Hellaswag: Can a machine                   Yuanzhong Xu, Danyang Zhuo, Eric P Xing, et al. Alpa:
+     really finish your sentence? In Proceedings of the 57th             Automating inter-and {Intra-Operator} parallelism for
+     Annual Meeting of the Association for Computational                 distributed deep learning. In 16th USENIX Sympo-
+     Linguistics, pages 4791–4800, 2019.                                 sium on Operating Systems Design and Implementation
+[77] Lianmin Zheng, Chengfan Jia, Minmin Sun, Zhao Wu,                   (OSDI 22), pages 559–578, 2022.
+     Cody Hao Yu, Ameer Haj-Ali, Yida Wang, Jun Yang,
+
+
+
+
+                                                               17
+

@@ -1,0 +1,148 @@
+% -------------------------------------------------
+% Section: Proposed Methodology and System Design
+% -------------------------------------------------
+\section{Proposed Methodology and System Design}
+
+% --- 4.1 Overall architecture ---
+\subsection{Overall Architecture}
+
+The proposed system implements a two-tier control plane for energy-efficient LLM serving:
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\linewidth]{fig3_system_architecture.png}
+\caption{Proposed System Architecture: Two-tier hierarchy for energy-aware LLM serving.}
+\label{fig:system-architecture}
+\end{figure}
+
+The two tiers are:
+
+\begin{description}
+  \item [Global tier (lightweight, frequency-aware dispatching):] On each request arrival, the global scheduler performs fast, SLO-safe, energy-aware placement using constant-time lookups from offline profiles and GPU state summaries. It selects an SLO-feasible GPU whose current operating point, available SMs, memory capacity, and queued work best match the incoming request. This avoids placing requests on GPUs where they would either violate SLOs or create unnecessary operating-point mismatch.
+  
+  \item [Local tier (per-GPU, phase-aware runtime adaptation):] Each GPU runs a local scheduler that continuously observes the live batch composition and jointly decides which prefill and decode tasks to run, how to partition SMs among them, and which shared operating point to use. This runtime adaptation tracks prefill/decode shifts and workload drift without relying on static per-model configurations.
+  
+  \item [Cluster-level consolidation (EWR-aware scale-in):] The global scheduler periodically evaluates cluster-wide load to identify opportunities for workload consolidation and deactivating underutilized GPUs via SLO-aware migration with Energy Waste Ratio (EWR) checks.
+\end{description}
+
+Both tiers are unified by the same offline-profiled look-up table (LUT), turning energy and latency reasoning into constant-time table queries plus lightweight state checks that scale with cluster size.
+
+% --- 4.2 System components ---
+\subsection{System Components}
+
+% --- 4.2.1 Offline Profiling Module ---
+\subsection*{4.2.1 Offline Profiling Module}
+
+Prior to runtime deployment, the system constructs a high-fidelity look-up table that records the inference latency and power metrics of each LLM under different request intensity and GPU hardware resource configurations.
+
+\textbf{Profiling Grid and Bounds:} GPU clock frequencies are swept from 795 MHz to 1635 MHz with a stride of 90 MHz. The lower bound of 795 MHz is chosen based on findings from EVeREST, which demonstrate that reducing frequency below this threshold yields negligible voltage reduction, thereby halting energy savings. The upper bound corresponds to the hardware's TDP (e.g., 1635 MHz for NVIDIA H100 GPU). SM allocation is varied from 10\% to 100\% with a stride of 10\%. The input sequence range sweeps from 256 to 8192 tokens based on real-world LLM workload traces.
+
+\textbf{Metric Collection and Interpolation:} For each configuration tuple (Frequency, SM\%, Input Length), three critical metrics are recorded: TTFT, TBT, and average power consumption. Polynomial regression estimates performance for input lengths not explicitly covered by the grid.
+
+\textbf{Profiling Overhead and Reusability:} The full profiling procedure completes in under 40 minutes on an NVIDIA H100. Although profiling is hardware- and model-specific, it is required only once per GPU type and model. Serverless providers typically offer a small, fixed set of GPU SKUs and model types; therefore, the total number of distinct profiles needed in practice is limited.
+
+% --- 4.2.2 Global Scheduler ---
+\subsection*{4.2.2 Global Scheduler (Cluster Tier)}
+
+The global scheduler performs queue-aware, SLO-safe request placement. On each request arrival:
+
+\begin{enumerate}
+  \item The scheduler predicts output token length and adds a 5\% safety margin.
+  \it Derives the request's memory demand $\text{Req}_{\text{mem}}$ from the padded output length.
+  \it Polls all local schedulers for per-GPU state: Earliest Available Timestamp $\text{T}_{\text{available}}$ and free SMs $\text{SM}_{\text{free}}$.
+  \it Performs SLO feasibility check for each GPU: A GPU is feasible only if a request starting at $\text{T}_{\text{available}}$, with $\text{SM}_{\text{free}}$ SMs, can complete before its SLO deadline under the GPU's current clock frequency $F_{\text{curr}}$.
+  \it Given the feasible candidate set $\mathcal{C}$, the dispatcher chooses the target GPU that minimizes the request's expected energy consumption:
+  \[
+  E_k = \text{Power}(f_k) \times \text{Latency}(f_k, \text{SM}_k, \text{Req}_{\text{in}}, \text{Req}_{\text{out}})
+  \]
+  where $\text{Power}(\cdot)$ and $\text{Latency}(\cdot)$ are obtained from the lookup table. The scheduler dispatches to GPU $k^*$ that minimizes $E_k$:
+  \[
+  k^* = \underset{k \in \mathcal{C}}{\arg\min} \; E_k
+  \]
+  This objective implicitly favors frequency alignment. Because energy exhibits convex dependence on frequency (\S 2.2), the estimated energy $E_k$ increases when a candidate's current frequency $f_k$ is far above or below the request's energy-optimal operating point (frequency sweet spot), making such mismatches less likely to be selected.
+  
+  \it If $\mathcal{C}$ is empty (no GPU can meet the SLO at current frequency), the dispatcher relaxes the frequency constraint, orders GPUs by earliest available timestamp, and evaluates feasibility assuming each GPU boosts to its TDP-limited maximum frequency $F_{\text{max}} = 1635$ MHz. If the deadline remains infeasible even at $F_{\text{max}}$, Festina triggers a scale-out action to activate a new GPU.
+  
+  \it The scheduling process has negligible overheads ($< 1$ ms for 10,000 GPUs).
+\end{enumerate}
+
+% --- 4.2.3 Local Scheduler ---
+\subsection*{4.2.3 Local Scheduler (Per-GPU Tier)}
+
+The local scheduler deployed on each GPU decides which prefill and/or decode tasks to run next and adjusts SM partitions and GPU clock for those tasks, performing fine-grained resource management to optimize energy efficiency.
+
+\textbf{Unified Priority Score (Slack Consumption Ratio):} To compare heterogeneous prefill and decode tasks directly, they are normalized using a single urgency metric:
+
+\[
+\text{Score}_{\text{task}} = \frac{\text{Latency}(\text{task})}{\text{Slack}_{\text{task}} - \beta \cdot \text{Age}_{\text{task}}}
+\]
+
+where $\text{Latency}(\text{task})$ is the profiled execution time of the scheduling unit (one decode step for decode tasks, a prefill unit for prefill tasks), $\text{Slack}_{\text{task}}$ is the remaining time budget to the relevant SLO deadline (TBT for decode; TTFT for prefill), $\text{Age}_{\text{task}}$ is the time a task has waited since becoming runnable, and $\beta = 0$ for decode tasks (continuously active, repeatedly re-evaluated) and $\beta = 1$ for prefills (waiting gradually reduces effective slack, preventing starvation).
+
+\textbf{Task Batching:} Using this unified score, the scheduler maintains a single priority queue containing both runnable decodes and pending prefills. At each epoch, it constructs the next batch by selecting tasks in descending $\text{Score}_{\text{task}}$ order subject to the GPU's instantaneous memory capacity and the chosen SM partition. This resource-aware selection mitigates head-of-line blocking and maximizes resource occupancy. The policy dynamically balances trade-offs: it prioritizes decodes when TBT slack is tight, yet elevates prefills as their TTFT deadlines approach, ensuring SLO compliance across both phases.
+
+\textbf{Runtime Resource Allocation:} Given a candidate batch, the scheduler jointly chooses GPU clock frequency and SM partitioning to minimize energy while meeting the batch's SLO constraints. A lightweight frequency sweep is performed: for each candidate frequency $f$, the offline LUT computes, for each task in the batch, the minimum SM allocation required to satisfy its deadline at frequency $f$, and checks whether the aggregate SM demand fits within the device budget ($< 100\%$ SMs). For feasible configurations, total energy is estimated using profiled power and latency models, and the frequency/partition pair with the lowest predicted energy is selected. The sweep iterates over a small constant-sized frequency set and uses only a look-up table, so its overhead is negligible ($< 0.1$ ms), scaling as $\mathcal{O}(|F| \cdot N)$ for $N$ tasks and $|F|$ frequency levels.
+
+\textbf{Handle mis-predictions:} In rare instances where the global scheduler underestimates output length, a request may exceed its allocated memory budget, triggering an Out-of-Memory (OOM) error. The local scheduler immediately assigns the highest priority to the mispredicted request. If memory remains insufficient, the local scheduler evicts the running request that incurs the minimum recomputation overhead to free up space.
+
+% --- 4.3 Working mechanism ---
+\subsection{Working Mechanism (Chronological Execution Order)}
+
+The system executes in the following chronological steps:
+
+\begin{description}
+  \item [Step 1:] Receive input request with query context $x$ and metadata.
+  
+  \item [Step 2:] Global scheduler predicts output token length and adds 5\% safety margin.
+  
+  \item [Step 3:] Derive request memory demand $\text{Req}_{\text{mem}}$ from padded output length.
+  
+  \item [Step 4:] Poll local schedulers for per-GPU state: $\text{T}_{\text{available}}$, $\text{SM}_{\text{free}}$.
+  
+  \item [Step 5:] Perform SLO feasibility check for each GPU under current frequency.
+  
+  \item [Step 6:] Select GPU $k^*$ that minimizes expected energy $E_k = \text{Power}(f_k) \times \text{Latency}(f_k, \text{SM}_k, \text{Req}_{\text{in}}, \text{Req}_{\text{out}})$.
+  
+  \item [Step 7:] Dispatch request to selected GPU.
+  
+  \item [Step 8:] Local scheduler monitors live batch mix and jointly decides which prefill/decode tasks to run, how to partition SMs, and which shared operating point to use.
+  
+  \item [Step 9:] Adjust SM partitioning and GPU frequency to track prefill/decode shifts without violating SLOs.
+  
+  \item [Step 10:] If global scheduler underestimates output length, OOM error may trigger; local scheduler assigns highest priority to mispredicted request and evicts running request with minimum recomputation overhead.
+  
+  \item [Step 11:] Periodic consolidation evaluates workload for scale-in opportunities using the Energy Waste Ratio (EWR) metric.
+\end{description}
+
+% --- 4.4 Automatic architecture diagram ---
+\subsection{Automatic Architecture Diagram}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\linewidth]{fig4_validation_flow.png}
+\caption{Two-tier control plane for energy-aware LLM serving: global scheduler (frequency-aware dispatching), local scheduler (joint SM-frequency phase-level adaptation), and cluster-level consolidation (EWR-aware scale-in with migration-cost checks).}
+\label{fig:architecture}
+\end{figure}
+
+% --- 4.5 Automatic workflow flowchart ---
+\subsection{Automatic Workflow Flowchart}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\linewidth]{fig5_workflow.png}
+\caption{Complete Proposed Methodology Workflow: From request reception through energy-aware routing, local scheduling, phase adaptation, and periodic consolidation.}
+\label{fig:workflow}
+\end{figure}
+
+% --- 4.6 Component-level flowcharts ---
+\subsection{Component-Level Flowcharts}
+
+% EWR-aware placement reconfiguration flowchart
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\linewidth]{fig5_ewr_flowchart.png}
+\caption{EWR-Aware Placement Reconfiguration: Three-phase algorithm (profiling \& resource estimation, global capacity planning, workload reduction) that groups models with similar preferred frequencies and minimizes Energy Waste Ratio.}
+\label{fig:ewr-flowchart}
+\end{figure}
+
+\clearpage

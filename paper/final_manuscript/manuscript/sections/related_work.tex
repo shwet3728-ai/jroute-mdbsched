@@ -1,0 +1,70 @@
+\section{Related Work and Gap Analysis}
+
+This section positions the project against representative prior work. The comparison is limited to what can be defended from project artifacts and verified references. Where a paper is used as corpus context but not fully metadata-audited in this environment, the manuscript states the claim narrowly and avoids performance numbers not present in local evidence.
+
+\subsection{Routing and Orchestration}
+
+\textbf{FrugalGPT}~\cite{frugalgpt2023} studies cost-aware use of LLMs through model selection/cascading. It is relevant because it shows that request-dependent selection can improve a cost--quality trade-off. The difference is objective and evidence: FrugalGPT is not formulated as calibrated quality-constrained end-to-end energy minimization with $P(C=1\mid x,a)\ge \tau$ and does not include a memory-distance/bytes-moved scheduler.
+
+\textbf{RouteLLM}~\cite{routellm2024} learns routers from preference data for selecting between stronger and weaker models. It supports the feasibility of learned routing, but its decision target is not this paper's proxy/physical-energy objective and it does not model KV locality or TTFT/TBT-constrained placement.
+
+\textbf{CAMO}~\cite{camo2025} (local PDF verified) argues that qualitative model descriptions are insufficient for LLM orchestration and proposes cost-aware model selection. CAMO is the closest framing reference in the local corpus for decision-making under performance/cost. The present work differs by making the routing constraint an explicit correctness-probability threshold and by adding a separate MDB-Sched scheduling objective for high-cost bytes moved.
+
+\subsection{Serving Systems and KV/Memory Management}
+
+\textbf{vLLM/PagedAttention}~\cite{vllm2023} improves serving by managing KV cache memory efficiently. \textbf{SGLang}~\cite{sglang2023} improves execution for structured LLM programs and exposes reuse opportunities. \textbf{CacheGen}~\cite{cachegen2023} reduces KV transfer cost through compression/streaming. These systems address memory and execution efficiency, which is necessary for energy-efficient serving. However, they do not define the J-ROUTE quality-constrained routing objective used here, and they are not evaluated in this project as baselines.
+
+\subsection{Energy Measurement and Agentic Serving}
+
+Recent energy-measurement literature in the merged corpus (e.g., TokenPowerBench and LLM energy/CO2 studies) shows that model, phase, hardware, and workload shape inference energy. Agentic-workflow papers in the corpus show that multi-step tool loops can increase latency and energy. These findings motivate measurement discipline, but they do not provide the specific joint formulation evaluated here. This project therefore uses those observations only as motivation and keeps its own claims limited to verified local artifacts.
+
+\subsection{Comparison Matrix}
+
+\begin{table*}[!t]
+\centering
+\caption{Comparison of representative related directions and this project. ``Yes/No/Partial'' refers to explicit formulation/evidence in this manuscript.}
+\label{tab:related-compare}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.25}
+\begin{tabular}{|>{\raggedright\arraybackslash}p{2.4cm}|>{\raggedright\arraybackslash}p{2.8cm}|>{\centering\arraybackslash}p{1.8cm}|>{\centering\arraybackslash}p{1.6cm}|>{\centering\arraybackslash}p{1.4cm}|>{\raggedright\arraybackslash}p{3.2cm}|}
+\hline
+\textbf{Work} & \textbf{Goal} & \textbf{$P(C)\!\ge\!\tau$} & \textbf{Energy} & \textbf{Bytes} & \textbf{Evidence} \\
+\hline
+FrugalGPT & Cost/quality & Partial & Partial & No & Literature \\
+RouteLLM & Routing & Partial & Partial & No & Literature \\
+CAMO & Orchestration & No & Partial & No & Local PDF \\
+vLLM & Serving & No & No & Partial & Literature \\
+SGLang & Execution & No & No & Partial & Literature \\
+CacheGen & KV transfer & No & No & Partial & Literature \\
+This work & Energy + locality & Yes & Proxy & Yes & Simulation + logs \\
+\hline
+\end{tabular}
+\end{table*}
+
+\subsection{What Is Already Solved vs. What This Project Addresses}
+
+\begin{table}[!htbp]
+\centering
+\caption{Solved vs. addressed scope.}
+\label{tab:solved-gap}
+\scriptsize
+\setlength{\tabcolsep}{2pt}
+\renewcommand{\arraystretch}{1.15}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{|>{\raggedright\arraybackslash}p{1.0cm}|>{\raggedright\arraybackslash}p{2.25cm}|>{\raggedright\arraybackslash}p{2.35cm}|}
+\hline
+\textbf{Area} & \textbf{Already covered} & \textbf{Target gap} \\
+\hline
+Routing & Cost/quality selection & Quality constraint + energy objective \\
+KV/ serving & Paging, reuse, compression & Minimize high-cost bytes under SLOs \\
+Energy & Measurement studies & Decision-time control (future hardware) \\
+Valida\-tion & Benchmarks / eval\-uations & Auditable proxy + negative result \\
+\hline
+\end{tabular}%
+}
+\end{table}
+
+\subsection{Research Gap Statement}
+
+The gap is narrow and testable: an explicit, auditable decision formulation that combines quality-constrained energy routing (J-ROUTE) and memory-distance-first scheduling (MDB-Sched) under TTFT/TBT constraints. The project does not claim this gap is solved in production; it claims the formulation and prototype evidence are specified and verified within the stated proxy/simulation boundary.

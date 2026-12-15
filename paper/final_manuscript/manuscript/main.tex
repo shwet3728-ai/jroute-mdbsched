@@ -1,0 +1,53 @@
+\documentclass[conference,letterpaper,10pt]{IEEEtran}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{url}
+\usepackage{float}
+\usepackage{placeins}
+\usepackage{caption}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
+\title{Energy-Efficient LLM Serving: Gap-Filling Design with Quality-Constrained Routing and Memory-Locality Scheduling}
+
+\author{\IEEEauthorblockN{Shwet Anand}
+\IEEEauthorblockA{Department of Computer Science and Engineering\\
+Lovely Professional University, Punjab, India\\
+Email: shwet3728@gmail.com}}
+
+\setlength{\emergencystretch}{1.5em}
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\input{sections/abstract}
+\end{abstract}
+
+\begin{IEEEkeywords}
+LLM serving, energy efficiency, routing, memory locality, KV cache, quality constraint, scheduling
+\end{IEEEkeywords}
+
+\input{sections/introduction}
+\input{sections/background}
+\input{sections/related_work}
+\input{sections/problem_formulation}
+\input{sections/architecture}
+\input{sections/mathematical_model}
+\input{sections/implementation}
+\input{sections/results}
+\input{sections/discussion}
+\input{sections/limitations}
+\input{sections/conclusion}
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}

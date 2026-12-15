@@ -1,0 +1,11 @@
+{
+  "generated_at": "2026-12-06T11:21:53",
+  "total": 27,
+  "min_bytes_eq_min_energy": 27,
+  "min_bytes_diff_from_min_energy": 0,
+  "divergent_examples": [],
+  "notes": [
+    "When a candidate has fewer bytes but much higher runtime and high static power / low e_hbm, min-energy can differ from min-bytes.",
+    "Therefore MDB-Sched should use bytes as primary objective but keep SLO and runtime/static energy term in constraints/model."
+  ]
+}

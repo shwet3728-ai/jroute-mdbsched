@@ -1,0 +1,1659 @@
+                                                          PRISM: Fast Online LLM Serving via Scheduling-Memory Co-design
+
+
+
+
+                                        PRISM: FAST O NLINE LLM S ERVING
+                                        VIA S CHEDULING -M EMORY C O - DESIGN
+
+                                         Xingyu Qu                                             Tianhao Lin
+                                         School of Computer Science, Wuhan University          School of Computer Science, Wuhan University
+                                         whu-quxy@whu.edu.cn                                   lintianhao@whu.edu.cn
+
+                                         Yiqi Li
+                                         School of Computer Science, Wuhan University
+                                         bruceprofession@whu.edu.cn
+
+
+
+
+arXiv:2605.08581v1 [cs.LG] 9 May 2026
+                                         Zhiyu Chen                                Sheng Wang
+                                         Amazon                                    School of Computer Science, Wuhan University
+                                         zhiyuche@amazon.com                       swangcs@whu.edu.cn
+
+
+
+                                                                                    A BSTRACT
+                                                 Modern online large language model (LLM) services, such as Retrieval-Augmented
+                                                 Generation (RAG) and agent systems, increasingly expose two prominent charac-
+                                                 teristics: prompt segmentation (e.g., system instructions, retrieved passages, tool
+                                                 outputs) and hotspot skew, where a small set of these segments recurs frequently
+                                                 across user requests. Failing to jointly exploit these patterns could lead to repeated
+                                                 prefill of hot segments and prolonged TTFT, undermining both throughput and
+                                                 user-perceived responsiveness. However, existing work tackles these patterns inde-
+                                                 pendently: KV-cache management mainly exploits segment reuse while scheduling
+                                                 reorders requests to improve cache locality, yet neither aligns request admission
+                                                 with KV-cache retention. To address this gap, we first analyze how scheduling and
+                                                 KV-cache management jointly affect TTFT. Guided by this, we present PRISM
+                                                 (Prefix Reuse Optimization Integrated Scheduling and Memory), which co-designs
+                                                 a query-aware scheduler (QAS) with a demand-aware radix tree (DART) to align
+                                                 request admission with exact-prefix KV retention. Our evaluation results show
+                                                 that, versus the strongest baseline, PRISM reduces average per-QPS P99 TTFT by
+                                                 23.3% and 37.1% while increasing exact-prefix KV-cache hit rate by 5.9 and 12.2
+                                                 percentage points on 4B and 13B models, respectively.
+
+
+                                        1   I NTRODUCTION
+                                        Modern online LLM services increasingly exhibit two prominent characteristics: prompt segmen-
+                                        tation and hotspot skew. First, as chatbots (Touvron et al., 2023; Zhao et al., 2024; Chiang et al.,
+                                        2024), retrieval-heavy applications (Lewis et al., 2020; Asai et al., 2024; Hsia et al., 2025), and
+                                        agent systems (Chen et al., 2021; Yang et al., 2024; Xu et al., 2025) are widely deployed online,
+                                        many prompts are assembled from recurring context pieces, including system instructions, retrieved
+                                        passages, and tool outputs, followed by request-specific suffixes. We refer to each identifiable reusable
+                                        context piece as a segment. Second, accesses to these segments are often highly non-uniform and
+                                        temporally local. Recent studies have shown that a small set of hot segments may recur across many
+                                        requests within short windows (Wang et al., 2025; Li et al., 2025). These properties have motivated
+                                        two lines of serving optimizations. Systems that optimize KV-cache memory management (Jin et al.,
+                                        2026; Yao et al., 2025a; Jiang et al., 2026; Kwon et al., 2023; Zheng et al., 2024) exploit prompt
+                                        structure to improve cache hit rate, while scheduling-oriented systems (Yu et al., 2022; Wu et al.,
+                                        2023; Agrawal et al., 2024; Dexter et al., 2025) reorder admission and batching to place requests with
+                                        shared prefix closer in time.
+                                        However, optimizing scheduling and KV-cache management independently can leave substantial
+                                        reuse unrealized under skewed segment arrivals. Scheduling can create prefix locality by reordering
+
+
+                                                                                           1
+                        PRISM: Fast Online LLM Serving via Scheduling-Memory Co-design
+
+
+
+
+    KV-Cache-oblivious retention                                   Demand-aware retention
+                                       p1                                           protected     p1
+     root         sys        A            MISS                  root        sys        A           MATCH
+                                       p2   arriving                                              p2   arriving
+                                            request                                                    request
+                           cold       cold                                           cold         cold
+    the arriving request follows the matching path             the arriving request follows the same path
+       but the path breaks at evicted anchor A                      and matches protected anchor A
+               root: radix root sys: system prefix A: reusable anchor pi : request-specific leaf
+                       q1 : sys+A + p1 q2 : arriving request sys+A + p2 containing A
+
+                         Figure 1: Demand-aware retention in a radix KV-cache tree.
+request admission (Dexter et al., 2025; Jiang et al., 2026). Under KV-cache pressure, however, a
+hot prefix may still be evicted before the next matching request arrives. KV-cache retention should
+therefore make demand-aware decisions to distinguish hot shared prefixes from cold private suffixes,
+which come from user input. As Figure 1 illustrates, without demand hints, cold branches may
+displace anchor A before the next matching request arrives. Instead, demand-aware retention protects
+A and evicts a cold branch, preserving an exact-prefix hit. This reduces prefill computation and, when
+coupled with hints from scheduling, lowers TTFT for subsequent hot-segment requests.
+This gap leads to three design requirements for online LLM serving. (1) Segment-level management:
+the system should track reusable context pieces rather than only whole requests, because segments
+are more likely to recur across users or sessions when derived from the same source. (2) Query-aware
+scheduling: the scheduler should use reusable-prefix information to reorder requests, improve KV-
+cache locality, and pass this information to the KV-cache backend. (3) Demand-aware KV retention:
+under memory pressure, the KV-cache manager should protect prefixes that are active or likely to be
+reused soon.
+To address this gap, we co-design request scheduling and KV-cache management for online LLM
+serving. We first develop a bottleneck analysis showing how admission control and KV-cache hit
+rate affect TTFT in different load regimes. Guided by this analysis, we present PRISM (Prefix
+Reuse Optimization Integrated Scheduling and Memory), a serving architecture with scheduling and
+memory co-design. PRISM couples a Query-Aware Scheduler, which groups arrivals by reusable
+segments, with DART (Demand-Aware Radix Tree), which uses lightweight scheduler hints to protect
+high-value shared prefixes and improve cache hit rate.
+Overall, our contributions are threefold:
+• We provide a bottleneck analysis that links TTFT behavior to admission wait, exact-prefix prefill
+  work, KV pressure, and service-knee behavior on a single GPU, motivating the need to optimize
+  scheduling and KV-cache management jointly.
+• We introduce PRISM, which optimizes online LLM serving with request scheduling and KV-cache
+  management co-design.
+• The experimental results show strong performance across different datasets and models. PRISM
+  achieves the highest KV-cache hit rate across all methods and reduces average per-QPS P99 TTFT
+  by 23.3% on Qwen3-4B-Instruct-2507 and 37.1% on Llama2-13B.
+
+2       LLM O NLINE S ERVING B OTTLENECK A NALYSIS
+2.1       L ONG -P REFIX R EQUESTS AS A C OMMON S ERVING A BSTRACTION
+
+Many online LLM services share the same structure as Eq. 1 once segments have been serialized into
+prompt tokens. We index requests by i and denote the i-th request by qi ;1 its serialized prompt is
+                             h                                             i
+                        xi = xsys ∥ xri,1 ∥ xri,2 ∥ · · · ∥ xri,mi ∥ xpriv
+                                                                      i      ,                     (1)
+where xsys is a shared system prompt, ri,j is a reusable-segment identity, mi is the number of reusable
+segments in qi , and xpriv
+                      i    is the request-specific suffix, which depends on user input.
+    1
+        Appendix A consolidates the principal theory and algorithm notation used throughout the paper.
+
+
+                                                          2
+                  PRISM: Fast Online LLM Serving via Scheduling-Memory Co-design
+
+
+
+
+2.2   TTFT D ECOMPOSITION AND THE VALUE OF P REFIX R EUSE
+
+For request qi , we decompose TTFT as
+                               TTFTi = Wiadmit + Tiprefill + Ti1tok ,                               (2)
+where Wiadmit is the admission wait from the arrival of qi to the backend prefill launch, Tiprefill is
+the prefill interval that builds missing KV states, and Ti1tok is the time from prefill completion to
+the first returned token. In our traces, Wiadmit subsumes scheduler-side waiting, backend enqueue,
+and waiting for GPU service, so the optimization target is jointly minimizing admission delay and
+effective prefill work.
+Let zi denote the fully serialized token path of request qi , and let Ct denote the KV-cached prefix
+paths resident when qi is admitted at time t. Because causal transformers can safely reuse KV states
+only along exact token-prefix matches, the reusable hit length is
+                                     Lhit
+                                      i (t) = max LCP(zi , c),                                      (3)
+                                                   c∈Ct
+
+where LCP counts the longest common prefix tokens. Writing Leff      i (t) = ℓ(zi ) − Li (t) for the
+                                                                                          hit
+
+effective prefill length, with ℓ(·) denoting token length, we approximate prefill time as
+                                                   ℓ(zi ) − Lhit
+                                                             i (t)
+                                     Tiprefill ≈                   ,                                (4)
+                                                      Rpf (Bt )
+where Rpf (Bt ) is the realized prefill throughput under batch state Bt . Segment identities are only
+control-plane hints; KV hits still require exact serialized-prefix equality. This makes the low-
+load regime immediate: when admission wait is small, improving exact prefix-path hits lowers
+the dominant prefill term. It also exposes the systems coupling: scheduler decisions help only if
+overlapping requests are admitted close enough in time for the KV-cache to preserve the relevant
+prefix paths.
+
+2.3   C OMPUTATION AND KV-M EMORY P RESSURE ON A S INGLE GPU
+
+The data plane is constrained by both prefill compute and KV-cache capacity. Eq. (4) captures the
+compute side: when admission wait is small, reducing the missing prefix length directly reduces prefill
+work. The memory side creates a separate bottleneck because KV-cache usage grows linearly with
+live prefix length. Under the normalized RAG budget used throughout the paper (k=5 with nominal
+128-token chunks), the reusable evidence payload is about 640 tokens before prompt wrappers and
+private text; under Llama2-13B geometry with FP16 KV states, that payload alone corresponds to
+roughly 0.5 GiB of KV memory before accounting for the system prompt, user suffix, or concurrent
+decode state. Thus an online engine cannot simply keep every repeated prefix resident once model
+weights and runtime buffers are included. It must spend limited KV-cache capacity on prefixes likely
+to be reused soon; Appendix D reports the realized prompt-length and backend KV-accounting details
+for the executable traces.
+
+2.4   Q UEUEING I MPLICATION AND O PERATING P OINTS
+
+We summarize the queueing consequence needed by the design. A wave is the set of requests launched
+together for prefill. Let Swave denote the corresponding wave-duration service time, M̄π the mean
+wave size, Lπ the mean prompt length, Lreuse the mean reusable-token payload, hπ the stationary
+full-prompt token-level exact-prefix hit rate, and Rpf,π
+                                                     eff
+                                                         the measured effective prefill throughput
+under policy π. Since a wave releases M̄π request completions after one wave-duration prefill,
+                                                                                  eff
+                              Lπ (1 − hπ )                      M̄π         M̄π Rpf,π
+              Eπ [Swave ] =        eff
+                                           ,        µπ :=                =              .           (5)
+                                 Rpf,π                       Eπ [Swave ]   Lπ (1 − hπ )
+Here Eπ [·] denotes expectation under policy π, µπ is a request-level rate in requests/s, and the M̄π
+factor is the wave-to-request conversion. For two policies π1 , π0 ,
+                                           eff
+                               µπ1   M̄π1 Rpf,π   Lπ 1 − hπ0
+                                   =     · eff 1 · 0 ·       .                                      (6)
+                               µπ0   M̄π0 Rpf,π0 Lπ1 1 − hπ1
+
+                                                     3
+                   PRISM: Fast Online LLM Serving via Scheduling-Memory Co-design
+
+
+
+
+Thus the general comparison separates batching, realized hardware throughput, prompt length, and
+exact-prefix reuse. For an offered request arrival rate λ, write ρπ = λ/µπ for utilization. The
+bulk-service queue is only approximated by an M/G/1 model in Appendix E, where we also state
+the decode-contention and crossover assumptions. The fixed-parameter corollary below isolates the
+hit-rate term:
+Theorem 1 (Fixed-parameter service-rate gap and stability expansion). Under Eq. (5), consider
+                                                                eff
+a controlled comparison where Lπ = L, M̄π = M̄ , and Rpf,π            = Rpf for PRISM and the LRU
+baseline. If the realized full-prompt token-level exact-prefix hit-rate gap ∆h := hPRISM − hLRU is
+nonnegative, then
+                                                              ∆h
+                           µPRISM − µLRU = µLRU ·                       ≥ 0,                        (7)
+                                                         1 − hPRISM
+with equality iff ∆h = 0. Since the approximate M/G/1 stability condition requires ρπ < 1, the
+request-level sustainable arrival rate equals µπ requests/s and the policy with the larger realized hit
+rate has the larger stability region, strictly so when ∆h > 0, with expansion
+                                                 M̄ Rpf              ∆h
+              ∆λ⋆ := λ⋆PRISM − λ⋆LRU =                  ·                            .                   (8)
+                                                   L      (1 − hLRU − ∆h)(1 − hLRU )
+If results report a reusable-only hit-rate gap ∆hreuse , the full-prompt gap used above is ∆h =
+∆hreuse Lreuse /L.
+
+Theorem 1 isolates the algebraic contribution of exact-prefix reuse: once scheduling and retention
+realize a larger exact-prefix hit rate, the hit-rate term in Eq. (6) raises the service rate and expands the
+stability ceiling. The queueing approximation in Appendix E then gives the design picture. At low
+load, admission wait is small and TTFT is dominated by the prefill term Lπ (1 − hπ )/Rpf,π         eff
+                                                                                                       ; near
+the service knee, the queueing factor amplifies each point of ∆h. The single-A800 calibration in
+Appendix D places the Qwen3-4B-Instruct-2507 k=5 transition between 50 and 60 offered QPS:
+PRISM sustains 48.3 req/s at 50 QPS, then plateaus near 50 req/s while P99 TTFT grows from 2.00
+s to 6.50 s. The Llama2-13B validation remains a lower-throughput regime, with the previously
+instrumented crossover around 12–15 QPS.
+
+3     M ETHODOLOGY: PRISM
+3.1   OVERVIEW
+
+We present PRISM, an online LLM serving architecture that reduces TTFT by co-optimizing
+scheduling and KV-cache management through a Query-Aware Scheduler (QAS) and a Demand-
+Aware Radix Tree (DART). To optimize cache efficiency, QAS tracks reusable-segment counters
+across the request lifecycle, covering queuing, candidate batching, and serving. It uses the resulting
+segment priorities to generate order-sensitive bucket signatures, grouping requests with the same
+reusable segments into hot lanes. To avoid starvation, QAS also reserves cold-lane slots in each batch.
+This demand telemetry is shared with DART, which integrates reusable-segment anchors into the
+radix KV-cache. DART then uses dispatch-batch priorities as a retention and eviction heuristic under
+memory contention. Appendix B gives the full pseudocode of QAS and DART. Figure 2 shows the
+system overview.
+
+3.2   QAS: Q UERY-AWARE S CHEDULING
+
+State update and segment priority. QAS operates on short pending windows of duration ∆twin .
+After applying completion events, snapshotting the waiting set Qqueue , and observing the active
+backend set Qactive
+              t     , it maintains three segment counters. For reusable-segment set R(q),
+           gt (r) = |{q ∈ Qqueue : r ∈ R(q)}|,           at (r) = |{q ∈ Qactive
+                                                                         t      : r ∈ R(q)}|.
+For any reference batch in serving B, it also defines
+                                   nt (r; B) = |{q ∈ B : r ∈ R(q)}|.
+We refer to these quantities as the global, active, and next counters, respectively. The next counter
+captures segment reuse within a candidate next batch, providing a lightweight near-future demand
+
+
+                                                     4
+                                                  PRISM: Fast Online LLM Serving via Scheduling-Memory Co-design
+
+
+
+
+                      Requests                                               Query-Aware Scheduler                                                                               Demand-Aware Radix Tree
+ 𝑞1              𝑞2        𝑞3          𝑞4          𝑞5       … 𝑞6         A State Update and Segment Priority                                                        E Structure and Anchors                                         Anchor
+                                                                                                                                                                          1000    1500                                             segID = 𝑟𝑑
+                                                                                                                                                                    500
+                                                                           segment         𝑔𝑡 (⋅)    𝑎𝑡 (⋅)            𝑛𝑡 (⋅)
+                                                                                                                                                           6              Anchor                         sys                    protected = 𝑻𝒓𝒖𝒆
+                                Δ𝑡                                             𝑟a          1200       700              500               priority score                segID = 𝑟𝑏                                                   offset = [𝑠, 𝑒]
+                                                                     1         𝑟b           850       650              200                   𝑃𝑡 𝑟                  protected =𝑭𝒂𝒍𝒔𝒆                                                       …
+                                𝐶                                                           620       400              220                                                                                                         score = 𝑃𝑡 𝑟𝑑
+                                                                               𝑟c
+                                                                                                                                           2                           offset = [𝑠, 𝑒]
+                                                                               𝑟d          3000      2300              700                                                   …               𝑟𝑎     𝑟𝑏         𝑟𝑐          𝑟𝑑
+𝑞1         sys        𝑟𝑎        𝑟𝑏           𝑟𝑐        …     priv                                                                                                      score = 𝑃𝑡 𝑟𝑏                           …
+                                                                                                                                                                                             …       …                     …
+                                                                         B Bucket Signatures Generation and Group
+                                                                                    𝑞1          𝒓𝒂   𝑟𝑏       𝑟𝑐              𝑞4           𝑟𝑏     𝒓𝒅                                𝑟𝑏
+𝑞2         sys        𝑟𝑏        𝑟𝑎           𝑟𝑐        …     priv
+                                                                                                                                                                                     …
+                                                                                    𝑞2          𝒓𝒂   𝑟𝑏       𝑟𝑐              𝑞5           𝒓𝒅     𝑟𝑐
+                                                                                                                                                                                             𝑝2    p3          p4        𝑝5          𝑝6
+                                                                                                                                                                             p1
+                                                                                    𝑞3          𝒓𝒂   𝑟𝑐                         𝑞6         𝒓𝒄     𝑟𝑏
+𝑞3         sys        𝑟𝑐        𝑟𝑎          …     priv                                                        3
+                                                                         C Bucket score and Priority                                                                         sys system prompt           𝑟𝑑          protected segment
+                                            …                                   bucket 𝑏1            bucket 𝑏2                       bucket 𝑏3
+𝑞4         sys        𝑟𝑏        𝑟𝑑                priv
+                                                                              𝑞1     𝑞2    𝑞3        𝑞4           𝑞5                      𝑞6                                 𝑞1    private node          𝑟𝑎         unprotected segment
+                                                                                                4             4                      4
+           sys                              … priv                                                                                                     4                                                            7
+𝑞5                    𝑟𝑐        𝑟𝑑                                       ranking:         bucket      𝑏1                 𝑏2               𝑏3
+                                                                                                                                                                    F Retention and Eviction
+                                                                         𝒃𝟑 , 𝒃𝟏 , 𝒃𝟐      score      100                 5               300                  7
+                                                                                                                           5
+                                                                                                                                                                                                         𝑟𝑎     3.𝑟𝑎 is saved (by score)
+𝑞6         sys        rd    …        priv                                                                                                                                           sys
+                                                                         D Submission Order and Prediction
+                                                                           batch                                                batch                                                                    𝑟𝑑         2. 𝑟𝑑 is protected, skip
+                                                                                         𝑞4 𝑞5       𝑞1 𝑞2 …                                    𝑞6 …
+            system               reusable                  private          𝐵1                                                   𝐵2 𝑞3
+     sys    prompt
+                                                  priv     suffix                      Cold Lane       Hot Lane            Predicted Next Batch
+                                 segments                                                                                                                                                                𝑟𝑏                𝑞1       1.𝑞1 is evicted
+                                                                             𝐵1 is full so 𝑞3 will be executed in next hot wave                                           3.𝑟𝑏 is evicted (by score)
+
+
+             1 𝒖𝒑𝒅𝒂𝒕𝒆 𝑠𝑒𝑔𝑚𝑒𝑛𝑡 𝑠𝑐𝑜𝑟𝑒                                           3 𝒈𝒓𝒐𝒖𝒑 𝑖𝑛𝑡𝑜 𝑏𝑢𝑐𝑘𝑒𝑡𝑠                     5 generate 𝑏𝑎𝑡𝑐ℎ                                                  7    Retention/Eviction process
+            2 𝒈𝒆𝒏𝒆𝒓𝒂𝒕𝒆 𝑟𝑒𝑞𝑢𝑒𝑠𝑡 𝑠𝑖𝑔𝑛𝑎𝑡𝑢𝑟𝑒                                     4 𝒖𝒑𝒅𝒂𝒕𝒆 𝑏𝑢𝑐𝑘𝑒𝑡 𝑠𝑐𝑜𝑟𝑒 6 generate 𝑎𝑛𝑐ℎ𝑜𝑟
+
+
+
+
+                                                                                     Figure 2: Overview of PRISM.
+     signal. These raw counts are used for within-round ranking, not for comparing absolute scores across
+     windows. The shared priority score is
+                                                                     Pt (r; B) = wg gt (r) + wa at (r) + wn nt (r; B).                                                                                                                    (9)
+     We use wa = 10 , wn = 10 , wg = 1 in all experiments. The weights enforce a strict ordinal
+                                                   6                     5
+
+     hierarchy: active demand > future-batch reuse > queued prevalence, so that retention prioritizes
+     active and imminent reuse.
+     At each QAS round, the three counters are updated and segment priorities are recomputed, providing
+     the scores used by both scheduling and DART retention. Front alignment and signature construction
+     use Pt (r; ∅); candidate bucket scoring later instantiates B as the provisional hot-lane batch Bbhot , and
+     DART retention instantiates it as the actual dispatch batch Btdispatch .
+     Bucket-signature generation and grouping. Each request arrives with an ordered reusable-segment
+     skeleton Πi = (ri,1 , . . . , ri,mi ), where mi is the number of reusable segments. In this stage, QAS
+     first moves the top-ffront segments by priority to the front of the reusable-segment skeleton. The
+     reordered skeleton Π⋆i is then used to construct a signature for bucket assignment. For signature size
+     κ, QAS forms an order-sensitive bucket signature
+                                                                     σi = Top→   ⋆
+                                                                             κ (Πi ; Pt (·; ∅)),                                                       bi = hash(σi ).                                                                 (10)
+     Here, Top→κ selects high-priority segments and writes them back in service-time order. Thus two
+     requests share a bucket only when their dominant reusable segments appear in the same serialized
+     order. We use ffront = 3 and κ = 1 in all evaluations. This setting balances prefix construction and
+     grouping granularity: larger ffront reorders lower-ranked, less stable documents, adding overhead
+     and risking KV-cache hits, while smaller values form shorter shared prefixes; larger κ fragments
+     buckets and weakens locality.
+     Bucket score and priority. QAS assigns a priority score to each bucket. Writing Rb for the reusable
+     segments in bucket b, the bucket utility and score are
+                                                   1        X
+                                  U (b) =                     Pt (r; Bbhot ).                       (11)
+                                            max(1, |Rb |)
+                                                                                                                                         r∈Rb
+
+     This mean utility measures the average reusable-segment priority represented by the bucket, while
+     the raw bucket-size term below captures how many queued requests share the signature.
+                                                                              Score(b) = αsize |T [b]| + βutil U (b),                                                                                                                  (12)
+     where |T [b]| is the number of queued requests in bucket b. We set αsize = 1, βutil = 0.5 in all
+     evaluations.
+
+
+                                                                                                                                5
+                  PRISM: Fast Online LLM Serving via Scheduling-Memory Co-design
+
+
+
+
+Submission order and prediction. QAS determines the bucket submission order while leaving the
+backend batch-size policy unchanged. QAS splits every batch into a hot lane and a cold lane. The
+hot lane is filled by scanning buckets in descending Score(b) order to improve KV-cache locality.
+The cold lane admits qcold cold requests in FIFO order to avoid starvation. As shown in Section 4.5,
+qcold = 0 maximizes KV-cache reuse but inflates P99 TTFT due to rare-prefix starvation, and larger
+quotas preserve SLO fairness at the cost of hot-lane capacity. Meanwhile, QAS estimates which
+pending requests are likely to enter the next batch according to Eq. (12), and uses them to update the
+next counter.
+
+3.3   DART: D EMAND -AWARE R ADIX T REE
+
+DART keeps the standard radix tree over raw token prefixes, annotates selected boundary nodes
+with QAS metadata, and uses the dispatch-batch priority to decide which resident KV-cache anchors
+should survive memory pressure. These annotations affect only retention and eviction order.
+Tree structure and anchors. DART places anchors at token boundaries after the system prompt,
+each reusable segment, and the private suffix. These anchors are DART’s added metadata layer
+over the native radix tree. Each records the segment type, optional reusable-segment identifier,
+serialized-prompt offset, latest QAS counter snapshot, ownership seg(u) for evictable reusable nodes,
+and last-access time last(u). If an exported offset falls inside a radix edge, DART splits the radix
+node so that the anchor coincides with an exact token boundary. After QAS fixes Btdispatch , DART
+instantiates the dispatch-batch priority from Eq. (9):
+                                      Pbt (r) := Pt (r; Btdispatch )
+Each evictable node is assigned an ownership and protection label: private suffix, unprotected reusable
+node with score Pbt (seg(u)), or protected reusable anchor. These labels determine the first coordinate
+of the eviction key in Eq. (13), while the dispatch-batch score orders unprotected reusable nodes.
+Score-guided retention and eviction. DART forms a protection set Ft from the top-f resident
+reusable anchors under Pbt , where f is the protection budget. This protects resident anchors with the
+strongest demand in the current dispatch batch. When memory must be reclaimed, DART orders
+evictable nodes by
+                    
+                                                       u is a private-suffix node,
+                                    
+                     0, last(u) ,
+                    
+                         1, Pbt (seg(u)), last(u) , u is a reusable node with u ∈                 (13)
+                                                  
+     EvictKey(u) =                                                                 / Ft ,
+                     2, last(u),                     u ∈ Ft is a protected reusable anchor,
+                    
+
+where smaller keys are evicted first and last(u) is the node’s most recent access time. Thus Eq. (13)
+first reclaims cold private suffixes, then unprotected reusable nodes in ascending dispatch-batch
+priority, and only then protected reusable anchors. Section 4.5 evaluates this KV-cache-retention
+dimension directly.
+
+3.4   C OMPLEXITY AND OVERHEAD
+
+PRISM’sP   control path operates on reusable-segment IDs and radix-anchor metadata rather than tokens.
+Let S = qi ∈Qqueue mi be the queued reusable-segment occurrences in one scheduling round, and
+let V be the number of evictable radix nodes. QAS spends expected O(S) time for counters, bucket
+insertion, and candidate scoring, plus O(S log ffront ) for front alignment and O(S log κ) for ordered
+signatures. DART inherits the backend radix lookup and split costs; its added work is anchor-metadata
+maintenance and O(log V ) per candidate eviction. PRISM therefore avoids all-pairs semantic search,
+offline KV precomputation, and per-token control logic, keeping scheduler–KV-cache coordination
+much cheaper than model prefill and decode execution.
+
+4     E VALUATION
+In this section, we first describe how the serving traces are constructed and how their hotspot structure
+relates to real RAG workloads. We then evaluate whether PRISM converts reusable prompt structure
+into lower TTFT on online RAG and agent-style workloads, calibrate the service knee predicted by
+
+
+                                                    6
+                  PRISM: Fast Online LLM Serving via Scheduling-Memory Co-design
+
+
+
+
+the bottleneck analysis, and isolate the contribution of DART’s scheduler-informed retention policy.
+Additional hyperparameter sensitivity and prompt-length variants are reported in Appendices C and F.
+
+4.1   E XPERIMENTAL S ETUP
+
+Hardware. All experiments run on a single NVIDIA A800 80GB PCIe GPU attached to a 14 vCPU
+Intel(R) Xeon(R) Gold 6348 CPU @ 2.60GHz and use CUDA 13.0. With limited compute resources,
+we focus on the single-GPU setting.
+System Implementation. PRISM is implemented on SGLang (Zheng et al., 2024) with the original
+continuous batching and chunked-prefill mechanisms retained. QAS refines the scheduling policy on
+top of SGLang, and DART extends the backend radix tree.
+Baselines. We compare against three competitive baselines: SGLang, k-LPM (Dexter et al., 2025),
+and ContextPilot (Jiang et al., 2026). All methods share the same engine binary, model, arrival
+process, concurrency limit, and memory settings.
+• SGLang: native SGLang is the serving substrate of PRISM, so it provides the engine-level baseline
+  with continuous batching, chunked prefill, and radix-prefix KV-cache reuse.
+• k-LPM: k-LPM is a prefix-reuse scheduling baseline that groups requests by shared prefix structure,
+  making it the closest scheduler-side comparison to QAS. We set k = 2 (with the best performance)
+  across all evaluations.
+• ContextPilot: ContextPilot is a context-reuse serving baseline. To the best of our knowledge,
+  ContextPilot is the state-of-the-art method for prefix reuse scheduling.
+Models. We evaluate Qwen3-4B-Instruct-2507 (Yang et al., 2025a) and Llama2-13B (Touvron
+et al., 2023), representing compact and memory-intensive single-GPU serving regimes.
+Metrics. We evaluate the performance and accuracy by:
+• Latency. We report TTFT percentiles at P50/90/95/99, emphasizing P99 TTFT because online
+  serving systems are often judged by tail responsiveness and SLO violations rather than only average
+  delay.
+• KV-Cache reuse. We report backend exact-prefix KV-cache hit rate to measure whether scheduling
+  decisions translate into actual KV reuse.
+• Answer quality. Since the main workload is RAG, we report answer F1 as a correctness guardrail.
+
+4.2   W ORKLOAD C ONSTRUCTION AND T RACE R EALISM
+
+Online serving trace. The main trace is set in RAG scenario because RAG is widely deployed in
+online LLM serving with patterns of segmentation and hotspot skew. The RAG trace is derived from
+MultiHopRAG (Tang & Yang, 2024). Each request is materialized with a fixed prompt template, a
+system prefix, k=5 retrieved 128-token chunks treated as reusable segments, and a request-specific
+suffix.
+Hotspot and arrival process. We construct the main zipf hotspot trace over the 981 unique
+evidence passages. The hotspot set Rhot contains |Rhot |=20 reusable passages, the hot-request rate
+is rhot =0.7, the Zipf exponent is α=1.2, and the replay length is N =2,048. A request is hot if at least
+one retrieved segment belongs to Rhot . To separate offered-load variation from reusable-segment
+popularity, request timestamps are sampled from a Poisson process at the target QPS, while hotspot
+documents are sampled according to the Zipfian distribution. Thus the Poisson process models
+online request arrivals, and the Zipfian component models the skewed recurrence of reusable context
+segments. Every run starts from an empty KV-cache. All methods receive the same materialized
+prompts, sampled arrival timestamps, engine binary, model, memory configuration, and empty-cache
+initialization.
+
+
+
+
+                                                   7
+                                                         PRISM: Fast Online LLM Serving via Scheduling-Memory Co-design
+
+
+
+
+                                                                    Zipf alpha controls temporal concentration of hotspot requests
+
+                                                           Shared arrival process                                                                      Requests touching hottest document (id=482)
+                          75
+                                                                                                                                         60
+                          70
+
+
+
+
+  All requests / 1s bin
+                                                                                                                                         50
+
+
+                                                                                                                     Requests / 1s bin
+                          65
+                          60                                                                                                             40
+                          55
+                                                                                                                                                                                                              alpha=0.6
+                          50                                                                                                             30                                                                   alpha=0.8
+                                                                                                                                                                                                              alpha=1.2
+                          45                                                                                                             20                                                                   alpha=1.5
+                                                                                                  target QPS=60                                                                                               alpha=2
+                          40
+                                  0             5         10       15        20         25          30          35                                0         5        10     15          20       25          30        35
+                                                                    Time (s)                                                                                                   Time (s)
+
+
+Figure 3: Zipfian hotspot workload structure at 60 QPS. The left panel shows the shared arrival
+process over 1-second bins, while the right panel shows requests touching the hottest reusable
+document under different Zipf exponents.
+
+Relation to real traces. Figure 3 visualizes the trace construction used for the Zipf-exponent
+sensitivity study. The overall arrival stream remains fixed around the target load, while larger α
+concentrates more requests on the same reusable document. This mirrors the hotspot skew and
+short-window recurrence observed in real-world RAG serving traces (Wang et al., 2025; Li et al.,
+2025): a small subset of evidence or context segments can receive disproportionate demand over
+short windows. The Zipfian model therefore serves as a controlled stress test for the operating
+condition PRISM targets, rather than as a claim that production traces follow one exact parametric
+law. Appendix C varies rhot and α, while Appendix F varies retrieval top-k to change prompt length.
+Section 4.6 further evaluates agent-style workloads using τ -bench (Yao et al., 2025b).
+
+4.3                        M AIN R ESULTS
+
+We sweep Qwen3-4B-Instruct-2507 over λ ∈ {40, 50, 60, 70, 80} requests/s and Llama2-13B over
+λ ∈ {10, 15, 20, 25, 30} requests/s. Based on Section 2, the first point for each model is pre-knee,
+while the remaining points cover the transition and finite-replay stress regimes. Figure 4 reports
+TTFT trends, and Table 1 reports KV-cache reuse and answer quality over the same sweeps.
+                                                                         PRISM                     ContextPilot                                   k-LPM              native SGLang
+
+                                                         4B P50                                   4B P90                                                   4B P95                              4B P99
+                                      15
+                                                                             20
+
+                           TTFT (s)
+                                      10                                                                                        20                                          20
+
+                                       5                                     10                                                 10                                          10
+
+                                       0                                       0                                                         0                                     0
+                                           40       50     60      70    80        40    50         60     70        80                      40       50        60   70   80       40     50     60      70       80
+                                                         13B P50                              13B P90                                                      13B P95                             13B P99
+                                                                         100                                           100                                                  100
+
+
+                           TTFT (s)
+                                      40                                     75                                         75                                                   75
+                                                                             50                                         50                                                   50
+                                      20
+                                                                             25                                         25                                                   25
+                                      0                                        0                                         0                                                    0
+                                           10       15     20     25    30         10        15     20     25        30    10                         15        20   25   30    10        15     20     25        30
+                                                          QPS                                      QPS                                                      QPS                                 QPS
+
+
+Figure 4: TTFT percentiles versus offered load. Panels report P50/P90/P95/P99 in seconds for 4B
+and 13B.
+
+
+
+
+                                                                                                                     8
+                                            PRISM: Fast Online LLM Serving via Scheduling-Memory Co-design
+
+
+
+
+                                      Table 1: Per-QPS exact-prefix KV-cache hit rate and answer F1 score.
+                                                                     PRISM                                   ContextPilot                                       k-LPM                     native SGLang
+Model                                           QPS
+                                                        KV-Cache Hit    F1     KV-Cache Hit    F1     KV-Cache Hit    F1     KV-Cache Hit    F1
+                                                          Rate (%)   Score (%)   Rate (%)   Score (%)   Rate (%)   Score (%)   Rate (%)   Score (%)
+                       40                                           48.98                 40.61                  43.64          40.33                          19.94        39.81            15.17             39.76
+                       50                                           48.90                 40.33                  43.51          39.85                          16.93        39.81            15.07             39.81
+Qwen3-4B-Instruct-2507 60                                           49.25                 40.29                  43.76          39.36                          20.26        39.76            15.14             39.81
+                       70                                           49.10                 40.44                  42.04          39.48                          20.39        39.76            14.98             39.53
+                       80                                           49.27                 40.28                  43.24          40.56                          19.86        39.81            16.06             39.48
+                                                10                  39.79                 21.69                  26.51          20.97                          20.10        21.01            10.17             20.78
+                                                15                  39.02                 21.58                  27.01          20.98                          20.14        20.45            10.07             20.88
+Llama2-13B                                      20                  39.15                 21.36                  27.06          20.48                          20.34        20.56            10.14             20.74
+                                                25                  39.22                 21.79                  28.14          20.67                          19.89        20.68             9.98             20.96
+                                                30                  40.15                 21.88                  27.50          20.58                          20.86        20.66            11.06             20.98
+
+
+Latency and KV-cache reuse. PRISM gives the lowest TTFT at all reported percentiles. Averaged
+over the QPS sweep, it reduces P99 TTFT by 23.3% on Qwen3-4B-Instruct-2507 and 37.1% on
+Llama2-13B relative to the strongest baseline; relative to native SGLang, the reductions are 63.5%
+and 80.8%. The same runs show consistently higher exact-prefix KV-cache hit rate: about 49.1%
+versus 43.2% on Qwen3-4B-Instruct-2507, and about 39.5% versus 27.2% on Llama2-13B against
+the strongest baseline. These results support the bottleneck analysis: near the service knee, small
+differences in realized prefix reuse are amplified by queueing.
+Answer quality. Table 1 shows that F1 remains stable over the sweeps, with PRISM showing a
+slight improvement. Thus, PRISM’s TTFT gains come from serving-side reuse rather than degraded
+generation quality.
+Robustness. In Appendix C, we evaluate PRISM when rhot and α vary. The results show that
+PRISM can improve KV-cache hit rate and lower tail TTFT across various workloads, rather than
+depending on a specific hotspot distribution.
+
+4.4                S ERVICE -K NEE C ALIBRATION
+
+Figure 5 instantiates the service-demand terms in Eq. (5) on the Qwen3-4B-Instruct-2507 main
+configuration. For the k=5 trace, PRISM follows the offered load through 50 QPS, then saturates
+near 50 req/s; beyond that point, P99 TTFT and the admission-to-first-token envelope grow rapidly.
+The fixed-load top-k panel provides the complementary prompt-length stress check: increasing the
+materialized prompt from 768 to 1029 and 1430 tokens lowers throughput and raises P99 TTFT,
+as expected from the L(1 − hπ ) term in the bottleneck model. Thus the observed 50–60 QPS
+transition is a hardware- and workload-specific operating point rather than a universal constant, and it
+explains why small hit-rate differences in Table 1 become large tail-latency differences near saturation.
+Appendix D gives the corresponding trace semantics and backend accounting details.
+                                 (a) Throughput knee                                                   (b) Tail amplification                                        (c) Prompt-length stress at 40 QPS
+                                                                                     16
+             80        transition                                                              transition                                                 40                                      throughput    50
+                       offered                                                       14        P99 TTFT                                                                                           P99 TTFT
+                       achieved                                                                mean admit-to-1tok
+             70                                                                      12                                                                    hit 49.0%                                            40
+                       plateau                                                                                                                            35
+
+
+
+
+Requests/s                                                                                                                                   Requests/s                                                              P99 TTFT (s)
+                                                                                     10
+
+
+                                                                           Seconds
+                                                                                                                                                                              hit 23.5%
+                                                                                                                                                                                                                30
+             60                                                                                                                                           30
+                                                                                      8
+
+                                                                                      6                                                                                                                         20
+             50                                                                                                                                           25
+                                                                                      4
+                                                                                                                                                                                                       hit 24.8%10
+
+             40                                                                       2
+                                                                                                                                                          20
+                                                                                      0                                                                                                                        0
+                  40   45     50     55    60    65     70    75     80                   40   45     50    55      60   65   70   75   80                      k=5             k=7                     k=10
+                                      Target QPS                                                             Target QPS                                        768 tok        1029 tok                 1430 tok
+                                                                                                                                                                            Mean prompt tokens
+
+                            Qwen3-4B, single A800, MultiHopRAG hot0.7. Panel (b) uses the phase-trace admission-to-first-token envelope; exact-prefix hits are backend document-prefix token hits.
+
+
+
+
+Figure 5: Qwen3-4B-Instruct-2507 service-knee calibration on a single A800 (k=5, rhot =0.7), with
+a fixed-load prompt-length stress check. Panel (a) shows achieved throughput flattening near 50 req/s;
+panel (b) shows the corresponding tail-latency amplification; panel (c) shows that increasing the
+materialized prompt length lowers sustained throughput and raises P99 TTFT even at fixed offered
+load.
+
+
+
+                                                                                                                    9
+                               PRISM: Fast Online LLM Serving via Scheduling-Memory Co-design
+
+
+
+
+4.5    A BLATION S TUDY
+
+Since DART presents a new policy of KV-cache retention and eviction, it is natural to ask how
+other strategies perform with the QAS scheduler. We do not isolate QAS because without QAS
+hints, DART reduces to LRU. To isolate DART, we keep QAS, the workload, engine binary, and
+memory configuration fixed, and replace only the backend retention rule with LRU, LRU plus the
+active-demand counter used by QAS (Algorithm 1), or LFU. The ablation uses Qwen3-4B-Instruct-
+2507 with the same k=5 and 128-token RAG budget, sweeping λ ∈ {60, 70, 80} requests/s where
+KV-cache pressure makes retention choices affect tail latency.
+Figure 6 shows that scheduler-informed retention protects more reusable prefix mass than generic
+policies: PRISM reaches 49.10–49.27% KV-cache hit rate, while the strongest non-PRISM variant,
+LRU+Active Counter, remains at 30.41–30.56%. Because generic recency, frequency, and active-
+demand counters cannot see which prefixes QAS will admit next, the KV-cache-side gap reduces P99
+TTFT by 37.6%, 15.9%, and 25.4% at 60, 70, and 80 QPS relative to the best non-PRISM baseline.
+                                                    PRISM   LRU     LRU+Active Counter      LFU
+                                          Cache hit rate                                        P99 TTFT
+
+                          50                                                    20
+
+
+
+
+           Hit rate (%)
+                          40
+
+
+                                                                     TTFT (s)
+                                                                                15
+                          30
+                                                                                10
+                          20
+                          10                                                    5
+
+                          0                                                     0
+                                     60        70           80                         60          70           80
+                                              QPS                                                 QPS
+
+
+  Figure 6: Backend KV-cache-policy ablation: exact-prefix hit rate (left) and P99 TTFT (right).
+
+Cold-lane quota. The FIFO cold lane in QAS exposes a separate latency–reuse tradeoff. We ablate
+the quota over qcold ∈ {0, 2, 4, 8} on Qwen3-4B-Instruct-2507, using the same k=5, rhot =0.7, Zipf
+exponent, Poisson arrival process, replay length, and QPS sweep as the main benchmark. The setting
+qcold =0 disables the FIFO starvation guard, while larger values reserve more dispatch slots for the
+oldest unselected requests and reduce hot-lane capacity.
+Table 2: Cold-lane quota ablation on Qwen3-4B-Instruct-2507. Each entry reports P50/P90/P95/P99
+TTFT in seconds; bold marks the best P99 at each QPS.
+ QPS                 qcold =0                        qcold =2                         qcold =4                     qcold =8
+ Entry format: P50/P90/P95/P99.
+ 40       0.37/0.79/0.94/1.47                  0.32/0.55/0.64/0.86                0.35/0.59/0.67/0.85        0.34/0.56/0.66/0.89
+ 50       1.01/1.57/1.73/2.68                  0.96/1.47/1.63/2.00                0.93/1.46/1.63/1.97        1.03/1.63/1.78/2.03
+ 60       3.09/6.16/6.43/7.60                  2.94/5.96/6.24/6.50                2.94/6.12/6.46/6.85        3.11/6.34/6.62/7.07
+ 70     5.82/10.24/10.70/12.23               5.88/10.01/10.48/10.99             6.12/10.39/10.78/11.29     5.95/10.29/10.72/11.26
+ 80     7.57/12.86/14.53/16.21               7.84/13.04/13.62/14.14             7.77/13.20/13.79/14.35     7.39/13.08/13.59/14.81
+
+Table 3: Cold-lane quota ablation on Qwen3-4B-Instruct-2507. Entries report KV-cache hit rate in
+percent; bold marks the best hit rate at each QPS.
+                               QPS        qcold =0          qcold =2                 qcold =4       qcold =8
+                               40             49.87               48.98                 49.01              48.89
+                               50             49.79               48.90                 48.85              48.82
+                               60             50.07               49.25                 49.12              49.05
+                               70             50.28               49.10                 49.06              49.18
+                               80             50.30               49.27                 49.04              49.30
+
+Tables 2 and 3 show that maximizing reuse alone is not sufficient. Removing the cold lane gives the
+highest KV-cache hit rate, averaging 50.06% versus 49.10% for the default qcold =2, but it also raises
+average P99 TTFT from 6.90 s to 8.04 s over the sweep because rare-prefix requests can wait behind
+hot-prefix buckets. Larger cold quotas preserve the starvation guard but spend more dispatch budget
+on FIFO traffic: compared with qcold =2, qcold =4 and qcold =8 increase average P99 TTFT by 2.4%
+
+
+                                                                    10
+                  PRISM: Fast Online LLM Serving via Scheduling-Memory Co-design
+
+
+
+
+and 4.6%, respectively. We therefore use qcold =2 as a small fairness reserve while leaving most slots
+available for prefix-local hot-lane batching.
+
+4.6   G ENERALIZATION TO AGENT W ORKLOADS
+
+We next test whether PRISM’s scheduler-memory co-design extends beyond retrieval-augmented
+prompts to agent-style prompts. Agent workloads expose reuse not only through retrieved evidence,
+but also through domain policies, tool schemas, database records, deterministic tool observations,
+and partially shared dialogue context. These regions are naturally serialized into the prompt of a
+tool-using agent and therefore expose exact-token prefix structure that a serving system can exploit
+without changing the model input.
+Workload and methods. We construct a serving-side AGENT P REFIX trace from τ -bench (Yao et al.,
+2025b). Each request preserves the serialized agent prompt, including system and policy text, tool
+definitions, task-specific records, prior turns, and deterministic tool outputs. The workload should
+be read as a serving benchmark for agent prompts rather than as an end-to-end measurement of task
+success. We use the same single-A800 SGLang setup and Qwen3-4B-Instruct-2507 model as the
+main 4B evaluation. The trace contains 2,048 requests with Poisson arrivals at 30, 40, and 50 QPS, a
+32-token decode budget, and a maximum prefill length of 40,960 tokens. PRISM is instantiated in an
+agent-mode profile that uses the same exact-prefix KV-cache accounting and demand-aware retention
+mechanism, but chooses locality signatures from hot reusable agent segments rather than from RAG
+documents. The baseline set matches the main evaluation.
+
+Table 4: AGENT P REFIX serving results on Qwen3-4B-Instruct-2507. TTFT columns report seconds.
+Hit and NG (Not Global) hit denote total and non-global exact token-prefix hit rates, respectively.
+                       QPS   Method           P50      P90      P95      P99      Hit   NG hit
+                       30    PRISM           21.41    36.41    38.95    41.27   0.764    0.753
+                       30    native SGLang   57.53   105.06   111.37   131.66   0.730    0.642
+                       30    k-LPM           21.60    41.79    43.90    54.96   0.740    0.677
+                       30    ContextPilot    21.39    39.76    42.50    58.88   0.742    0.679
+                       40    PRISM           30.40    52.40    55.10    57.86   0.764    0.751
+                       40    native SGLang   65.53   120.19   127.47   140.71   0.731    0.645
+                       40    k-LPM           30.27    55.76    59.73    94.09   0.741    0.678
+                       40    ContextPilot    30.28    55.42    59.56    65.70   0.741    0.678
+                       50    PRISM           35.42    62.07    65.36    68.68   0.764    0.751
+                       50    native SGLang   72.05   130.46   138.21   150.86   0.731    0.646
+                       50    k-LPM           36.36    64.64    69.12    91.01   0.742    0.678
+                       50    ContextPilot    36.98    65.19    69.68    75.07   0.741    0.676
+
+
+Table 4 shows that PRISM’s advantage is not specific to segment-based RAG prompts. PRISM has
+the lowest P90–P99 TTFT at every offered load. Relative to the strongest baseline at each QPS, it
+reduces P99 TTFT by 24.9%, 11.9%, and 8.5% at 30, 40, and 50 QPS, respectively; relative to native
+SGLang, the average P99 reduction is 60.7%. The KV-cache metrics show the same mechanism
+as in the main benchmark: PRISM consistently realizes higher exact-prefix reuse, especially on
+non-global agent-specific regions, where its hit rate remains around 0.75 compared with roughly 0.68
+for the strongest scheduling baselines. These results support the intended scope of PRISM: the system
+does not assume that reusable prefixes correspond to retrieved passages, but only that near-future
+demand over repeated, token-identical prompt regions can be estimated at admission time.
+
+5     R ELATED W ORK
+Segmented LLM workloads. Modern LLM services increasingly serve prompts assembled from
+reusable context pieces rather than from a single monolithic user query. Public chatbot traces and
+evaluation platforms expose repeated system instructions and interaction templates (Zhao et al., 2024;
+Chiang et al., 2024); RAG systems attach retrieved evidence to each query (Lewis et al., 2020; Asai
+et al., 2024; Hsia et al., 2025); and tool-using agents serialize policies, tool schemas, environment
+observations, and dialogue history into long prompts (Chen et al., 2021; Yao et al., 2023; Schick et al.,
+2023; Yang et al., 2024; Xu et al., 2025; Yao et al., 2025b). These workloads motivate serving systems
+that reason about reusable prompt regions. PRISM focuses on the online serving consequence of this
+
+
+                                                        11
+                  PRISM: Fast Online LLM Serving via Scheduling-Memory Co-design
+
+
+
+
+structure: repeated segments are useful only when they are admitted close enough in time and remain
+resident as exact-prefix KV states.
+Online LLM serving engines. General-purpose LLM serving systems optimize batching, memory
+layout, and execution scheduling. Orca (Yu et al., 2022) introduced iteration-level scheduling for
+generative inference; FastServe (Wu et al., 2023) studies distributed inference scheduling; Flex-
+Gen (Sheng et al., 2023) targets high-throughput offloading on limited GPUs; Sarathi-Serve (Agrawal
+et al., 2024) uses chunked prefill to manage the throughput–latency tradeoff; vLLM (Kwon et al.,
+2023) introduces PagedAttention for KV-memory management; and SGLang (Zheng et al., 2024)
+provides structured-program execution with radix-prefix caching. These systems form the execution
+substrate for efficient serving.
+Serving systems for RAG and agents. RAG serving introduces additional system pressure be-
+cause retrieved context can be long, repeated, and workload-dependent. PipeRAG (Jiang et al.,
+2024), RAGO (Jiang et al., 2025), RAGCache (Jin et al., 2026), CacheBlend (Yao et al., 2025a),
+TurboRAG (Lu et al., 2025), UBIS (Lai et al., 2025) and RAGGED (Hsia et al., 2025) study RAG-
+specific execution, caching, cached knowledge fusion, vector search, or performance characterization.
+Agent workloads raise a related but broader reuse problem: repeated tool schemas, policies, database
+records, and deterministic observations can create exact-prefix opportunities across requests and
+workflow steps (Yang et al., 2024; Xu et al., 2025; Yao et al., 2025b; Pan et al., 2025). PRISM is
+designed for both settings by treating retrieved passages and agent components uniformly as reusable
+segments whose near-future demand can be estimated at admission time.
+Reuse-aware scheduling. Scheduling can improve prefix locality by grouping related requests before
+they reach the backend. k-LPM (Dexter et al., 2025) groups requests by shared prefix structure
+under latency constraints, while ContextPilot (Jiang et al., 2026) improves exact-prefix reuse through
+context ordering and scheduling. These methods primarily act on admission order: they can increase
+the chance that nearby requests share a prefix, but they do not explicitly tell the backend which
+radix-tree anchors should survive under KV-cache pressure. PRISM differs by making scheduler-side
+segment counters part of the cache-control plane.
+KV-cache reuse, compression, and retention. KV-cache techniques reduce repeated prefill work
+by retaining, reusing, compressing, or sharing cached states. vLLM (Kwon et al., 2023) and
+SGLang (Zheng et al., 2024) provide system-level KV memory and prefix-cache mechanisms;
+CacheGen (Liu et al., 2024) compresses and streams KV states; RAGCache (Jin et al., 2026) caches
+reusable knowledge for RAG; CacheBlend (Yao et al., 2025a) fuses cached context with new context;
+KVShare (Yang et al., 2025b) explores semantic-aware sharing; HotPrefix (Li et al., 2025) studies
+hotness-aware prefix sharing; TurboRAG (Lu et al., 2025) precomputes hot/cold KV chunks offline;
+and KVFlow (Pan et al., 2025) exploits workflow-level prefix reuse in multi-agent systems. These
+systems broaden the design space for cached inference, but many rely on offline materialization,
+semantic approximation, or cache-side policies that are not directly tied to the scheduler’s imminent
+dispatch. PRISM intentionally stays within exact-prefix reuse and protects radix-tree anchors using
+online dispatch-batch demand, avoiding semantic false positives while aligning cache retention with
+near-future admission.
+
+6   C ONCLUSION
+In this paper, we presented PRISM, an online LLM serving architecture that jointly optimizes request
+scheduling and KV-cache management for segmented and skewed workloads. Guided by a bottleneck
+analysis of TTFT, PRISM couples a reusable-segment scheduler QAS with a demand-aware KV-cache
+manager DART. Across RAG and agent workloads, this scheduling-memory co-design improves
+KV-cache hit rate and reduces tail TTFT. This work provides a framework for analyzing serving
+bottlenecks under a specific workload, system, and hardware setting, and points to future opportunities
+for reducing latency through scheduling-memory co-design.
+Limitations and future work. PRISM currently targets fixed hardware and workload settings, so
+extending the online LLM serving analysis into a more general theory remains future work. Moreover,
+all our experiments run on a single A800 GPU, leaving multi-GPU KV placement, interconnect
+effects, and heterogeneous GPU pools to future study.
+
+
+
+                                                  12
+                  PRISM: Fast Online LLM Serving via Scheduling-Memory Co-design
+
+
+
+
+R EFERENCES
+A. Agrawal, N. Kedia, A. Panwar, J. Mohan, N. Kwatra, B. Gulavani, A. Tumanov, and R. Ramjee.
+  Taming Throughput-Latency tradeoff in LLM inference with Sarathi-Serve. In 18th USENIX
+  Symposium on Operating Systems Design and Implementation (OSDI 24), pp. 117–134. USENIX
+  Association, 2024.
+A. Asai, Z. Wu, Y. Wang, A. Sil, and H. Hajishirzi. Self-RAG: Learning to retrieve, generate, and cri-
+  tique through self-reflection. In The Twelfth International Conference on Learning Representations
+  (ICLR 2024), 2024.
+M. Chen, J. Tworek, H. Jun, Q. Yuan, H. Ponde de Oliveira Pinto, J. Kaplan, H. Edwards, Y. Burda,
+ N. Joseph, G. Brockman, A. Ray, R. Puri, G. Krueger, M. Petrov, H. Khlaaf, G. Sastry, P. Mishkin,
+ B. Chan, S. Gray, N. Ryder, M. Pavlov, A. Power, L. Kaiser, M. Bavarian, C. Winter, P. Tillet, F. P.
+ Such, D. Cummings, M. Plappert, F. Chantzis, E. Barnes, A. Herbert-Voss, W. H. Guss, A. Nichol,
+ A. Paino, N. Tezak, J. Tang, I. Babuschkin, S. Balaji, S. Jain, W. Saunders, C. Hesse, A. N. Carr,
+ J. Leike, J. Achiam, V. Misra, E. Morikawa, A. Radford, M. Knight, M. Brundage, M. Murati,
+ K. Mayer, P. Welinder, B. McGrew, D. Amodei, S. McCandlish, I. Sutskever, and W. Zaremba.
+ Evaluating large language models trained on code. arXiv preprint arXiv:2107.03374, 2021.
+W. Chiang, L. Zheng, Y. Sheng, A. N. Angelopoulos, T. Li, D. Li, B. Zhu, H. Zhang, M. Jordan,
+ J. E. Gonzalez, and I. Stoica. Chatbot Arena: An open platform for evaluating LLMs by human
+  preference. In Proceedings of the 41st International Conference on Machine Learning, pp. 8359–
+  8388. PMLR, 2024.
+G. Dexter, S. Tang, A. Fatahi Baarzi, Q. Song, T. Dharamsi, and A. Gupta. LLM query scheduling
+  with prefix reuse and latency constraints. arXiv preprint arXiv:2502.04677, 2025.
+J. Hsia, A. Shaikh, Z. Z. Wang, and G. Neubig. RAGGED: Towards informed design of scalable and
+   stable RAG systems. In Proceedings of the 42nd International Conference on Machine Learning,
+   pp. 24139–24155. PMLR, 2025.
+W. Jiang, S. Zhang, B. Han, J. Wang, B. Wang, and T. Kraska. PipeRAG: Fast retrieval-augmented
+  generation via algorithm-system co-design. In Proceedings of the 15th ACM Symposium on Cloud
+ Computing (SoCC 2024). Association for Computing Machinery, 2024.
+W. Jiang, S. Subramanian, C. Graves, G. Alonso, A. Yazdanbakhsh, and V. Dadu. RAGO: Systematic
+  performance optimization for retrieval-augmented generation serving. In Proceedings of the
+  52nd Annual International Symposium on Computer Architecture (ISCA 2025). Association for
+  Computing Machinery, 2025.
+Y. Jiang, Y. Huang, L. Cheng, C. Deng, X. Sun, and L. Mai. ContextPilot: Fast long-context inference
+   via context reuse. In Proceedings of the 9th Conference on Machine Learning and Systems, 2026.
+C. Jin, Z. Zhang, X. Jiang, F. Liu, S. Liu, X. Liu, and X. Jin. RAGCache: Efficient knowledge
+  caching for retrieval-augmented generation. ACM Trans. Comput. Syst., 44(1):2:1–2:27, 2026.
+W. Kwon, Z. Li, S. Zhuang, Y. Sheng, L. Zheng, C. H. Yu, J. Gonzalez, H. Zhang, and I. Stoica. Effi-
+  cient memory management for large language model serving with PagedAttention. In Proceedings
+  of the 29th Symposium on Operating Systems Principles, pp. 611–626. ACM, 2023.
+Yuhui Lai, Shixun Huang, and Sheng Wang. Updatable balanced index for stable streaming similarity
+  search over large-scale fresh vectors. In 2025 IEEE International Conference on Big Data
+  (BigData), pp. 540–549. IEEE, 2025.
+P. Lewis, E. Perez, A. Piktus, F. Petroni, V. Karpukhin, N. Goyal, H. Küttler, M. Lewis, W. Yih,
+   T. Rocktäschel, S. Riedel, and D. Kiela. Retrieval-augmented generation for knowledge-intensive
+   NLP tasks. In Advances in Neural Information Processing Systems 33, 2020.
+Y. Li, R. Gu, C. Huan, Z. Wang, R. Yao, C. Tian, and G. Chen. HotPrefix: Hotness-aware KV cache
+   scheduling for efficient prefix sharing in LLM inference systems. Proc. ACM Manag. Data, 3(4):
+   250:1–250:27, 2025.
+
+
+
+                                                 13
+                  PRISM: Fast Online LLM Serving via Scheduling-Memory Co-design
+
+
+
+
+Y. Liu, H. Li, Y. Cheng, S. Ray, Y. Huang, Q. Zhang, K. Du, J. Yao, S. Lu, G. Ananthanarayanan,
+   M. Maire, H. Hoffmann, A. Holtzman, and J. Jiang. CacheGen: KV cache compression and
+   streaming for fast large language model serving. In Proceedings of the ACM SIGCOMM 2024
+  Conference, pp. 38–56. ACM, 2024.
+S. Lu, H. Wang, Y. Rong, Z. Chen, and Y. Tang. TurboRAG: Accelerating retrieval-augmented
+   generation with precomputed KV caches for chunked text. In Proceedings of the 2025 Confer-
+   ence on Empirical Methods in Natural Language Processing, pp. 6588–6601. Association for
+   Computational Linguistics, 2025.
+Z. Pan, A. Patel, Z. Hu, Y. Shen, Y. Guan, W.-L. Li, L. Qin, Y. Wang, and Y. Ding. KVFlow:
+  Efficient prefix KV-Caching for accelerating LLM-based multi-agent workflows. arXiv preprint
+  arXiv:2507.07400, 2025.
+T. Schick, J. Dwivedi-Yu, R. Dessı̀, R. Raileanu, M. Lomeli, E. Hambro, L. Zettlemoyer, N. Cancedda,
+   and T. Scialom. Toolformer: Language models can teach themselves to use tools. In Advances in
+   Neural Information Processing Systems 36 (NeurIPS 2023), 2023.
+Y. Sheng, L. Zheng, B. Yuan, Z. Li, M. Ryabinin, B. Chen, P. Liang, C. Ré, I. Stoica, and C. Zhang.
+   FlexGen: High-throughput generative inference of large language models with a single GPU.
+   In Proceedings of the 40th International Conference on Machine Learning (ICML 2023), pp.
+   31094–31116. PMLR, 2023.
+Y. Tang and Y. Yang. MultiHop-RAG: Benchmarking retrieval-augmented generation for multi-hop
+   queries. arXiv preprint arXiv:2401.15391, 2024.
+H. Touvron, T. Lavril, G. Izacard, X. Martinet, M.-A. Lachaux, T. Lacroix, B. Rozière, N. Goyal,
+  E. Hambro, F. Azhar, A. Rodriguez, A. Joulin, E. Grave, and G. Lample. LLaMA: Open and
+  efficient foundation language models. arXiv preprint arXiv:2302.13971, 2023.
+Z. Wang, Y. Hu, J. Ye, Z. Chang, J. Yu, Y. Deng, and K. Li. RAGPulse: An open-source RAG
+  workload trace to optimize RAG serving systems. arXiv preprint arXiv:2511.12979, 2025.
+B. Wu, Y. Zhong, Z. Zhang, S. Liu, F. Liu, Y. Sun, G. Huang, X. Liu, and X. Jin. Fast distributed
+  inference serving for large language models. In arXiv preprint arXiv:2305.05920, 2023.
+F. F. Xu, Y. Song, B. Li, Y. Tang, K. Jain, M. Bao, Z. Z. Wang, X. Zhou, Z. Guo, M. Cao, M. Yang,
+   H. Y. Lu, A. Martin, Z. Su, L. M. Maben, R. Mehta, W. Chi, L. K. Jang, Y. Xie, S. Zhou, and
+   G. Neubig. TheAgentCompany: Benchmarking LLM agents on consequential real world tasks. In
+   Advances in Neural Information Processing Systems 38, 2025.
+A. Yang, A. Li, B. Yang, B. Zhang, B. Hui, B. Zheng, B. Yu, C. Gao, C. Huang, C. Lv, C. Zheng,
+  D. Liu, F. Zhou, F. Huang, F. Hu, H. Ge, H. Wei, H. Lin, J. Tang, J. Yang, J. Tu, J. Zhang, J. Yang,
+  J. Yang, J. Zhou, J. Zhou, J. Lin, K. Dang, K. Bao, K. Yang, L. Yu, L. Deng, M. Li, M. Xue,
+  M. Li, P. Zhang, P. Wang, Q. Zhu, R. Men, R. Gao, S. Liu, S. Luo, T. Li, T. Tang, W. Yin, X. Ren,
+  X. Wang, X. Zhang, X. Ren, Y. Fan, Y. Su, Y. Zhang, Y. Zhang, Y. Wan, Y. Liu, Z. Wang, Z. Cui,
+  Z. Zhang, Z. Zhou, and Z. Qiu. Qwen3 technical report. arXiv preprint arXiv:2505.09388, 2025a.
+H. Yang, R. Zhang, M. Huang, W. Wang, Y. Tang, Y. Li, Y. Liu, and D. Zhang. KVShare:
+  Semantic-aware KV-Cache sharing for efficient large language model inference. arXiv preprint
+  arXiv:2503.16525, 2025b.
+J. Yang, C. E. Jimenez, A. Wettig, K. Lieret, S. Yao, K. Narasimhan, and O. Press. SWE-agent: Agent-
+   computer interfaces enable automated software engineering. In Advances in Neural Information
+   Processing Systems 37, 2024.
+J. Yao, H. Li, Y. Liu, S. Ray, Y. Cheng, Q. Zhang, K. Du, S. Lu, and J. Jiang. CacheBlend: Fast large
+   language model serving for RAG with cached knowledge fusion. In Proceedings of the Twentieth
+   European Conference on Computer Systems, pp. 94–109. ACM, 2025a.
+S. Yao, J. Zhao, D. Yu, N. Du, I. Shafran, K. Narasimhan, and Y. Cao. ReAct: Synergizing
+  reasoning and acting in language models. In The Eleventh International Conference on Learning
+  Representations (ICLR 2023), 2023.
+
+
+                                                 14
+                                 PRISM: Fast Online LLM Serving via Scheduling-Memory Co-design
+
+
+
+
+S. Yao, N. Shinn, P. Razavi, and K. R. Narasimhan. τ -bench: A benchmark for Tool-Agent-User
+   interaction in real-world domains. In The Thirteenth International Conference on Learning
+   Representations, 2025b.
+G. Yu, J. S. Jeong, G. Kim, S. Kim, and B. Chun. Orca: A distributed serving system for transformer-
+  based generative models. In 16th USENIX Symposium on Operating Systems Design and Imple-
+  mentation, pp. 521–538. USENIX Association, 2022.
+W. Zhao, X. Ren, J. Hessel, C. Cardie, Y. Choi, and Y. Deng. WildChat: 1m ChatGPT interaction
+  logs in the wild. In The Twelfth International Conference on Learning Representations, 2024.
+L. Zheng, L. Yin, Z. Xie, C. Sun, J. Huang, C. H. Yu, S. Cao, C. Kozyrakis, I. Stoica, J. E. Gonzalez,
+   C. W. Barrett, and Y. Sheng. SGLang: Efficient execution of structured language model programs.
+   In Advances in Neural Information Processing Systems 38, 2024.
+
+
+A       C ORE T HEORY AND A LGORITHM N OTATION
+This appendix lists only the symbols that define the exact-prefix analysis, the request-level queueing
+approximation, or PRISM’s core algorithmic decisions. We omit one-off local variables, figure-only
+labels, and evaluation-only measurements. The two parts are kept separate to avoid overloading: qi
+always denotes the i-th request, i is only an index, r always denotes a reusable-segment identity, t
+denotes a scheduling or admission time index, Ct is reserved for resident KV-cache prefix paths in the
+theory, and B variants denote scheduler batches in the algorithm.
+
+A.1       C ORE T HEORY N OTATION
+
+                                Table 5: Core notation for exact-prefix analysis and the request-level queueing approximation.
+
+    Symbol                                       Meaning                                         Role
+
+    qi , xi , x   sys    ri,j
+                        ,x      , mi , xpriv
+                                  Request, serialized prompt, reusable-segment Defines the long-prefix request abstraction with i
+                                        i
+                                  count, and system/reusable/private compo- as the request index.
+                                  nents
+    zi , Ct , LCP(zi , c)         Token path, resident KV-cache prefix paths, Defines exact-prefix KV reuse at admission time.
+                                  and longest common prefix
+      hit         eff
+    Li (t), Li (t), ℓ(·)          Exact-prefix hit length, effective prefill length, Leff                     hit
+                                                                                       i (t) = ℓ(zi ) − Li (t).
+                                  and token-length function
+    TTFTi , Wiadmit , Tiprefill , Time to first token and its admission, prefill, Decomposes the latency objective.
+    Ti1tok                        and first-token components
+    Bt , Rpf (Bt )                Backend batch state and batch-state-dependent Used only in the request-level prefill-time approxi-
+                                  realized prefill throughput                        mation.
+    π, hπ , ∆h, ∆hreuse           Serving policy, full-prompt exact-prefix hit ∆hreuse is converted to the theorem’s token-level
+                                  rate, full-prompt gap, and reusable-only gap ∆h by Lreuse /L.
+                            eff
+    Lπ , Lreuse , M̄π , Rpf,π     Policy-level prompt length, reusable payload, General service-rate decomposition; the theorem
+                                  wave size, and effective prefill throughput        is the controlled specialization with fixed L, M̄ ,
+                                                                                            eff
+                                                                                     and Rpf,π   = Rpf .
+    Swave , Sreq , c2s,π          Wave service time, request-level service-time Used only in the approximate admission-wait
+                                  abstraction, and squared coefficient of varia- model, not in the fixed-parameter theorem.
+                                  tion
+    µπ , λ, ρπ                    Request-level service rate, offered arrival rate, µπ = M̄π /Eπ [Swave ] includes the wave-to-
+                                  and utilization                                    request conversion; ρπ = λ/µπ in the approxi-
+                                                                                     mate M/G/1 abstraction.
+     ⋆         ⋆
+    λπ , ∆λ                       Approximate sustainable arrival rate and The stability ceiling is request-level and equals µπ
+                                  PRISM’s stability-region expansion                 under the approximation.
+    W floor , ρ⋆      ⋆
+                 π , λcrossover   Low-load wait floor, crossover utilization, and Used for service-knee calibration of the approxi-
+                                  crossover arrival rate                             mate queueing model.
+    αdec,π , Xπ , Lout,π , Rdec   Decode attenuation, completed throughput, States the common-attenuation condition; other-
+                                                                                                                                 eff
+                                  output length, and decode throughput               wise the effect is absorbed into measured Rpf,π  .
+
+
+
+A.2       C ORE A LGORITHM N OTATION
+
+
+
+
+                                                                             15
+                      PRISM: Fast Online LLM Serving via Scheduling-Memory Co-design
+
+
+
+
+                                       Table 6: Core notation for QAS and DART.
+
+Symbol                          Meaning                                        Role
+qi , r, t                       Request, reusable-segment identity, and Shared identifiers used across QAS, DART, and
+                                scheduling round                                the theory.
+R(q), mi , Πi , Π⋆
+                 i              Reusable-segment set, skeleton length, input Π⋆   i = Πi unless certified reorderable regions are
+                                skeleton, and service-time skeleton             front-aligned.
+Qqueue , Qactive
+           t                    Frozen waiting set and active backend requests Source sets for queued and active segment demand.
+∆twin , M , qcold               Pending-window duration, dispatch budget, Determine the scheduling round and the hot/cold
+                                and cold-lane quota                             dispatch split.
+gt (r), at (r), nt (r; B)       Queued, active, and reference-batch counters Raw within-round demand signals.
+                                for segment r
+Pt (r; B)                       Segment priority under reference batch B        wg gt (r) + wa at (r) + wn nt (r; B).
+wg , wa , wn                    Counter weights                                 Set to 1, 106 , and 105 in experiments.
+Bbhot , nb (r)                  Provisional hot-lane batch for bucket b and its Used to score each bucket before final dispatch.
+                                candidate counter
+Btdispatch , P
+             bt (r)             Final dispatch batch and dispatch-batch prior- P bt (r) = Pt (r; Bdispatch ) for DART retention.
+                                                                                                    t
+                                ity
+ffront , κ, Top→
+               κ                Front-alignment width, signature size, and or- Define the order-sensitive bucket signature.
+                                dered top-κ selector
+σi , bi , T [b]                 Request signature, bucket ID, and bucket-table Buckets group compatible requests for hot-lane
+                                entry                                           scanning.
+|T [b]|, Rb                     Raw bucket size and reusable segments repre- Size captures request multiplicity; Rb is the utility
+                                sented by bucket b                              support.
+U (b)                           Mean reusable-segment utility of bucket b       Averages Pt (r; Bbhot ) over Rb .
+Score(b), αsize , βutil         Bucket score and its size/utility weights       Score(b) = αsize |T [b]| + βutil U (b).
+u, seg(u), last(u)              Radix node, owning reusable segment, and Inputs to DART eviction ordering.
+                                last-access time
+f , Ft                          DART protection budget and protected Top-f resident reusable anchors are protected at
+                                reusable-anchor set                             round t.
+EvictKey(u)                     Lexicographic eviction key                      Private suffixes are reclaimed before low-priority
+                                                                                reusable nodes and protected anchors.
+Kfree , V                       KV-cache reclaim target and number of Used in eviction pseudocode and the O(log V )
+                                evictable radix nodes                           overhead bound.
+
+
+
+
+                                                            16
+                  PRISM: Fast Online LLM Serving via Scheduling-Memory Co-design
+
+
+
+
+B    A LGORITHM P SEUDOCODE
+This appendix provides pseudocode for the two core procedures described in Section 3. In DART,
+f denotes the protection budget: at each scheduling round, at most f resident reusable anchors are
+placed in the protected set Ft .
+Algorithm 1 QAS: Query-Aware Scheduling
+Require: request stream, front-alignment width ffront , signature size κ, window duration ∆twin ,
+    dispatch budget M , cold quota qcold
+Ensure: priority-ordered serving queue with per-request KV-cache hints
+ 1: Initialize active set Qactive ← ∅ and pending buffer P ← ∅
+ 2: for each pending window of duration ∆twin do
+ 3:     for each arriving request qi with ordered reusable skeleton Πi do
+ 4:          Append (qi , Πi ) to P in arrival order
+ 5:     end for
+ 6:     for each completed in-service request qj observed before the window freezes do
+ 7:          Remove qj from Qactive
+ 8:     end for
+ 9:     Freeze the window and set Qqueue ← P
+10:     Compute segment counters gt (r) from Qqueue and at (r) from Qactive
+11:     Use Eq. (9) to instantiate segment priorities with the appropriate reference batch
+12:     Initialize bucket table T ← ∅
+13:     for each (qi , Πi ) ∈ P do
+14:          Π⋆i ← move the top-ffront segments by Pt (r; ∅) in reorderable regions to the front,
+    preserving the order of the remaining segments
+15:          σi ← Top→        ⋆
+                          κ (Πi ; Pt (·; ∅))
+16:          bi ← hash(σi )
+17:          Append (qi , bi , Π⋆i ) to bucket T [bi ]
+18:          Set ranki to the position of qi in bucket T [bi ]
+19:     end for
+20:     for each non-empty bucket b do
+21:          Bbhot ← first up to M − qcold requests from T [b] in bucket order
+22:          Compute candidate next counter nb (r) and priorities Pt (r; Bbhot )
+23:     end for
+24:     Compute bucket scores Score(b) and rank buckets in descending order
+25:     Fill up to M − qcold hot-lane dispatch slots by scanning ranked buckets
+26:     Let Qcold be pending requests not yet selected for this dispatch
+27:     Fill the remaining qcold slots with requests in Qcold in FIFO order
+28:     Let Btdispatch be the selected dispatch batch and compute actual nt (r; Btdispatch ) and
+    Pt (r; Btdispatch ) from it
+29:     Export per-request hints: bucket/rank, counter snapshot, dispatch priority, and final serialized-
+    prompt offsets
+30:     Remove admitted requests from P and insert them into Qactive
+31: end for
+
+
+
+
+                                                  17
+                  PRISM: Fast Online LLM Serving via Scheduling-Memory Co-design
+
+
+
+
+Algorithm 2 DART: Demand-Aware Eviction
+Require: eviction target size Kfree , protection budget f , min-heap H keyed by EvictKey
+Ensure: freed ≥ Kfree tokens of KV-cache capacity
+ 1: Before eviction, form Ft from the top-f resident reusable anchors under the dispatch-batch
+    priority
+ 2: EvictKey(u) is defined by Eq. (13); active and system-critical nodes are excluded from H, while
+    protected reusable anchor nodes have the lowest reclaim priority
+ 3: freed ← 0
+ 4: while freed < Kfree do
+ 5:     if H is empty then
+ 6:          Collect evictable nodes into H
+ 7:     end if
+ 8:     if H is empty then
+ 9:          break
+10:     end if
+11:     (keystored , u) ← H EAP P OP(H)
+12:     if u is no longer an attached evictable node then
+13:          continue
+14:     end if
+15:     keycurrent ← EvictKey(u)
+16:     if keystored ̸= keycurrent then
+17:          H EAP P USH(H, keycurrent , u)
+18:          continue
+19:     end if
+20:     Detach u from the radix tree and reclaim its |u| KV blocks
+21:     freed ← freed + |u|
+22:     if parent(u) is now evictable then
+23:          H EAP P USH(H, EvictKey(parent(u)), parent(u))
+24:     end if
+25: end while
+
+
+B.1   I MPLEMENTATION N OTES
+
+QAS computes all segment counters after the pending window freezes, so alignment and bucket
+construction use the current scheduling state rather than a stale arrival-time snapshot. The candidate
+next counter nb (r) is a one-shot counterfactual over already materialized pending requests; it is not a
+prediction of future arrivals and is not recomputed while the final dispatch scans multiple buckets.
+The cold lane admits the oldest unselected requests in FIFO order, which prevents rare-prefix requests
+from waiting indefinitely.
+Because radix splits and detachments can stale heap entries, DART validates keys lazily at pop
+time and reinserts stale entries before reclaiming blocks. Section 3.4 summarizes the control-plane
+complexity.
+
+
+
+
+                                                  18
+                            PRISM: Fast Online LLM Serving via Scheduling-Memory Co-design
+
+
+
+
+C            H YPERPARAMETER S ENSITIVITY
+C.1          H OT R EQUEST R ATE
+
+Setup. We vary the hot-request rate over rhot ∈ {0.5, 0.3, 0.1} on Qwen3-4B-Instruct-2507 while
+keeping the same Zipf exponent, hotspot set size, Poisson arrivals, replay length, and QPS sweep as
+the main benchmark. Lower rhot reduces the number of requests that touch hotspot segments, so the
+experiment directly tests how much PRISM depends on reusable-prefix mass.
+                                       PRISM        ContextPilot           k-LPM         native SGLang
+                            P50                     P90                            P95                        P99
+
+rhot = 0.5   15                          30                          30                         30
+             10                          20                          20                         20
+
+ TTFT (s)
+              5                          10                          10                         10
+              0                           0                           0                          0
+                  40   50   60    70   80 40   50   60    70       80 40     50    60    70   80 40      50   60    70   80
+
+rhot = 0.3   15                          30                          30                         30
+             10                          20                          20                         20
+
+ TTFT (s)
+              5                          10                          10                         10
+              0                           0                           0                          0
+                  40   50   60    70   80 40   50   60    70       80 40     50    60    70   80 40      50   60    70   80
+
+rhot = 0.1   15                          30                          30                         30
+             10                          20                          20                         20
+
+ TTFT (s)
+              5                          10                          10                         10
+              0                           0                           0                          0
+                  40   50   60    70   80 40   50   60    70       80 40     50    60    70   80 40      50   60    70   80
+                            QPS                     QPS                            QPS                        QPS
+
+
+
+Figure 7: TTFT percentile sensitivity to the hot-request rate on Qwen3-4B-Instruct-2507. Rows vary
+rhot , and columns report P50, P90, P95, and P99 TTFT over the same QPS sweep.
+
+Figure 7 shows the full TTFT distribution under decreasing reusable-prefix overlap. PRISM improves
+not only the tail but also the middle of the distribution: across the 50–80 QPS stress region, its
+P50 remains below the strongest non-PRISM baseline by 10.4–16.9%, 5.7–20.6%, and 4.2–8.2%
+for rhot ∈ {0.5, 0.3, 0.1}, respectively. The gap is largest when the workload still has enough hot
+segments for coordinated batching and retention to reshape the realized prefill waves.
+The P90–P99 panels follow the same mechanism. At the lightest load, queueing is small and the
+methods can be nearly tied; for example, at rhot =0.5 and 40 QPS, ContextPilot is only 0.01 s lower in
+P99 TTFT. Once the offered load reaches 50–80 QPS, PRISM reduces P99 TTFT by 13.8%, 14.3%,
+and 10.2% on average at rhot ∈ {0.5, 0.3, 0.1}, respectively, relative to the best non-PRISM baseline
+at each load. The corresponding average KV-cache hit rates, although omitted from the figure to keep
+the percentile view complete, decrease from 42.1% to 37.2% and 32.7% as rhot falls, while PRISM
+still leads the strongest non-PRISM KV-cache baseline by 4.72–8.45 percentage points across the
+sweep.
+
+C.2          Z IPF E XPONENT
+
+Setup. We additionally run a fixed-load single-seed sweep on Qwen3-4B-Instruct-2507 at 60 QPS
+with rhot =0.5, varying the Zipf exponent over α ∈ {0.6, 0.8, 1.2, 1.5, 2.0}. This isolates how
+popularity concentration changes the value of prefix coordination without conflating the result with
+a separate load transition. Section 4.2 describes the workload construction and visualizes how the
+Zipfian hotspot process matches the short-window skew observed in real RAG traces.
+
+
+
+
+                                                               19
+                              PRISM: Fast Online LLM Serving via Scheduling-Memory Co-design
+
+
+
+
+                                      PRISM             ContextPilot           k-LPM                native SGLang
+                             P50                            P90                              P95                               P99
+                                        20                                20                               20
+           10
+                                        15                                15
+
+TTFT (s)
+                                                                                                           15
+            5                           10                                10                               10
+                                         5                                5                                 5
+            06 8
+            0. 0.      1.2    1.5     2 00.6 0.8      1.2    1.5       2 00.6 0.8      1.2    1.5        2 00.6 0.8      1.2    1.5     2
+
+                    Zipf exponent α                Zipf exponent α                  Zipf exponent α                   Zipf exponent α
+
+
+
+Figure 8: Fixed-load TTFT percentile sensitivity to the Zipf exponent α on Qwen3-4B-Instruct-2507
+(60 QPS, rhot =0.5).
+
+Figure 8 shows the full TTFT distribution as the hotspot popularity becomes more concentrated.
+PRISM remains the lowest-latency system at every reported percentile and every α. Relative to the
+strongest non-PRISM baseline at each point, it reduces P50 TTFT by 10.9–34.2% and P99 TTFT by
+9.8–30.0%. The absolute tail also improves with stronger skew: PRISM’s P99 TTFT decreases from
+8.82 s at α=0.6 to 5.12 s at α=2.0.
+The KV-cache metrics move in the same direction. PRISM’s backend exact-prefix hit rate rises
+from 47.1% to 51.1% as α increases from 0.6 to 2.0, while ContextPilot, the strongest non-PRISM
+KV-cache baseline, rises from 41.4% to 46.9%. PRISM maintains a 4.20–6.51 percentage-point
+KV-cache-hit advantage across the sweep. This supports the skew story in Section 2: when reusable-
+prefix mass concentrates on fewer hot segments, scheduler–KV-cache co-design can turn more of that
+mass into realized prefill reuse.
+
+D           T RACE VALIDATION AND C ONFIGURATION D ISCLOSURE
+D.1             M AIN -E XPERIMENT C ONFIGURATION D ISCLOSURE
+
+Throughout the paper, we describe the MultiHopRAG setup using a normalized budget of k=5 with
+nominal 128-token chunks. We therefore use the observed prompt lengths, rather than literal budget
+arithmetic, when instantiating Section 2.4 and Appendix E.
+In the Qwen3-4B-Instruct-2507 rhot =0.7 sweep, the materialized request statis-
+tics are mean/p50/p90/p99/max = 768.1/770/791/818/879 prompt tokens for k=5,
+1029.5/1036/1059/1083/1147 for k=7, and 1429.6/1438/1461/1486/1548 for k=10.                The
+k=5 backend KV-cache accounting is consistent with this materialization: across the PRISM
+sweep it reports about 771–773 total prompt tokens per accounted request and about 660–662
+document-prefix tokens per request. The traced 13B validation path remains mean/p50/p90/p99/max
+= 371.5/370/417.5/457/485 tokens, with mean reusable prefix 295.3 tokens and mean private suffix
+76.1 tokens. On the 13B path, no request exceeds max model len=4096 and no runtime prompt
+truncation occurs. This disclosure is important for interpreting the queueing analysis correctly:
+the normalized k=5, 128-token description is a workload budget, whereas the instantiated service
+demand uses the realized prompt lengths that the executable pipeline actually produced.
+
+D.2             TTFT M EASUREMENT S EMANTICS
+
+In the 4B phase traces, TTFT is reported as frontend pre-admission plus an admission-to-first-token
+envelope. The first field measures request submission through dispatcher admission. The second field
+includes backend enqueueing, any GPU-service wait, chunked-prefill execution, and the first-token
+return path. It is therefore an upper envelope for Tiprefill + Ti1tok rather than a pure prefill timer. We
+use these traces for the service-knee calibration in Figure 5; the older 13B request-level trace remains
+the finer validation source for the isolated prefill-timer decomposition.
+
+
+
+
+                                                                     20
+                  PRISM: Fast Online LLM Serving via Scheduling-Memory Co-design
+
+
+
+
+D.3    E MPIRICAL S ERVICE -K NEE C ALIBRATION ON A S INGLE A800
+
+Table 7 summarizes the Qwen3-4B-Instruct-2507 k=5, rhot =0.7 PRISM sweep. The table uses
+directly observed quantities from the exported CSV and backend JSON: sustained throughput, P99
+TTFT, backend document-prefix hit rate, average prefill-wave size, average uncached/extend tokens
+per wave, and the mean admission-to-first-token envelope.
+
+Table 7: Qwen3-4B-Instruct-2507 PRISM service-knee calibration on a single A800 (k=5, rhot =0.7).
+The admission-to-first-token envelope includes backend queueing, prefill, and first-token return.
+ Target QPS      Throughput        P99 TTFT         Doc. hit     M̄     Extend/wave   Admit→1tok
+                   (req/s)            (s)            (%)                  (tokens)     mean (s)
+ 40                 38.72             0.86           48.98       6.42      2.63k              0.29
+ 50                 48.28             2.00           48.90      23.87      9.80k              0.93
+ 60                 49.79             6.50           49.25      33.11     13.51k              3.48
+ 70                 50.44            10.99           49.10      34.25     14.00k              6.18
+ 80                 50.06            14.14           49.27      33.74     13.73k              8.10
+
+The knee is visible in both throughput and tail latency. At 40 and 50 offered QPS, throughput tracks
+the offered load and P99 TTFT remains below 2.01 s. From 60 to 80 offered QPS, throughput
+plateaus around 50 req/s while P99 TTFT grows from 6.50 s to 14.14 s, so we treat 50–60 QPS as
+the empirical transition interval for this 4B configuration. The top-k stress sweep gives the same
+directional check predicted by Eq. (5): at 40 offered QPS, increasing k raises mean prompt length
+from 768.1 to 1029.5 and 1429.6 tokens, while PRISM throughput drops from 38.72 to 28.93 and
+21.07 req/s and P99 TTFT rises from 0.86 s to 18.55 s and 44.97 s. Larger L lowers the sustainable
+service rate even though PRISM still realizes the highest exact-prefix hit rate among the compared
+systems.
+For the Llama2-13B validation trace, the earlier request-level instrumentation still places the prefill-
+to-congestion crossover between 12 and 15 QPS. After subtracting the 5-QPS batching floor, the 10-
+and 12-QPS points remain prefill-dominated, whereas 15 QPS is already congestion-dominated. We
+therefore treat both reported intervals as workload- and hardware-specific single-A800 calibrations,
+not as universal constants.
+
+E     P ROOFS FOR THE T WO -S TAGE Q UEUEING M ODEL
+This appendix gives the queueing approximation used by Section 2.4, the proof of Theorem 1, the
+crossover formula, and the calibration used to interpret batch-state and service-time variability.
+
+E.1   P OLICY-D EPENDENT D ECOMPOSITION AND P ROOF
+
+General decomposition.       Eq. (5) gives the request-level service rate under policy π as
+                                                               eff
+                                             M̄π         M̄π Rpf,π
+                                µπ =                  =              .
+                                          Eπ [Swave ]   Lπ (1 − hπ )
+For any two policies π1 , π0 , direct division yields Eq. (6). This form keeps batch composition,
+effective hardware throughput, prompt length, and exact-prefix reuse separate. The fixed-parameter
+theorem in the main text is the specialization that isolates the last factor.
+
+Fixed-parameter service-rate gap (Eq. (7)). Holding L, M̄ , and the measured effective Rpf fixed
+across PRISM and LRU, Eq. (5) reduces to
+                                      M̄ Rpf
+                            µπ =                ,          π ∈ {PRISM, LRU},
+                                    L (1 − hπ )
+so µπ carries units of requests/s (the wave conversion contributes a factor of M̄ in the numerator
+because each wave releases M̄ completions in E[Swave ] seconds). Using 1−hPRISM = (1−hLRU )−
+
+
+                                                      21
+                    PRISM: Fast Online LLM Serving via Scheduling-Memory Co-design
+
+
+
+
+∆h with ∆h ≥ 0,
+                                                                 
+                              M̄ Rpf          1             1
+              µPRISM − µLRU =                        −
+                                L      1 − hLRU − ∆h 1 − hLRU
+                              M̄ Rpf              ∆h
+                            =        ·
+                                L      (1 − hLRU − ∆h)(1 − hLRU )
+                                           ∆h                      ∆h
+                            = µLRU ·                = µLRU ·             ,
+                                     1 − hLRU − ∆h            1 − hPRISM
+which is Eq. (7). Conditional non-negativity follows from ∆h ≥ 0 and hPRISM < 1, and equality
+holds iff ∆h = 0.
+
+Stability expansion (Eq. (8)). Because λ and µπ are both in requests/s, the M/G/1 approximation
+is stable iff ρπ = λ/µπ < 1, so the approximate request-level sustainable arrival rate is λ⋆π = µπ .
+Hence ∆λ⋆ = µPRISM − µLRU , which is non-negative by the first part of the theorem.
+Substituting the token-level hit-rate gap directly into the middle line of the display above gives
+                                   M̄ Rpf              ∆h
+                          ∆λ⋆ =           ·                            ,
+                                     L      (1 − hLRU − ∆h)(1 − hLRU )
+which is Eq. (8).
+If a result table reports reuse only over the reusable portion of the prompt, let ∆hreuse be that
+reusable-token hit-rate gap and let Lreuse be the mean reusable-token payload. The full-prompt token
+gap used in the queueing expression is then ∆h = ∆hreuse Lreuse /L. We use the full-prompt form in
+the theorem to avoid conflating segment counts with token-weighted KV-cache savings.
+
+Wave-to-request conversion and the M̄ factor. The correct conversion from wave-level to request-
+level throughput is central to the derivation above, and it is worth isolating. The natural first attempt
+at a single-server abstraction is to write µwave
+                                            π    := 1/E[Swave ] = Rpf /[L(1 − hπ )], which has units
+of waves per second. Feeding a request-level arrival rate λ (requests per second) into ρ = λ/µwave    π
+produces a quantity that is dimensionally incorrect by a factor of M̄ and understates sustainable λ⋆ by
+that same factor. The correct relation is µπ = M̄ µwave
+                                                     π    because each wave releases M̄ completions.
+Numerically, the Qwen3-4B-Instruct-2507 k=5 trace at 60 QPS has M̄ ≈ 33.1, L ≈ 768, and a full-
+prompt token hit rate hPRISM ≈ 0.474 (document-prefix hit rate 49.25%). Calibrating the effective
+per-request prefill throughput from the sustained µPRISM ≈ 49.8 req/s gives Rpf ≈ 6.1 · 102 effective
+tokens/s/request. Reading the same service process as waves/s would give only µPRISM /M̄ ≈ 1.5
+waves/s, off by the batch-size factor.
+
+E.2   A DMISSION -WAIT A PPROXIMATION
+
+We approximate the bulk-service backend by an M/G/1 server with request-level service rate µπ .
+Fed by Poisson arrivals of rate λ, the utilization is ρπ = λ/µπ , and the admission-wait approximation
+used in the main text is
+                                            ρπ     1 + c2s,π 1                   Var(S     )
+             E[W admit ] = 12 ∆twin +            ·          ·    ,       c2s,π = (E[S req
+                                                                                       ])2
+                                                                                           .         (14)
+                                          1 − ρπ      2       µπ                     req
+
+
+The first term is a wave-alignment floor, and the second term is the M/G/1 queueing term. This
+compact approximation preserves the heavy-traffic blow-up as ρπ → 1 while abstracting away the
+full bulk-service state.
+
+E.3   P ROOF OF THE C ROSSOVER F ORMULA
+
+We derive Eq. (15). Let W floor := W  c batch absorb the wave-alignment term 1 ∆twin and other
+                                        floor                                2
+low-load overhead, so that the congestion-sensitive part of Eq. (14) is
+                                                       ρπ     1 + c2s,π 1
+                          E[W admit ] − W floor =           ·          ·    .
+                                                     1 − ρπ      2       µπ
+
+
+                                                   22
+                  PRISM: Fast Online LLM Serving via Scheduling-Memory Co-design
+
+
+
+
+The idealized crossover condition used for calibration sets this equal to E[T prefill ]. Because all
+M̄ requests in a wave prefill in parallel, a request’s experienced prefill time equals the wave
+duration, E[T prefill ] = E[Swave ] = M̄ /µπ (the wave releases M̄ completions per Swave , so
+µπ = M̄ /E[Swave ]). Substituting,
+                      ρπ     1 + c2s,π 1     M̄      ρ⋆π       2M̄
+                           ·          ·    =    ⇐⇒         =           .
+                    1 − ρπ      2       µπ   µπ    1 − ρ⋆π   1 + c2s,π
+Solving the linear equation for ρ⋆π in (0, 1) gives
+                                                     2M̄
+                                       ρ⋆π =                   .
+                                               1 + c2s,π + 2M̄
+Multiplying by µπ yields
+                                                                 2M̄
+                               λ⋆π = ρ⋆π µπ = µπ ·                         .                       (15)
+                                                           1 + c2s,π + 2M̄
+
+
+Qualitative behavior. Eq. (15) has three consequences. (i) λ⋆π → µπ as M̄ → ∞: larger batches
+push the crossover toward the stability ceiling, consistent with the intuition that batching defers
+congestion. (ii) λ⋆π → µπ · 2/(1 + c2s,π + 2) as M̄ = 1: for c2s,π = 1 this reduces to µπ /2, recovering
+the classical unbatched M/M/1 knee at ρ = 1/2. (iii) The crossover is monotonically increasing in
+µπ , so the shift in crossover between PRISM and a KV-cache-oblivious baseline follows Theorem 1:
+∆λ⋆crossover ≈ (2M̄ /(1 + c2s,π + 2M̄ )) ∆λ⋆ .
+
+Numerical consistency with Appendix D. On the Qwen3-4B-Instruct-2507 k=5 sweep, PRISM
+plateaus near µPRISM ≈ 50.1 req/s over the 60–80 QPS offered-load points. Using the 60-QPS
+backend accounting M̄ ≈ 33.1, Eq. (15) gives λ⋆4B ≈ 48.6 QPS when c2s,π = 1, at the lower
+edge of the observed 50–60 QPS transition in Table 7. Varying c2s,π over [0.5, 4] gives a narrow
+46.6–49.0 QPS interval because 2M̄ dominates the denominator. On Llama2-13B the sustained
+rate is µPRISM ≈ 14.5 req/s in the 15-QPS operating regime; with M̄ ≈ 9.75, Eq. (15) gives 13.1
+QPS at c2s,π = 1 and 11.5–13.5 QPS over the same sensitivity range, consistent with the 12–15 QPS
+transition. These are interval-level predictions; a per-QPS match would require wave-level service
+moments and underfill distributions from the traces.
+
+E.4   D ECODE C ONTENTION AND THE C OMMON -ATTENUATION A SSUMPTION
+
+Decode contention can be written as a multiplicative attenuation of prefill throughput:
+                       eff                                         Xπ Lout,π
+                     Rpf,π  = Rpf (1 − αdec,π ),       αdec,π =                ,          (16)
+                                                                      Rdec
+where Xπ is completed request throughput, Lout,π is mean output length, and Rdec is decode
+throughput. Here we state when that factor can be treated as common across policies and when it
+must instead be absorbed into the measured effective prefill rate.
+
+Steady-state invariance. Under stationary operation with arrival rate λ and serving policies π ∈
+{PRISM, LRU} that sustain the offered load (i.e. ρπ < 1), completed throughput equals λ for both
+policies. If, in addition, (i) mean output length is determined by the prompt-and-model rather than
+by prefix KV-caching, and (ii) decode throughput is approximately a hardware-and-model constant
+under the compared batch states, then Xπ ≈ λ, Lout,π ≈ Lout , and Eq. (16) yields a common
+attenuation factor. In that stable regime the factor cancels in the service-rate gap, leaving hπ as the
+policy-dependent term.
+
+Empirical use in our traces. The KV-cache-policy ablation in Section 4.5 keeps the workload and
+serving configuration fixed while varying only the backend retention rule. Across 60–80 QPS on
+Qwen3-4B-Instruct-2507, PRISM realizes higher exact-prefix hit rate and lower P99 TTFT than LRU,
+LRU with an active-demand counter, and LFU. We therefore use this ablation as evidence for the
+scheduler–KV-cache feedback loop rather than as a claim that the per-token prefill cost is analytically
+identical across all backend states. Any residual variation in realized per-token cost is absorbed into
+the measured effective Rpf used for crossover calibration.
+
+
+                                                      23
+                              PRISM: Fast Online LLM Serving via Scheduling-Memory Co-design
+
+
+
+
+When common attenuation breaks. Three regimes can violate assumption (ii) and reintroduce
+a policy-dependent decode term. (a) When output length is policy-sensitive—e.g. different answer
+quality leading to different Lout —the Little’s-law cancellation fails; this is not our setting. (b)
+When chunked-prefill chunk size is co-tuned with concurrent decode (as in certain Sarathi-style
+schedulers), a policy that admits larger waves may crowd out decode slots and slow completion,
+inflating the in-flight request load λin−flight and hence αdec,π ; our 4B and 13B traces use a fixed
+chunk configuration across policies. (c) When decode throughput is memory-bandwidth-limited and
+prefill is FLOP-limited (decode-bound regime with very long outputs), Rdec can degrade as prefill
+concurrency grows; this is negligible in our short-output RAG workload (Lout is a short answer span)
+but would need to be modeled explicitly for output-heavy workloads such as long-form generation.
+These regimes are outside the scope of the closed-form Theorem 1.
+
+E.5   R EMARK ON S ERVICE -T IME VARIABILITY
+
+Theorem 1 establishes that a policy has a larger µπ whenever it realizes a larger token-level exact-
+prefix hit rate under the fixed-parameter comparison. Eq. (6) is the corresponding policy-dependent
+decomposition when batch size or effective throughput differs. The second moment of service time
+can further affect admission wait through Eq. (14), but we do not rely on a formal variance-contraction
+theorem.
+The KV-cache-policy ablation in Section 4.5 shows the same qualitative effect under fixed serving
+conditions. Relative to the strongest non-PRISM hit-rate baseline, PRISM raises KV-cache hit rate
+by 18.54–18.86 percentage points; relative to the best non-PRISM P99 policy at each offered load, it
+reduces P99 TTFT by 37.6%, 15.9%, and 25.4% at 60, 70, and 80 QPS. This observation is consistent
+with PRISM improving both average service and service regularity, but the trace evidence is used
+qualitatively; a precise claim about c2s,π would require computing wave-level service-time moments
+directly from the trace.
+A rigorous variance result would require assumptions on the dependence structure of hit indicators
+within a wave and on the backend’s chunked-prefill service process. We leave that formalization to
+future work and keep the closed-form theorem focused on the hit-rate-induced service-rate expansion,
+which is the part directly supported by algebra and by the measured hit-rate and effective-token
+differences.
+
+F     VARYING P ROMPT L ENGTH
+This appendix evaluates whether PRISM remains effective when prompt length changes. We modify
+the MultiHopRAG workload by varying retrieval top-k over {7, 10, 15} while keeping the serving
+setup fixed to Qwen3-4B-Instruct-2507 on the single A800 GPU at 60 QPS. All methods use the
+same arrival trace, hotspot construction, and empty KV-cache start; only the number of retrieved
+passages per request changes. We report exact-prefix backend KV-cache hit rate and P99 TTFT, the
+two metrics most directly tied to scheduler–KV-cache coordination.
+                                              PRISM     ContextPilot          k-LPM       native SGLang
+                                      Cache hit rate                                                P99 TTFT
+                         30                                                   150
+
+
+
+
+          Hit rate (%)                                             TTFT (s)
+                         20                                                   100
+
+
+                         10                                                   50
+
+
+                         0                                                     0
+                                7       10                 15                         7              10             15
+                                      Retrieval top-k                                             Retrieval top-k
+
+
+Figure 9: MultiHopRAG retrieval top-k sensitivity on Qwen3-4B-Instruct-2507 at 60 QPS. The left
+panel reports exact-prefix KV-cache hit rate, and the right panel reports P99 TTFT.
+
+Figure 9 shows that increasing top-k raises serving pressure for every method: P99 TTFT grows
+from the k=7 setting to the k=15 setting as each request carries more retrieved context. PRISM
+
+
+                                                                  24
+                  PRISM: Fast Online LLM Serving via Scheduling-Memory Co-design
+
+
+
+
+nevertheless preserves the highest KV-cache hit rate at every top-k, reaching 23.46%, 24.87%, and
+16.76% for k=7, 10, 15, respectively. The strongest KV-cache-hit baseline is ContextPilot, at 18.51%,
+18.64%, and 10.96%, so PRISM maintains a 4.95–6.23 percentage-point advantage as retrieval depth
+increases.
+The latency trend follows the same mechanism. PRISM gives the lowest P99 TTFT at all three
+retrieval depths: 33.32 s at k=7, 62.03 s at k=10, and 122.79 s at k=15. Relative to the strongest
+baseline at each top-k, PRISM reduces P99 TTFT by 13.8%, 9.3%, and 8.1%, respectively. Thus,
+even when larger retrieval budgets increase the absolute amount of prefill work and reduce the
+attainable reuse fraction, scheduler-informed retention still converts more repeated evidence context
+into realized exact-prefix hits.
+
+
+
+
+                                                 25
+

@@ -1,0 +1,248 @@
+\section{Experimental Results}
+
+This section reports observed results from project artifacts. Results are labeled by evidence type: simulation/proxy, real local run with proxy metrics, or corpus relevance analysis. No hardware energy measurement is claimed.
+
+\subsection{RQ1: Constraint Consistency in J-ROUTE Simulations}
+
+J-ROUTE was evaluated by Cartesian-product simulation. The question was whether the optimization logic violates explicit constraints (negative energy, probability outside $[0,1]$, or selected infeasible action under feasible mode).
+
+\begin{table}[!htbp]
+\centering
+\caption{J-ROUTE mathematical/proxy simulation results (Step 1).}
+\label{tab:jroute-sim}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.15}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{|p{3.4cm}|r|r|}
+\hline
+\textbf{Metric} & \textbf{v1} & \textbf{v2} \\
+\hline
+Total combinations & 82,944 & 93,312 \\
+Feasible decisions & 67,584 & 77,760 \\
+Fallback (no feasible) & 15,360 & 15,552 \\
+Constraint/math violations & 0 & 0 \\
+Chosen action: single & 82,944 & 93,312 \\
+Feasible saved vs large (proxy) & 41,472 & 58,320 \\
+Feasible quality $\ge$ large & 32,256 & 31,698 \\
+\hline
+\end{tabular}%
+}
+\end{table}
+
+Table~\ref{tab:jroute-sim} shows 0 reported constraint/math violations in 82,944 v1 and 93,312 v2 combinations (176,256 total). The feasible rates are 81.5\% (67,584/82,944) for v1 and 83.3\% (77,760/93,312) for v2. The remaining cases selected fallback because no action met $t_\tau$.
+
+The result demonstrates internal consistency of the simulated decision rule under the defined parameter grid. It does not demonstrate real-world energy savings, because the energy and correctness values are parameterized proxies. It also does not demonstrate cascade benefit: in both v1 and v2, the selected action type was single for all tested combinations.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.96\columnwidth]{figures/fig14_jroute_outcomes.png}
+\caption{J-ROUTE simulation outcomes (simulation). Feasible vs. fallback counts are shown; constraint/math violations were 0 in both v1 and v2.}
+\label{fig:jroute-outcomes}
+\end{figure}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.96\columnwidth]{figures/fig16_jroute_v2_outcomes.png}
+\caption{J-ROUTE v2 simulation outcomes from the summary artifact (simulation, not physical energy). The chart reports total combinations, feasible/fallback decisions, zero violations, and proxy comparison counts vs. the always-large parameterized baseline.}
+\label{fig:jroute-v2-outcomes}
+\end{figure}
+
+\subsection{RQ2: MDB-Sched Proxy Scheduling Results}
+
+MDB-Sched was evaluated by proxy grid and sensitivity simulation. The question was whether the bytes-first scheduling logic remains feasible under SLO constraints and how it compares to a cold baseline in proxy terms.
+
+\begin{table}[!htbp]
+\centering
+\caption{MDB-Sched proxy simulation results.}
+\label{tab:mdb-sim}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.15}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{|p{4.2cm}|r|}
+\hline
+\textbf{Metric} & \textbf{Value} \\
+\hline
+Grid cases (v1) & 768 \\
+Grid feasible cases & 768 \\
+Grid violations / fallbacks & 0 / 0 \\
+Grid: bytes saved vs cold baseline & 768/768 \\
+Grid: proxy energy saved vs cold baseline & 768/768 \\
+Grid: min-bytes == min-energy (proxy) & 768/768 \\
+Sensitivity v2 cases & 27 \\
+Sensitivity: min-bytes == min-energy & 27/27 \\
+Sensitivity: violations & 0 \\
+Reported cases total (grid + sensitivity) & 795 \\
+Unresolved in original 795-case framing & 27 \\
+\hline
+\end{tabular}%
+}
+\end{table}
+
+The 768-case grid had no SLO/feasibility violations and selected \texttt{gpu\_hot\_same\_model\_prefix} in all tested grid cases. Against the cold baseline, 768/768 cases saved bytes and 768/768 saved proxy energy. The sensitivity v2 run added 27 cases and found no min-bytes/min-energy divergence. The manuscript reports this as 768 evaluated grid cases plus 27 sensitivity cases = 795 reported case evaluations. The earlier project note described 768/795 with 27 unresolved; therefore the final paper states the provenance explicitly and does not claim unresolved cases passed.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.96\columnwidth]{figures/fig15_mdbsched_outcomes.png}
+\caption{MDB-Sched proxy outcomes (simulation/proxy). All evaluated grid and sensitivity cases satisfied the reported checks in the modeled space.}
+\label{fig:mdb-outcomes}
+\end{figure}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.96\columnwidth]{figures/fig17_mdbsched_savings_distribution.png}
+\caption{MDB-Sched proxy savings distributions over 768 grid cases (simulation/proxy). (a) Bytes saved vs. cold baseline (\%). (b) Proxy energy saved vs. cold baseline (\%). No measured bytes or hardware joules are represented.}
+\label{fig:mdb-savings-dist}
+\end{figure}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.96\columnwidth]{figures/fig19_mdbsched_sensitivity_v2.png}
+\caption{MDB-Sched v2 sensitivity results across 27 cases (simulation/proxy). Values are percent savings vs. the cold baseline from the sensitivity artifact; this plot does not represent physical measurements.}
+\label{fig:mdb-sensitivity}
+\end{figure}
+
+\subsection{RQ3: Corpus Relevance Cross-Check}
+
+A 10,000-question set was generated across 5 directions and 14 families. It was cross-checked against 71 corpus items (52 papers, 19 patents). The question was whether the generated questions cover topics relevant to the corpus.
+
+\begin{table}[!htbp]
+\centering
+\caption{Corpus cross-check summary.}
+\label{tab:crosscheck}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.15}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{|p{4.2cm}|r|}
+\hline
+\textbf{Metric} & \textbf{Value} \\
+\hline
+Questions & 10,000 \\
+Corpus items & 71 (52 papers, 19 patents) \\
+Total question--corpus pairs & 710,000 \\
+Matched pairs & 276,726 \\
+Match proportion & 38.98\% \\
+Direction distribution & 2,000 per 5 directions \\
+\hline
+\end{tabular}%
+}
+\end{table}
+
+The 38.98\% value is a relevance-match proportion: $276{,}726/710{,}000=0.389756$. For paper/patent/cross-compare questions, matching used concept-keyword presence in corpus text. For other question families, matching used topic-keyword hits (at least two hits). This is not answer correctness, not retrieval precision/recall against human labels, and not model accuracy.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.78\columnwidth]{figures/fig12_crosscheck_pie.png}
+\caption{Corpus cross-check coverage. Matched means keyword/topic relevance, not correctness.}
+\label{fig:crosscheck-pie}
+\end{figure}
+
+\subsection{RQ4: Real Local Inference Samples}
+
+\subsubsection{Ollama Small Sample}
+
+The Ollama sample used \texttt{qwen2.5-coder:3b} on M3 8 GB with 20 questions and 40 real calls (2 per question). Table~\ref{tab:ollama} shows the reported proxy metrics.
+
+\begin{table}[!htbp]
+\centering
+\caption{Ollama real-inference sample (20Q, 40 calls, one model, proxy energy).}
+\label{tab:ollama}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\renewcommand{\arraystretch}{1.15}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{|p{2.0cm}|r|r|r|r|}
+\hline
+\textbf{Strategy} & \textbf{n} & \textbf{acc\_known} & \textbf{$E_{\mathrm{proxy}}$ (J)} & \textbf{Latency (s)} \\
+\hline
+always\_\allowbreak small & 20 & 0.375 & 3.803 & 0.457 \\
+always\_\allowbreak large & 20 & 0.375 & 60.768 & 7.165 \\
+heuristic\_\allowbreak cascade & 20 & 0.375 & 45.680 & 5.386 \\
+jroute\_\allowbreak proxy & 20 & 0.375 & 60.768 & 7.165 \\
+\hline
+\end{tabular}%
+}
+\end{table}
+
+The sample is too small for general conclusions. It also uses one model with prompt-mode proxies for ``small'' and ``large,'' so it does not test real model-size routing. The J-ROUTE proxy row is identical to always-large.
+
+\subsubsection{Big Pickle Sample}
+
+The Big Pickle sample used \texttt{opencode/big-pickle} on M3 8 GB with 500 questions and 1,000 real calls (2 per question). This is the main real-run artifact.
+
+\begin{table}[!htbp]
+\centering
+\caption{Big Pickle real-inference sample (500Q, 1,000 calls, one model, proxy energy).}
+\label{tab:bigpickle}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\renewcommand{\arraystretch}{1.15}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{|p{2.0cm}|r|r|r|r|}
+\hline
+\textbf{Strategy} & \textbf{n} & \textbf{acc\_known} & \textbf{$E_{\mathrm{proxy}}$ (J)} & \textbf{Latency (s)} \\
+\hline
+always\_\allowbreak small & 500 & 0.0178 & 7.317 & 0.902 \\
+always\_\allowbreak large & 500 & 0.0051 & 8.022 & 0.982 \\
+heuristic\_\allowbreak cascade & 500 & 0.0178 & 14.357 & 1.763 \\
+jroute\_\allowbreak proxy & 500 & 0.0051 & 8.022 & 0.982 \\
+\hline
+\end{tabular}%
+}
+\end{table}
+
+The key observed result is negative for the J-ROUTE proxy: \texttt{jroute\_\allowbreak proxy} is identical to \texttt{always\_\allowbreak large} in all 500 rows. Log inspection shows J-ROUTE chose the large path in 500/500 cases. This is consistent with the script's fixed predicted probabilities ($p_{\mathrm{small}}=0.65$, $p_{\mathrm{large}}=0.85$, $\tau=0.7$): only the large path is feasible under that configuration, so the router has no real choice. Therefore, the run does not demonstrate J-ROUTE energy savings.
+
+The heuristic cascade also did not improve the measured proxy metric. It matched \texttt{always\_\allowbreak small} on \texttt{accuracy\_on\_known} (0.0178) but had higher average proxy energy (14.357 J vs 7.317 J) and latency (1.763 s vs 0.902 s). The cascade path escalated to large in 493/500 cases and stayed small in only 7 cases.
+
+The low \texttt{accuracy\_on\_known} values (0.0178 and 0.0051) must be interpreted narrowly. The denominator is 393 known-validatable rows; 107 rows were unknown (corpus-lookup) and excluded. The known rows are exact/numeric validation questions evaluated against script-specific answer matching.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.96\columnwidth]{figures/fig13_bigpickle_bars.png}
+\caption{Big Pickle real-inference comparison (n=500 per strategy; one local model, prompt-mode small/large). Energy is proxy-only; values are from local logs. J-ROUTE proxy matches always-large.}
+\label{fig:bigpickle}
+\end{figure}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.96\columnwidth]{figures/fig18_real_inference_proxy_comparison.png}
+\caption{Real local inference proxy comparison from saved summaries (not physical energy). (a) Average proxy energy (J). (b) Average latency (s). (c) Accuracy on known rows (\%). Runs use one local model each with prompt-mode small/large proxies; Big Pickle n=500 questions (1,000 calls), Ollama n=20 questions (40 calls).}
+\label{fig:real-proxy-comparison}
+\end{figure}
+
+\subsection{RQ5: Validation Coverage and Evidence Boundaries}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.96\columnwidth]{figures/fig10_validation_coverage.png}
+\caption{Validation coverage across simulation/proxy evidence. MDB-Sched is shown as 768 grid + 27 sensitivity cases; the final bar makes the 768/795 reporting provenance explicit.}
+\label{fig:coverage}
+\end{figure}
+
+The evidence covers mathematical consistency, relevance matching, and small local proxy runs. It does not cover physical energy, real bytes moved, multi-model routing, or joint runtime deployment. Table~\ref{tab:evidence-boundary} summarizes this boundary.
+
+\begin{table}[!htbp]
+\centering
+\caption{Evidence boundary for main claims.}
+\label{tab:evidence-boundary}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\renewcommand{\arraystretch}{1.15}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{|>{\raggedright\arraybackslash}p{1.75cm}|>{\raggedright\arraybackslash}p{2.0cm}|>{\raggedright\arraybackslash}p{1.55cm}|}
+\hline
+\textbf{Claim} & \textbf{Evidence} & \textbf{Status} \\
+\hline
+J-ROUTE constraints consistent in simulation & 176,256 combinations, 0 violations & Supported (simulation) \\
+MDB-Sched constraints consistent in proxy grid & 768+27 cases, 0 violations & Supported (proxy) \\
+Corpus relevance coverage & 276,726/\allowbreak 710,000 matches & Supported (relevance only) \\
+J-ROUTE saves energy on real hardware & No hardware joules & Not supported \\
+MDB-Sched reduces real bytes/joules & No byte counters & Not supported \\
+Joint system improves serving & No end-to-end deployment & Not supported \\
+\hline
+\end{tabular}%
+}
+\end{table}

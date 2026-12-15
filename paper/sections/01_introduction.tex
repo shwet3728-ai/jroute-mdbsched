@@ -1,0 +1,22 @@
+% -------------------------------------------------
+% Section: Introduction
+% -------------------------------------------------
+\section{Introduction}
+
+Large Language Model (LLM) inference energy consumption has become a central sustainability and cost problem in cloud and edge computing. The rapid growth of LLM-based services, driven by widespread adoption of chat assistants, code generators, and reasoning agents, has resulted in inference workloads that now rival or exceed training workloads in total energy draw [1]. While large-scale model training has received significant attention for energy optimization, inference serving presents a distinct and growing challenge: millions of daily queries each consume energy, and the cumulative footprint across cloud fleets is substantial.
+
+Existing LLM orchestration and serving methods often use proxy cost metrics, popularity-based selection, or Pareto heuristics to route queries to appropriate models, but they do not jointly enforce a calibrated quality threshold while minimizing end-to-end energy per correct answer. Separately, serving systems optimize latency, throughput, or KV hit rate, but not a unified memory-distance-first energy objective. The research gap is twofold: (1) routing lacks explicit energy-per-correct-answer optimization with a quality constraint, and (2) scheduling lacks a memory-distance-first energy objective with causal energy attribution.
+
+This document proposes two connected gap-filling contributions for energy-efficient LLM serving:
+
+1. \textbf{J-ROUTE}: Quality-constrained end-to-end energy routing. Objective: minimize $\mathbb{E}[J_{\text{total}}(x,a) \mid x]$ subject to $P(C(x,a) = 1 \mid x) \geq \tau$. J-ROUTE selects the feasible inference path that minimizes expected energy while maintaining a calibrated probability of correctness.
+
+2. \textbf{MDB-Sched}: Memory-distance-first scheduling. Objective: minimize $\mathbb{E}[\text{BytesMoved}_{\text{hi-cost}}(\pi)]$ subject to TTFT/TBT SLO constraints. MDB-Sched reduces expensive memory movement (KV-cache reads/writes, spills) while preserving latency service-level objectives.
+
+The central design idea is that these mechanisms work as connected decision layers: J-ROUTE decides which feasible inference path should process a request, MDB-Sched decides how the selected work should be scheduled with consideration for memory locality and latency, and runtime telemetry provides feedback to improve subsequent decisions.
+
+We validate the mathematics via exhaustive proxy simulations (82,944 J-ROUTE v1 combinations, 93,312 v2 combinations, 768 MDB-Sched cases), all with zero constraint violations. We cross-check 10,000 questions against 71 corpus items (710,000 total pairs, 276,726 matched). We collect real inference samples via 500 questions and 1,000 LLM calls using \texttt{opencode/big-pickle} on a MacBook Air M3 8GB, with proxy energy model $E_{\text{proxy}} = P_{\text{idle}}\cdot\text{latency} + \text{token terms}$. Hardware NVML/DCGM validation requires NVIDIA GPU server with power counters; this laptop has no such counters.
+
+This document is organized as follows. Section 2 reviews the physical and computational foundations and related work. Section 3 formalizes the problem. Section 4 proposes the system architecture. Section 5 develops the mathematical model and algorithms. Section 6 describes the implementation and experimental methodology. Section 7 presents the experimental results and analysis. Section 8 discusses the findings and trade-offs. Section 9 identifies limitations and future work. Section 10 concludes.
+
+\clearpage

@@ -1,0 +1,83 @@
+\section{Background and Physical Foundations}
+
+\subsection{Transformer Inference and Autoregressive Decoding}
+
+A transformer-based LLM serves a request in two main phases. In the \emph{prefill} phase, the model processes the input prompt and constructs internal representations for the prompt tokens. In the \emph{decode} phase, the model generates output tokens autoregressively: each new token depends on previously generated tokens and on cached key/value tensors from earlier steps. Prefill is often parallel over prompt tokens and can be compute-heavy; decode is often iterative and can become memory-bandwidth sensitive because each step reads model state and KV-cache state.
+
+This distinction matters for energy. A routing decision may select a model path that changes both prefill and decode cost. A scheduling decision may change whether KV state and weights are local, warm, or repeatedly moved. Therefore, the serving system must reason about request-level and phase-level behavior rather than using a single static cost number.
+
+\subsection{Latency Metrics: TTFT and TBT}
+
+Two latency metrics are central to interactive serving. \emph{Time to first token} (TTFT) is the delay from request arrival (or service start, depending on boundary) to the emission of the first output token. TTFT captures queueing, prefill, cache-loading, and scheduling effects. \emph{Time between tokens} (TBT) is the interval between successive generated tokens during decode. TBT captures decode-step efficiency, memory pressure, and interference from co-located work.
+
+This paper treats TTFT and TBT as SLO constraints. Energy optimization is not allowed to violate them. If a memory-locality action reduces bytes moved but makes TTFT or TBT unacceptable, it is not feasible.
+
+\subsection{KV Cache Fundamentals}
+
+For a transformer layer, attention uses query ($Q$), key ($K$), and value ($V$) tensors. During autoregressive decoding, previously computed $K$ and $V$ vectors can be cached so the model does not recompute them for every new token. The KV cache is therefore a memory--compute trade-off: it saves recomputation but consumes memory bandwidth and capacity.
+
+A first-order approximation for KV-cache footprint is
+\begin{equation}
+B\_{\mathrm{KV}} \approx 2 \cdot L \cdot d\_{kv} \cdot b \cdot n\_{\mathrm{tokens}},
+\label{eq:kv-basic}
+\end{equation}
+where $L$ is the number of transformer layers, $d_{kv}$ is the KV representation dimension per token (as defined by the model architecture), $b$ is bytes per stored element, $n_{\mathrm{tokens}}$ is the number of cached tokens, and factor 2 accounts for keys and values.
+
+A more explicit architecture-aware form is
+\begin{equation}
+B\_{\mathrm{KV}} = 2 \cdot B\_{\mathrm{batch}} \cdot L \cdot H\_{kv} \cdot D\_h \cdot N \cdot b,
+\label{eq:kv-general}
+\end{equation}
+where $B_{\mathrm{batch}}$ is batch size, $H_{kv}$ is the number of KV heads, $D_h$ is head dimension, and $N$ is sequence length in tokens. Eq.~\eqref{eq:kv-basic} is useful for compact reasoning; Eq.~\eqref{eq:kv-general} is preferred when architecture details are known. The two must not be mixed by assigning incompatible meanings to $d_{kv}$.
+
+The approximation assumes a standard transformer layout, a chosen numeric precision, and a defined scope (per request, per batch, or per resident cache). It excludes implementation-specific overheads such as paging metadata, fragmentation, quantization metadata, replication, and allocator overhead unless explicitly added.
+
+\subsection{Memory Hierarchy and Data Movement}
+
+LLM serving data may traverse multiple memory levels: registers, on-chip SRAM/caches, GPU HBM/VRAM, host DRAM, NVMe/SSD, and remote storage/networked memory. Not every deployment uses every level. The relevant distinction is \emph{memory distance}: moving data from a nearby level is usually cheaper and faster than moving it from a distant or lower-bandwidth level.
+
+Data movement matters because modern accelerators can perform arithmetic quickly relative to the cost of fetching large tensors. In decode-heavy serving, model weights and KV cache can dominate bytes moved. A scheduler that keeps hot KV state near execution and avoids unnecessary weight reloads can reduce high-cost movement. However, memory distance is not identical to bandwidth: bandwidth is a capacity/rate property of a path, while distance is a locality abstraction used here to rank cost. The MDB-Sched proxy uses bytes moved on high-cost paths as an energy-relevant objective, not as a complete physical model.
+
+\subsection{Physical Foundations of Energy}
+
+\subsubsection{Landauer's Principle}
+Landauer's principle gives a lower bound for irreversible bit erasure:
+\begin{equation}
+E\_{\min} \ge k\_B T \ln 2,
+\label{eq:landauer}
+\end{equation}
+where $k_B$ is Boltzmann's constant ($1.380649\times10^{-23}$ J/K), $T$ is absolute temperature in kelvin, and $\ln 2$ is the information content of one bit. At $T=300$ K, $k_B T\ln 2$ is about $2.87\times10^{-21}$ J per bit erased.
+
+This is a physical floor, not a model of LLM inference energy. Real LLM serving consumes orders of magnitude more energy due to device switching, leakage, memory access, data movement, control overhead, and system inefficiencies. Eq.~\eqref{eq:landauer} is included to separate theoretical thermodynamic limits from engineering-scale system energy.
+
+\subsubsection{CMOS Switching and Dynamic Power}
+A simplified CMOS switching approximation is
+\begin{equation}
+E\_{\mathrm{switch}} \approx C V^2,
+\label{eq:cmos}
+\end{equation}
+where $C$ is effective switched capacitance and $V$ is supply voltage. Dynamic power is approximated as
+\begin{equation}
+P\_{\mathrm{dyn}} = \alpha C V^2 f,
+\label{eq:dynpower}
+\end{equation}
+where $\alpha$ is activity factor and $f$ is switching frequency. These equations explain why voltage, frequency, and activity affect energy, but they do not directly produce an LLM request energy measurement. Real processors include static/leakage power, memory-system energy, interconnect energy, and software/runtime effects.
+
+\subsection{From Device Physics to Serving Energy}
+
+A task-level accounting identity can be written as
+\begin{equation}
+\begin{aligned}
+E_{\mathrm{task}} ={}& E_{\mathrm{compute}} + E_{\mathrm{data\_movement}} + E_{\mathrm{memory}} \\
+& + E_{\mathrm{control}} + E_{\mathrm{overhead}}.
+\end{aligned}
+\label{eq:etask}
+\end{equation}
+The terms must be defined to avoid double counting. In this paper, $E_{\mathrm{data\_movement}}$ means energy attributed to moving bytes across memory/interconnect levels; $E_{\mathrm{memory}}$ covers memory-device energy not otherwise counted; $E_{\mathrm{compute}}$ covers arithmetic/logic; $E_{\mathrm{control}}$ covers routing/scheduling/control-plane work; and $E_{\mathrm{overhead}}$ covers idle/runtime residuals. If a measurement cannot separate categories, the accounting note must say so.
+
+A facility-level energy may be expressed as $E_{\mathrm{facility}}=\mathrm{PUE}\cdot E_{\mathrm{IT}}$, but PUE is outside this project's measured scope. The local experiments in this project do not measure hardware joules. They use a proxy:
+\begin{equation}
+E\_{\mathrm{proxy}} = P\_{\mathrm{idle}} \cdot t\_{\mathrm{latency}} + k\_{\mathrm{in}} n\_{\mathrm{in}} + k\_{\mathrm{out}} n\_{\mathrm{out}},
+\label{eq:eproxy}
+\end{equation}
+where $t_{\mathrm{latency}}$ is wall-clock latency in seconds, $n_{\mathrm{in}}$ and $n_{\mathrm{out}}$ are token-count proxies from script-side text splitting, and $P_{\mathrm{idle}},k_{\mathrm{in}},k_{\mathrm{out}}$ are fixed proxy coefficients. Eq.~\eqref{eq:eproxy} is an implementation proxy for relative comparison in the reported local runs; it is not a calibrated physical energy measurement.

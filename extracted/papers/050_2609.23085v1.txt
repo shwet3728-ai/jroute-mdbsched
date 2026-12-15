@@ -1,0 +1,871 @@
+                                                      Measured Joules, Learned Routes: Learning to Route for
+                                                                 Energy-Efficient LLM Serving
+                                                     Muhammad Abdur Rab                                                      Daniela Rojas                                    Chen Yang
+                                                          Siddiqui                                                     d2rojas@ucsd.edu                        cyang529@connect.hkust-gz.edu.cn
+                                                       msiddiq6@ualberta.ca                                    University of California San Diego              Hong Kong University of Science and
+                                                       University of Alberta                                       La Jolla, California, USA                        Technology (Guangzhou)
+                                                     Edmonton, Alberta, Canada                                                                                         Guangzhou, China
+
+                                                                 Wenqi Cui                                                   Yuanyuan Shi                                     Yize Chen
+                                                        wenqicui@nyu.edu                                                yyshi@ucsd.edu                                 yize.chen@ualberta.ca
+
+
+
+
+arXiv:2609.23085v1 [cs.PF] 19 Sep 2026
+                                                        New York University                                    University of California San Diego                       University of Alberta
+                                                      New York, New York, USA                                      La Jolla, California, USA                         Edmonton, Alberta, Canada
+                                         Abstract                                                                                        1   Introduction
+                                         Large language models (LLMs) and agentic AI systems are creating                                Artificial intelligence (AI), particularly large language models (LLMs),
+                                         rapidly growing inference energy demands as model sizes grow                                    already places substantial demands on computing infrastructure
+                                         and reasoning trajectories extend. While in practice, many queries                              and its electricity supply. Inference is becoming the central part
+                                         do not require the capabilities of the largest available model, and                             of this energy burden. As deployed models with billions or tril-
+                                         routinely directing such queries to a high-capability model can                                 lions of parameters repeatedly process requests throughout their
+                                         introduce unnecessary, considerable computation and energy con-                                 operational lifetime, so even modest energy costs per response
+                                         sumption. In this paper, we investigate whether adaptive routing                                accumulate at service scale [3, 20]. Longer reasoning outputs and
+                                         across a heterogeneous pool of LLMs can reduce this energy burden                               agentic workflows can increase this demand further by generating
+                                         without substantially compromising task performance. We design                                  more tokens and invoking models multiple times for a single user
+                                         a language-model-based router that reads in each query and selects                              request [4]. These workloads make inference efficiency an impor-
+                                         an answer model from a fixed candidate pool. The candidate models                               tant concern for sustainable AI serving with regard to cutting down
+                                         are first profiled through an offline tournament that records their                             energy spent answering queries while preserving task performance.
+                                         correctness, latency, power, and GPU energy for each query. Using                                  As current LLMs vary by model sizes, specialized areas, and
+                                         these measurements, the router is trained through supervised fine-                              associated computing demands, model routing offers one approach
+                                         tuning followed by group relative policy optimization (GRPO) with                               to this challenge. Instead of assigning every query to the same LLM,
+                                         the tailored paradigms. Results demonstrate that learned routing                                in practice, a router can select an answer model from a heteroge-
+                                         can selectively allocate expensive model capacity based on query                                neous pool according to the query’s requirements and characteris-
+                                         contexts, and effectively improve the accuracy–energy trade-off of                              tics [13, 23]. As modern AI models differ to a significant extent in
+                                         multi-LLM serving. Across seven benchmark tasks, we also observe                                their capabilities across reasoning, coding, and knowledge-intensive
+                                         a sharp accuracy–energy phase transition among routers, providing                               tasks, it creates opportunities to allocate computational effort selec-
+                                         practical insights in terms of striking the energy efficiency while                             tively [10]. Always sticking to a high-capability model can spend
+                                         still keeping LLM performance.                                                                  unnecessary energy on queries that a smaller model could answer
+                                                                                                                                         correctly, whereas always using a small model can sacrifice accuracy
+                                         ACM Reference Format:                                                                           on more demanding inputs. Query-dependent LLM model selection
+                                         Muhammad Abdur Rab Siddiqui, Daniela Rojas, Chen Yang, Wenqi Cui,                               therefore offers a way to exploit model diversity and adjust the
+                                         Yuanyuan Shi, and Yize Chen. 2027. Measured Joules, Learned Routes:                             quality-cost trade-off [10, 12, 19].
+                                         Learning to Route for Energy-Efficient LLM Serving. In Proceedings of                              However, making routing effective and tailored for energy reduc-
+                                         Make sure to enter the correct conference title from your rights confirma-
+                                                                                                                                         tion presents a few challenges. Indeed, the cost of a model invoca-
+                                         tion email (Preprint, In Submission). ACM, New York, NY, USA, 16 pages.
+                                         https://doi.org/XXXXXXX.XXXXXXX
+                                                                                                                                         tion depends on both models and queries. Input and output lengths,
+                                                                                                                                         hardware, and serving configurations affect energy consumption,
+                                                                                                                                         so current practices like parameter counts, API prices, and fixed
+                                                                                                                                         model-level costs do not fully expose the joules consumed by the
+                                         Permission to make digital or hard copies of all or part of this work for personal or
+                                         classroom use is granted without fee provided that copies are not made or distributed
+                                                                                                                                         underlying generation task [3, 27]. This issue becomes especially
+                                         for profit or commercial advantage and that copies bear this notice and the full citation       important in agentic LLM systems, where one user request may
+                                         on the first page. Copyrights for components of this work owned by others than the              trigger multiple model calls for planning, tool use, verification, and
+                                         author(s) must be honored. Abstracting with credit is permitted. To copy otherwise, or
+                                         republish, to post on servers or to redistribute to lists, requires prior specific permission   revision [28]. Moreover, an energy-centric router shall be able to
+                                         and/or a fee. Request permissions from permissions@acm.org.                                     judge and evaluate whether a candidate will answer correctly before
+                                         Preprint, In Submission, Publishing venue                                                       observing its output. Reducing energy by systematically choosing
+                                         © 2027 Copyright held by the owner/author(s). Publication rights licensed to ACM.
+                                         ACM ISBN 978-1-4503-XXXX-X/2018/06                                                              weaker models can undermine the service’s purpose, and the useful
+                                         https://doi.org/XXXXXXX.XXXXXXX
+Preprint, In Submission, Publication time, Publishing venue                                                                       Siddiqui et al.
+
+
+                                                                        where LLM models below this region can remain relatively inexpen-
+                                                                        sive, whereas higher accuracy requires substantially more frequent
+                                                                        use of capable models. Our proposed policy trained via the mixed
+                                                                        KL-GRPO scheme reaches similar accuracy as UniRoute [12] , while
+                                                                        consistently using about 23% less mean answer energy (1692 J vs.
+                                                                        2192 J). Ablation studies also indicate interesting observations re-
+                                                                        garding reward selection, model collapse, and tradeoff between
+                                                                        AI performance and energy footprints. We will open-source the
+                                                                        proposed router after reviewing period.
+
+                                                                        1.1    Related Work
+Figure 1: Overview of LLM-based routing learned from mea-
+                                                                        1.1.1 Energy-efficient LLM inference. Due to the surging energy
+sured inference outcomes and RL feedbacks. We collect and
+                                                                        demand associated with AI usage, research start to investigate
+construct offline profiling dataset from LLM queries to record
+                                                                        the power and energy impact of AI training and AI serving [3,
+correctness, GPU energy, and latency to train a small LLM
+                                                                        15]. Inference energy costs are alarming as agentic tasks involve
+routing controller through SFT and GRPO; At serving time,
+                                                                        complicated reasoning loops, long reasoning chains, and tendency
+the intended controller selects one candidate from the fixed
+                                                                        of using larger sizes of LLMs [17]. Researchers have identified
+executer pool, which achieves improved tradeoff between
+                                                                        hardware selection [27], AI model training [29], LLM model caching
+LLM serving energy and performance.
+                                                                        and serving strategies [8, 26], preemptive power management [21]
+                                                                        as opportunities of energy reduction. Prior work has measured
+                                                                        substantial variation in LLM inference energy across tasks, models,
+                                                                        and deployment configurations [3, 20]. Such measurement literature
+routing requires learning when additional model capacity is war-        shows that energy depends on model size, batching, hardware,
+ranted. Another concern is routing itself consumes computation,         precision, and generation length. For instance, most routers shown
+while most of recent works on router design may not distinguish         in Table 2 still optimize accuracy, embedding similarity, or API-
+the selected model’s consumption from the overhead of making            style cost proxies rather than measured GPU energy on the serving
+and executing that decision [12, 19].                                   stack. GreenServ [33] is the main exception among our baselines
+   In this work, we study whether a tailored small language model       because it explicitly trades accuracy against normalized inference
+can learn the unique energy-aware routing policy from measured          cost in the bandit reward. We evaluate classical and learned routers
+AI serving outcomes. To achieve this router training, we first con-     on the same held-out mix with logged GPU energy, power, and
+duct an offline tournament in which every candidate answer model        latency, and we study how reward shaping and RL reshape the
+processes every training question, producing logs of correctness, la-   accuracy–energy frontier over a multi-model local pool.
+tency, power, and GPU energy. These logs define an oracle route and
+a gated reward, where we propose that incorrect answers receive a       1.1.2 Routers for AI Serving. A growing line of work considers
+fixed penalty, while correct answers receive a reward reduced by        practical serving systems, and treats model selection as a first-
+the selected model’s within-query energy rank. Built upon recent        class inference problem instead of fixing one backend for every
+advancements in agentic post-training paradigms [11, 18] together       query. Most of these routers are designed to optimize efficiency [12],
+with this novel profiling data, the routing controller is trained       while outputs with least token outputs may not be directly trans-
+through supervised fine-tuning (SFT) followed by group relative         lated to energy consumption. RouterBench formalizes this setting
+policy optimization (GRPO) [22], including a variant regularized        with a large offline benchmark of per-model outcomes and popular
+toward the SFT policy. Rather than guided to output complete final      routing baselines [10]. Among them, 𝑘-nearest-neighbour routing
+answers, based on query contexts, we design the training paradigm       scores each candidate from the error rates of models on embedding
+to let the router only output the routing decision, which is both       neighbours of the test prompt. UniRoute [12] represents each LLM
+lightweight and highly generalizable after finetuning on the small      through its errors on representative prompt clusters, so a model can
+energy-aware datasets. During training and evaluation, model out-       be scored and routed to even when it was not in the original training
+comes are replayed from the tournament logs, so answer models do        pool. Smoothie [7] takes a label-free route. It embeds each candi-
+not need to be invoked repeatedly. Figure 1 illustrates our proposed    date’s prompt–output pair and estimates per-sample quality with-
+router training and implementation workflow.                            out correctness labels on the routing split. RouteLLM [19] learns a
+   This work makes three main contributions. First, we formu-           binary strong–weak router from preference data and thresholds a
+late LLM model routing around measured GPU energy rather than           win probability to trade cost against quality. In our design, we adapt
+model size or monetary price alone. Second, we illustrate a practical   that rule to a strong–weak pair from the local candidate pool rather
+way of profiling LLM energy and performance during inference, and       than the paper’s API checkpoints. GreenServ [33] targets energy-
+develop a compact LLM-based routing controller trained through          aware serving. It models routing as a contextual bandit and uses
+an SFT-to-RL pipeline under a gated accuracy-energy reward. Third,      LinUCB [14] is a classical bandit-based approach that maintains a
+we evaluate proposed and classical model routers on a nine-model        disjoint linear reward model per arm and explores with an uncer-
+pool across a diverse held-out mixture of seven benchmarks. Re-         tainty bonus. GreenServ’s reward mixes accuracy with normalized
+sults indicate a sharp accuracy-energy transition near 60% accuracy,    inference cost, which is close in spirit to our gated accuracy–energy
+Measured Joules, Learned Routes: Learning to Route for Energy-Efficient LLM Serving                        Preprint, In Submission, Publication time, Publishing venue
+
+
+objective, while our controller is a learned language model rather                    the available routes. A query context 𝑥 contains the question and
+than a hand-built feature vector.                                                     any metadata provided to the router. The routing policy 𝜋𝜃 (𝑎 |
+   The broader AI serving system’s goal is not a single router knob,                  𝑥) selects a candidate index 𝑎, after which model 𝑚𝑎 generates
+posing challenges to router design. Indeed, agentic serving has two                   an answer 𝑦. The router makes the model-selection decision; the
+coupled controls. One is which model answers a query. The other                       selected candidate performs the task. Each evaluated query involves
+is how much reasoning that call is allowed to spend. Most routers                     one routing decision and one answer-model outcome. Multi-turn
+named above decide only the first. ARES [28] decides the second,                      recovery and tool use could also be applied to our framework with
+and it does so adaptively. It chooses how much reasoning effort                       proper extensions.
+an agent should spend on the current query, so harder items can                           The pool of candidate LLMs is heterogeneous by design, and the
+think longer and easier items can stop sooner. It does not assign                     model card is illustrated in Table 1. Candidates differ in model fam-
+one fixed thinking budget to every call. That split is part of what                   ily, parameter count, and reasoning style, from sub-billion Qwen2.5
+motivates this work. A fixed model wastes energy on easy items                        drafts through mid-size models such as Gemma2-2B, Qwen2.5-7B,
+and still fails hard ones and a fixed thinking budget has the same                    and Llama 3.1 8B, up to DeepSeek-R1 8B and 32B. That spread is
+problem inside one model. ARES is the closest prior statement of                      what makes routing meaningful. These differences create opportu-
+that second failure, and it treats reasoning effort as something the                  nities for query-dependent selection, since a model that is effective
+system should choose rather than freeze. Our controller attacks the                   for one task need not offer the best accuracy–energy trade-off for
+first control with a small language model and a gated accuracy–                       another. For example, Figure 2 shows a GSM8K query answered
+energy reward on measured GPU logs. Together the two controls                         correctly by Qwen2.5-0.5B using 82 J and by DeepSeek-R1-8B using
+point to the same end goal. Agentic inference should spend compute                    2864 J, while Llama 3.1-8B answers incorrectly using 638 J. For this
+only when the task justifies it.                                                      question, though Llama model has larger size, its overthinking and
+                                                                                      extra steps around equation modeling causes both inefficient and
+1.1.3 Agentic RL. Training the router as a policy rather than only                    inaccurate inference. Such an example motivates measuring out-
+as a classifier connects our setup to agentic RL for language mod-                    comes for each query-energy-model triplet rather than inferring
+els. Recent advances have shown effectiveness of RL in post train-                    suitability from model size alone. We assume all answer models are
+ing which go beyond text imitation usually happening in SFT ap-                       open-weight checkpoints served locally through Ollama on that
+proaches. AgentLightning [18] is an agent training framework that                     device, so each candidate can be invoked under the same power
+wraps rollout generation and policy optimization for multi-step                       logger rather than billed as a separate API price.
+workflows. Hugging Face TRL [25] is a separate library that imple-
+ments GRPO and related on-policy algorithms for language models.                      2.2    Recorded outcomes and energy
+We explored both stacks on the same offline tournament reward.                               measurement
+Our reported SFT, GRPO, and KL-GRPO numbers use TRL, so train-
+                                                                                      For query 𝑖 and candidate 𝑎, let 𝑦𝑖𝑎 be the recorded answer and 𝑦𝑖★
+ing, checkpoints, and held-out evaluation stay in one consistent
+                                                                                      its reference. We denote correctness by
+pipeline. Agent Lightning experiments served as a cross-check on
+the same reward design rather than as a second training path in the                                        𝐶𝑖𝑎 = 𝑔𝑏 (𝑖 ) (𝑦𝑖𝑎 , 𝑦𝑖★) ∈ {0, 1},                    (1)
+main tables. The distinction between supervised fine-tuning (SFT)                     where 𝑔𝑏 (𝑖 ) is the evaluator for benchmark 𝑏 (𝑖). This notation cov-
+and on-policy RL matters here [30]. Prior analyses show that RL                       ers task-specific answer matching and code-test evaluation without
+can improve exploration and reward shaping beyond imitation of                        requiring exact and literal string equality. Let 𝐸𝑖𝑎 , 𝐿𝑖𝑎 , and 𝑃¯𝑖𝑎 de-
+static routing labels, while SFT remains a stable warm start [2]. To                  note the each answer call 𝑖’s incremental GPU energy in joules,
+that end, in this work we study whether RL on replayed tournament                     wall-clock duration in seconds, and mean incremental GPU power
+rewards can learn when extra answer-model cost is worth higher                        in watts, respectively.
+accuracy under measured energy constraints.                                              The candidate models are served locally through Ollama on
+                                                                                      NVIDIA A100-SXM4-80GB GPUs with tensor parallelism. Dur-
+2 Problem Formulation                                                                 ing profiling, the logger polls board power through NVML using
+                                                                                      pynvml at a 200 ms interval and subtracts an idle-power baseline.
+2.1 Heterogeneous model pool                                                          We adopt nvidia-ml-py bindings, which read the same device
+For modern AI model serving, it is hard to apply one LLM model                        counters as nvidia-smi. Let 𝑃𝑖𝑎  board (𝑡) denote the board power trace
+fit all inputs. This is due to the fact that it becomes challenging to                      idle
+                                                                                      and 𝑃𝑖𝑎 the baseline associated with the query call 𝑖, the measure-
+strike a balance between being accurate on hard items and stay-                       ment quantities of power, energy, and duration are modeled as
+ing efficient on easy queries. For instance, a small, open-weight                                      inc        board         idle
+model generates few tokens and spends little energy, but it can fail                                  𝑃𝑖𝑎  (𝑡) = 𝑃𝑖𝑎    (𝑡) − 𝑃𝑖𝑎    ;                            (2)
+queries which need more model and reasoning capacity. Whereas                                                    ∫ 𝑡 end
+                                                                                                                     𝑖𝑎
+                                                                                                                          inc
+a large, reasoning-based model does the reverse, because they may                                         𝐸𝑖𝑎 =          𝑃𝑖𝑎  (𝑡) d𝑡;                             (3)
+                                                                                                                    start
+                                                                                                                   𝑡𝑖𝑎
+overthink, and can waste significant amount of joules on items a
+smaller model would have easily answered [32].                                                                   end    start          𝐸𝑖𝑎
+                                                                                                          𝐿𝑖𝑎 = 𝑡𝑖𝑎  − 𝑡𝑖𝑎    , 𝑃¯𝑖𝑎 =     .           (4)
+    To this end, we study a serving system that selects one answer                                                                     𝐿𝑖𝑎
+LLM for each incoming query. Let M = {𝑚 1, . . . , 𝑚𝐾 } denote a                      The energy integral is estimated from the sampled trace. Note these
+fixed pool of 𝐾 candidate LLMs, and let A = {1, . . . , 𝐾 } index                     quantities describe idle-subtracted GPU consumption within the
+Preprint, In Submission, Publication time, Publishing venue                                                                                            Siddiqui et al.
+
+
+GSM8K, question 31. Gunter is trying to count the jelly beans in a jar.
+                                                                                      routing policy are
+  He asks his friends how many they think are in the jar. One says 80.
+Another says 20 more than half the first one. A third says 25% more than                                          ∑︁ 𝐾
+                                                                                                                   𝑁
+                                                                                                      bD (𝜃 ) = 1
+                                                                                                                      ∑︁
+               the first one. What is their average guess?                                            𝐴                   𝜋𝜃 (𝑎 | 𝑥𝑖 ) 𝐶𝑖𝑎 ,                     (6a)
+                                                                                                                𝑁 𝑖=1 𝑎=1
+  Qwen2.5-0.5B (correct)                                            82 J | 3.8 s                                        𝑁 𝐾
+                                                                                                                     1 ∑︁ ∑︁
+  Answer: 80                                                                                              𝐸bD (𝜃 ) =           𝜋𝜃 (𝑎 | 𝑥𝑖 ) 𝐸𝑖𝑎 .                (6b)
+  Response: “First, let’s calculate each friend’s guess: (1) The first friend
+                                                                                                                     𝑁 𝑖=1 𝑎=1
+  guesses 80 jelly beans. (2) The second friend guesses 20 more than half of             For deterministic routing, these expressions reduce to averages
+  80, which is (80/2) + 20 = 60. (3) The third friend guesses 25% more than           of the selected candidates’ outcomes. For sampled decisions, the cor-
+  the first one, which is 1.25 × 80 = 100. The average is (80 + 60 + 100)/3 =         responding sample averages estimate these expectations. Handling
+  80.”
+                                                                                      of invalid controller outputs is discussed in Section 3.1.
+                                                                                         One design to handle the desired accuracy-energy trade-off is
+  Llama 3.1-8B (wrong)                                           638 J | 7.8 s
+  Answer: 106.67                                                                                        bD (𝜃 )
+                                                                                                    max 𝐴               subject to 𝐸bD (𝜃 ) ≤ 𝐵;                  (7)
+                                                                                                      𝜃
+  Response: “Let’s denote Gunter’s friend who said 80 as F1, the second
+  friend as F2, and the third friend as F3. F2 = (1/2) ·F1+20. F3 = 1.25·F1.          where 𝐵 is an average answer-energy budget in joules per query.
+  Now we can find the average of their guesses by adding up all three                 This constraint expresses a service goal, not a guarantee made by
+  guesses and dividing by 3: Average = (F1 + ((1/2) * F1 + 20) + (1.25 *              the training algorithm. The reported method instead optimizes
+  F1))/3 Combine like terms. Average = (F1 + (0.5 * F1) + 20 + (1.25 * F1))/3         the gated rank-based surrogate defined in Section 3.2 and evalu-
+  Simplify the numerator. Average = (3.75 * F1 + 20)/3 Now we can plug in             ates its resulting accuracy and measured answer energy. Problem
+  the value of F1, which is 80. Average = (3.75 * 80 + 20)/3 Multiply 3.75            (7) can be treated as a single-step contextual decision problem. A
+  and 80. Average = (300 + 20)/3 Add 300 and 20. Average = 320/3 Divide               contextual-bandit formulation accommodates either a classical or
+  320 by 3. Average = 106.67”                                                         a text-conditioned neural policy. In addition, our logged training
+                                                                                      data provide detailed outcomes for every candidate. We therefore
+  DeepSeek-R1-8B (correct)                                         2,864 J | 22.8 s   distinguish the routing problem, the controller’s representation,
+  Answer: 80                                                                          and the feedback used to train it.
+  Response: “The first friend guesses 80 jelly beans. The second friend                  We note with the addition of the router policy 𝜋𝜃 , the complete
+  guesses 20 more than half of the first guess: half of 80 is 40, so 40+20 = 60.      serving energy also depends on the controller and deployment costs,
+  The third friend guesses 25% more than the first guess: 25% of 80 is 20,
+                                                                                      including model loading and residency under the chosen serving
+  so 80 + 20 = 100. The average is (80 + 60 + 100)/3 = 80.”
+                                                                                      configuration. Those costs is measured use the consistent metric
+                                                                                      to establish end-to-end savings, and they are not supplied by the
+Figure 2: Same benchmark query from GSM8K, different                                  lookup of 𝐸𝑖𝑎 alone. More importantly, as LLM’s consumed energy
+profilings of three local models. Responses are truncated                             are strongly dependent on input queries and output contexts, it
+tournament logs; energy and duration are measured effective                           requires dedicated design and investigation of the router.
+GPU cost for that answer call.
+                                                                                      Table 1: Candidate language models used in the evaluation,
+                                                                                      with ARC Challenge [5] accuracy and mean effective answer
+measured query call interval, which is the core energy associated                     energy per query on all 472 collected questions.
+with AI inference. They do not represent total server or data-center-
+level energy consumption.                                                                 Model               Nominal Size        ARC Acc.          Energy (J)
+   We first profile AI model’s energy and performance through
+an offline tournament of mild size, which records the outcomes of                         Qwen 2.5                  0.5B             0.314             66.1
+the candidate models on the collected questions. With given query                         Qwen 2.5                  1.5B             0.665             84.3
+input 𝑥𝑖 , the per-query record is profiled as                                            Qwen 2.5                   3B              0.727             131.7
+                                                                                        Phi-3 Mini                3.8B             0.803             170.5
+                                                       𝐾
+                  D𝑖 = 𝑥𝑖 , {(𝐶𝑖𝑎 , 𝐸𝑖𝑎 , 𝐿𝑖𝑎 , 𝑃¯𝑖𝑎 )}𝑎=1   .    (5)                     Gemma 2                    2B              0.722             56.2
+                                                                                          Qwen 2.5                   7B              0.871             140.8
+   These are realized outcomes of the underlying LLM inference                            Llama 3.1                  8B              0.803             196.1
+generations. Replaying a record reproduces that recorded outcome,                         DeepSeek-R1                8B              0.932            2142.2
+rather than estimating the answer model’s stochastic behavior or                          DeepSeek-R1               32B              0.939            3307.9
+measurement variation. The complete outcome vector provides
+feedback for all candidates on a training query, although the learned
+policy selects only one candidate at inference time.
+                                                                                      3 Agentic Learning to Route
+2.3     Energy-Aware AI serving objectives                                            3.1 Router’s environment
+In this work, we explore the possibilities of meeting LLM service                     To fully release the routing controller’s effectiveness, we propose to
+objectives at low energy cost. On a fixed logged dataset D of 𝑁                       utilize a lightweight, finetuned LLM in a text-conditioned approach.
+queries, the expected accuracy and answer energy of a feasible                        Its role is to interpret a query and select a candidate from the
+Measured Joules, Learned Routes: Learning to Route for Energy-Efficient LLM Serving                             Preprint, In Submission, Publication time, Publishing venue
+
+
+                                                       Table 2: Held-out avg. results by routing policies.
+
+          Policy                                                 Accuracy          Reward         Duration (ms)      Model Energy (J)           Power (W)
+          always_smallest                                           0.189               -               3780                  91.8                    23.2
+          always_medium                                             0.791               -              28672                 4127.9                  125.9
+          always_large                                              0.735               -              25706                 5112.4                  174.5
+          K-NN                                                      0.790               -              23366                 3697.6                  121.3
+          UniRoute                                                  0.618               -              15371                 2192.2                   84.8
+          Smoothie                                                  0.599               -               9269                 1070.6                   59.4
+          RouteLLM                                                  0.721               -              25053                 4958.6                  170.3
+          GreenServ (𝜆=0.5)                                         0.567               -               5584                  277.0                   41.4
+          SFT (𝜆𝑒 =0.5)                                             0.502             0.400             7821                  822.8                  45.9
+          KL-GRPO (sft 𝜆𝑒 =0.5, rl 𝜆𝑒 =0.4, step 500)               0.591             0.686            10932                 1339.8                  47.1
+          KL-GRPO (sft 𝜆𝑒 =0.5, rl 𝜆𝑒 =0.4, step 1500)              0.609             0.720            13118                 1691.9                  55.2
+          GRPO (sft 𝜆𝑒 =0.5, rl 𝜆𝑒 =0.4, step 750)                  0.584             0.666             7942                  811.8                  48.5
+          GRPO (both 𝜆𝑒 =0.3, step 1000)                            0.573             0.612             6002                  297.0                  46.8
+
+
+fixed pool, using a smaller LLM than most of the candidate answer                           3.2    Router reward design
+models. The controller prompt contains the question like in Figure 9,                       To ensure in the RL post-training, the router can effectively evaluate
+a fixed legend mapping labels to candidate indices, and an optional                         the input queries’ contexts and make decisions, we come up with
+difficulty field when available. Recorded correctness and energy                            a ranking-based reward for energy, which is in the same scale as
+are regarded as training feedback rather than inputs supplied to                            of performance reward. Such a reward combines task correctness
+the controller when selecting a model.                                                      with preferences over inference costs (e.g., energy, task completion
+    Let 𝑝𝜃 (𝑜 | 𝑥) denote the probability of a controller completion                        time and etc). For query 𝑖 and candidate 𝑎, 𝐶𝑖𝑎 denotes correctness,
+𝑜 given query context 𝑥, and let 𝑓 (𝑜) parse its route label into an                        𝐿𝑖𝑎 denotes answer latency in seconds, and 𝑃¯𝑖𝑎 denotes mean incre-
+index in A. The induced route probabilities are                                             mental GPU power in watts. The measured answer energy 𝐸𝑖𝑎 is
+                                        ∑︁                                                  expressed in joules.
+                      𝜋𝜃 (𝑎 | 𝑥) =                 𝑝𝜃 (𝑜 | 𝑥).               (8)               We derive a bounded energy penalty from the ascending rank
+                                     𝑜: 𝑓 (𝑜 )=𝑎                                            𝑘𝑖𝑎 of 𝐸𝑖𝑎 among the 𝐾 candidates for the same query:
+                                                                                                                           𝑘𝑖𝑎 − 1
+This separates probabilities over generated texts from probabilities                                               𝑧𝑖𝑎 =           ∈ [0, 1].                           (9)
+                                                                                                                            𝐾 −1
+over candidate models. The reported variants use either a short
+rationale with a Choice: <letter> field or a choice-only comple-                            With distinct energies, zero corresponds to the cheapest candidate
+tion. Both formats produce the same model-selection action. An                              and one to the most expensive. For example, energies of 85, 95,
+un-parseable output is an invalid action and receives a negative                            280, and 3800 J produce penalties of 0, 1/3, 2/3, and 1. 𝑧𝑖𝑎 denotes
+training reward. If multi-turn routing is enabled, the router also                          rank throughout. It is distinct from energy 𝐸𝑖𝑎 . Ranking bounds the
+sees any prior user-assistant turns on the same item, the current                           training penalty but discards the magnitude of differences in joules.
+turn number, the model chosen last time, and whether that attempt                              Let 𝝀 = (𝜆𝑡 , 𝜆𝑒 , 𝜆𝑝 ) denote nonnegative cost coefficients associ-
+was correct. The router can output Stop when a satisfactory answer                          ated with session duration, energy rank, and average GPU power.
+already exists and does not require to route to candidate LLMs. In all                      The general gated reward is
+reported experiments we use a single routing turn per question, so                                           (
+                                                                                                  gen         𝑅correct − 𝜆𝑡 𝐿𝑖𝑎 − 𝜆𝑒 𝑧𝑖𝑎 − 𝜆𝑝 𝑃¯𝑖𝑎 , 𝐶𝑖𝑎 = 1,
+each item produces one letter choice. Probability on invalid outputs                             𝑟𝑖𝑎 (𝝀) =                                                     (10)
+is separate from the valid-route probabilities in Eq. (8).                                                     −𝑅wrong,                              𝐶𝑖𝑎 = 0.
+    The tournament contains approximately 3, 000 collected ques-                               Latency, energy, and power describe related but different aspects
+tions from MMLU, GSM8K, BBH, ARC Challenge, HellaSwag, MATH-                                of a session call. The same energy can be consumed over differ-
+500, and HumanEval. The reported training and held-out subsets                              ent durations and at different mean power levels. Thus, separate
+contain 2050 and 913 questions, respectively; benchmark counts                              latency and power coefficients can express preferences over those
+are given in Table 5 in Appendix. The training subset supplies ora-                         quantities, but an average-power penalty alone does not enforce
+cle labels and policy rewards. We use Qwen2.5-1.5B-Instruct as a                            an instantaneous device or rack power limit. We distinguish this
+text-conditioned routing controller, and find it achieve desired post-                      general reward form from the configuration used in the reported
+training behaviors with respect to routing decisions. During policy                         experiments as follows.
+optimization, the controller generates new completions, but answer-
+model outcomes are retrieved from the fixed training records. Thus,                            Reported experimental configuration. In our paper, all reported
+router sampling is on-policy with respect to the rollout controller,                        reward configurations set 𝜆𝑡 = 𝜆𝑝 = 0 to focus on energy analy-
+while its environmental feedback is replayed.                                               sis, with 𝑅correct = 2 and 𝑅wrong = 1. The active training reward
+Preprint, In Submission, Publication time, Publishing venue                                                                                                     Siddiqui et al.
+
+
+therefore reduces to                                                             invalid-action penalty. Denote these completion rewards by 𝑟𝑖𝑔 .
+                                             (                                   Their group statistics and advantages are
+                          gen                     2 − 𝜆𝑒 𝑧𝑖𝑎 , 𝐶𝑖𝑎 = 1,
+            𝑟𝑖𝑎 (𝜆𝑒 ) = 𝑟𝑖𝑎 (0, 𝜆𝑒 , 0) =                                 (11)                             𝐺                                  𝐺
+                                                  −1,          𝐶𝑖𝑎 = 0.                                1 ∑︁                              1 ∑︁
+                                                                                                𝜇𝑖 =         𝑟𝑖𝑔 ,               𝜎𝑖2 =         (𝑟𝑖𝑔 − 𝜇𝑖 ) 2,              (15)
+                                                                                                       𝐺 𝑔=1                             𝐺 𝑔=1
+Latency and mean GPU power are consequently measured and
+reported but do not contribute to the optimization signal in these                                     𝑟𝑖𝑔 − 𝜇𝑖
+                                                                                               𝐴𝑖𝑔 =            ,                                                          (16)
+runs. The oracle and policy-optimization descriptions below use this                                    𝜎𝑖 + 𝛿
+specialization. Invalid controller outputs and unavailable outcomes              where 𝛿 > 0 stabilizes the denominator. A completion receives
+receive a separate negative penalty rather than the valid-route score            positive advantage when its reward exceeds the group mean. If all
+above. Equivalently, the active reward can be expressed as                       group rewards are equal, all advantages are zero and that group
+                                                                                 supplies no reward-driven update.
+                       𝑟𝑖𝑎 (𝜆𝑒 ) = 3𝐶𝑖𝑎 − 1 − 𝜆𝑒 𝐶𝑖𝑎 𝑧𝑖𝑎 .                (12)
+                                                                                    At the completion level, the clipped policy surrogate is expressed
+Our reward design distinguishes the costs of correct routes, while               using importance sampling ratio
+it assigns equal reward to cheap and expensive failures. It is an                                                               𝑝𝜃 (𝑜𝑖𝑔 | 𝑥𝑖 )
+empirical learning surrogate instead of a guarantee of meeting the                                         𝜌𝑖𝑔 (𝜃 ) =                             ,                        (17)
+                                                                                                                               𝑝𝜃 old (𝑜𝑖𝑔 | 𝑥𝑖 )
+joule budget in Eq. (7). Evaluation counts measured answer energy
+for successful and unsuccessful answers alike. Joint optimization                with the resulting loss function
+with nonzero latency or power weights is not demonstrated by the                                                            𝐺
+                                                                                                                          1 ∑︁     
+reported experiments.                                                             Lclip (𝜃 ) = −E𝑖, 𝑜𝑖1:𝐺 ∼𝑝𝜃                   min 𝜌𝑖𝑔 (𝜃 )𝐴𝑖𝑔 ,
+                                                                                                                old       𝐺 𝑔=1
+                                                                                                                                                                            
+3.3     Oracle construction and supervised                                                                                              clip(𝜌𝑖𝑔 (𝜃 ), 1 − 𝜀, 1 + 𝜀 )𝐴𝑖𝑔        ,
+        initialization                                                                                                                                                     (18)
+For each training query, the oracle target is selected from                       where 𝜀 controls ratio clipping and is distinct from the advantage
+                          𝑎𝑖★ ∈ arg max 𝑟𝑖𝑎 (𝜆𝑒SFT ),                     (13)   stabilizer 𝛿. This surrogate favors higher-reward completions while
+                                  𝑎∈ A                                           limiting the incentive for large policy-ratio changes.
+                                                                                    The KL-regularized variant additionally anchors the controller
+where 𝜆𝑒SFT is the coefficient used during target construction. Under
+                                                                                 to the SFT reference distribution 𝑝 ref . At the distribution level its
+the reported positive coefficients 0 < 𝜆𝑒SFT ≤ 1, every correct route
+                                                                                 regularized objective is
+receives a larger reward than every incorrect route. The oracle                                                                                        
+therefore selects a lowest-energy correct candidate whenever one                   LKL-GRPO (𝜃 ) = Lclip (𝜃 ) + 𝛽 E𝑖 𝐷 KL (𝑝𝜃 (· | 𝑥𝑖 )∥𝑝 ref (· | 𝑥𝑖 )) , (19)
+exists. Changing the positive coefficient within this range does not
+change that hard target if the logs and tie-breaking rule are fixed.             with regularization coefficient 𝛽 ≥ 0. This expression concerns
+For 𝜆𝑒SFT = 0, correct candidates tie, and the draft’s accuracy-only             controller completions rather than the marginal distribution over
+configuration selects the largest correct model. When all candidates             model indices in Eq. (8). Note KL regularization discourages de-
+are wrong, every valid route ties under the reward.                              parture from the reference policy. It does not by itself guarantee
+   Let 𝑜𝑖★ be the target completion encoding the selected route in               diverse routing or prevent concentration on a single candidate.
+the chosen output format. Supervised fine-tuning initializes the                 Some configurations center rewards by subtracting a query-specific
+controller by minimizing the completion negative log likelihood                  mean candidate reward. If the same scalar is subtracted from ev-
+                                                                                 ery reward before the group normalization in Eq. (16), it cancels
+                                1 ∑︁                                             from the advantages. Such centering is therefore distinct from any
+                 LSFT (𝜃 ) = −         log 𝑝𝜃 (𝑜𝑖★ | 𝑥𝑖 ),        (14)
+                               𝑁 tr                                              additional reward scaling or clipping used by the trainer.
+                                        𝑖 ∈ Itr
+
+where Itr indexes the 𝑁 tr training queries. We can include two                  3.5     Training configurations and evaluation
+variations of the target during SFT. In the choice-only variant,
+                                                                                 In this paper, we unify and use TRL to conduct main SFT, GRPO,
+the target contains the route field; in the rationale variant, it also
+                                                                                 and KL-GRPO post-training [25]. Policy optimization starts from
+contains an explanation. The resulting checkpoint is evaluated as
+                                                                                 the corresponding SFT checkpoint, and samples multiple controller
+an SFT baseline and initializes policy optimization. SFT learns to
+                                                                                 completions per training prompt. The main reported configuration
+imitate target completions, whereas the next stage uses the rewards
+                                                                                 uses 𝜆𝑒SFT = 0.5 and 𝜆𝑒RL = 0.4 as we find these hyperparameters give
+of the controller’s sampled decisions.
+                                                                                 the best overall SFT and RL performances. The experiments also
+                                                                                 examine matched coefficients and alternative checkpoints. These
+3.4     Group-relative policy optimization                                       coefficients identify the oracle-construction and policy-reward set-
+We fine-tune the controller using GRPO [22], which is based on                   tings, respectively. Their effects on hard targets, sampled rewards,
+groupwise comparisons instead of using a separate critic model.                  and learned policies should be distinguished. The output format is
+For each training query 𝑖, a rollout policy 𝑝𝜃 old samples 𝐺 com-                also part of each configuration, where choice-only and rationale-
+pletions {𝑜𝑖𝑔 }𝐺
+               𝑔=1 . Each completion is parsed and scored using its              generating controllers have different generation costs, and should
+selected candidate’s logged outcome and coefficient 𝜆𝑒RL , or the                be compared with their matching SFT initializations.
+Measured Joules, Learned Routes: Learning to Route for Energy-Efficient LLM Serving                       Preprint, In Submission, Publication time, Publishing venue
+
+
+   On held-out queries, the router can be treated as the lightweight                  reward is (1 − 𝜆)Acc − 𝜆 · energy and is warmed on train and frozen
+add-on to inference engines, where it selects a LLM model and                         before test. It is not the paper’s online serving stack. RouteLLM
+the evaluator retrieves that candidate’s stored outcome. We report                    is a binary router over two fixed answer models, not a classifier
+accuracy, mean answer-model energy, latency, power, and model-                        over the full pool. We set the strong arm to DeepSeek-R1-32B and
+selection frequencies. Reward comparisons require a common eval-                      the weak arm to the smallest pool model, train a prompt classi-
+uation coefficient: reward values computed with different 𝜆𝑒 are                      fier for 𝑃 (strong wins | 𝑞) on train outcomes, and route to the
+different metrics even when the policies share an SFT initialization.                 strong arm when 𝑃 ≥ 𝛼. Fixed-model baselines always route ev-
+Accuracy and measured joules provide the primary comparison                           ery question to one predetermined answer model (always-smallest,
+across configurations and baselines.                                                  always-medium, or always-large).
+   The replay protocol isolates model-selection behavior on a fixed                      Table 2’s methods and results can be split into three categories.
+outcome table. It does not measure live changes in answer gener-                      High-accuracy part is K-NN and always-medium, near 79% at about
+ation, model-loading cost, queueing, or concurrent serving. Con-                      3.7–4.1 kJ. Always-large and RouteLLM spend even more and do
+troller measurements and answer-model measurements must there-                        worse. The mid-accuracy band is UniRoute, Smoothie, and our
+fore be distinguished when discussing complete serving costs. The                     𝜆𝑒 =0.5→0.4 GRPO runs, about 58 to 62% at 0.8 to 2.2 kJ. The cheap
+evaluation addresses single-turn routing on the profiled pool. Adap-                  accuracy band is GreenServ 𝜆=0.5 and matched GRPO 𝜆𝑒 =0.3, about
+tation to new deployment conditions and multi-turn agent work-                        57% at about 280–300 J. SFT sits below that mid accuracy band.
+flows would require additional experiments.                                           Always-smallest is cheap in energy but achieves poor accuracy.
+
+4 Numerical Studies                                                                       Reward parameters. We instantiate Eq. (11) with 𝑅correct = 2,
+                                                                                      𝑅wrong = 1, 𝜆𝑡 = 𝜆𝑝 = 0, and energy-rank mode for 𝑧𝑖𝑎 in Eq. (9), so
+4.1 Simulation setup
+                                                                                      the training signal is the gated rank surrogate rather than raw joules.
+We evaluate routing policies on a mixed held-out set drawn from                       Baselines do not train on this gated reward, so the Reward column
+seven standard LLM benchmarks that span knowledge, reason-                            is blank for them. For SFT and TRL the Reward column is therefore
+ing, math, and code: MMLU [9], GSM8K [6], BBH [24], ARC Chal-                         𝑟𝑖𝑎 (𝜆𝑒 ) = 2 − 𝜆𝑒 𝑧𝑖𝑎 when 𝐶𝑖𝑎 = 1 and 𝑟𝑖𝑎 (𝜆𝑒 ) = −1 when 𝐶𝑖𝑎 = 0.
+lenge [5], HellaSwag [31], MATH-500 [16], and HumanEval [1].                          SFT uses 𝜆𝑒SFT = 0.5. The 0.5→0.4 runs use 𝜆𝑒RL = 0.4. Matched
+These tasks stress different answer-model costs, from short multiple-                 GRPO uses 𝜆𝑒 = 0.3 at both stages. Therefore, the Reward column
+choice items to long generative math and code solutions, which is                     should only be compared among SFT and RL inside that block. Acc.,
+what makes energy-aware routing nontrivial on the shared nine-                        duration, energy, and power are the columns to compare across the
+model pool.                                                                           whole table.
+   Power measurements are based on NVML1 . To keep energy and
+performance comparable across runs, we place all router training
+and inference on instances of 1x NVIDIA A100-SXM4-80,GB GPU.                          4.2    Results and discussion
+Answer models are served locally with Ollama on that device. The                         Accuracy–energy trade-off among routers. Figure 4 plots
+routing controller is trained and run with Hugging Face Trans-                        mean answer energy against held-out accuracy for the multi-model
+formers and TRL on the same GPU. Offline tournament collection                        routers and learned controllers in Table 2. Blue markers are TRL
+used a separate machine with the same A100-SXM4-80,GB specifi-                        sweeps over 𝜆𝑒 [25]. Among these methods, policies near 60% ac-
+cation. During each answer-model generation we poll board power                       curacy generally report higher mean answer energy than policies
+at a 200, ms interval via pynvml, subtract a short idle baseline, and                 that remain below that range by relying more on smaller candidate
+record instantaneous effective power 𝑃 (𝑡) in watts. Effective energy                 models. The additional energy is associated with more frequent
+for the call is 𝐸 call as defined in Eq. (3), and latency is the wall-clock           selection of higher-capacity models when the query requires it.
+duration of the same generation. Table 2 reports mean accuracy                        This comparison is restricted to the routers and learned controllers
+together with measured duration, energy, and power summaries.                         under study, and does not describe every fixed model in the candi-
+   All methods in Table 2 are scored on the same 913 held-out test                    date pool. Under that scope, KL-GRPO step 1500 nearly matches
+questions covering a spectrum of difficulty and categories. Scoring                   UniRoute (60.9% vs. 61.8%) at about 23% lower mean answer energy
+is an offline lookup from pre-logged tournament outcomes, so no                       (1.69 vs. 2.19 kJ), and GRPO step 750 is close to Smoothie (58.4% vs.
+live answer models are called at evaluation time.                                     59.9%) at about 24% lower mean answer energy (0.81 vs. 1.07 kJ).
+   K-NN estimates per-model error from embedding neighbours on
+the train split. UniRoute matches the prompt to a train K-means                           Role of a mid-size fixed arm. A single mid-size model can
+cluster and uses per-cluster error plus a cost term. Smoothie is label-               look strong in aggregate. For instance, Always-Qwen2.5-7B reaches
+free and scores candidates from embeddings of [prompt, output].                       64.0% at 281.6 J on the same held-out pool (Appendix Table 8), yet
+Unlike the others, Smoothie uses all logged generations on the                        it falls to 26.2% on BBH, so locking every query to 7B can be a
+test item to decide, so we treat it as an output-informed diagnos-                    weak suite-wide policy even when the overall mean is high. Our
+tic rather than a deployable pre-generation router. We still charge                   question is not whether one fixed arm can beat a router on the
+only the chosen model’s energy. GreenServ is a local LinUCB adap-                     mean, but whether a controller can allocate capacity across the
+tation using task, semantic-cluster, and complexity features. Its                     pool. Figure 3 shows that the learned and classical routers still call
+                                                                                      7B when it helps. About one third of GreenServ traffic, about 30%
+1 https://docs.nvidia.com/deploy/nvml-api/                                            for GRPO step 750, and about 19% for both KL-GRPO step 1500 and
+Preprint, In Submission, Publication time, Publishing venue                                                                             Siddiqui et al.
+
+
+
+
+                                                    Figure 3: Model selection mix on the held-out set.
+
+
+                                                                               for roughly 52–57% of the total energy for SFT and KL-GRPO. For
+                                                                               KL-GRPO step 1500 the mean MATH-500 cost is about 6.6 kJ, while
+                                                                               MMLU, GSM8K, ARC, and HellaSwag each sit near 0.15–0.49 kJ.
+                                                                               This concentration is why the mid-accuracy rows still appear ex-
+                                                                               pensive in the aggregate table. Collapsed cheap policies reduce the
+                                                                               MATH-500 spend, but Table 3 shows that their MATH-500 accuracy
+                                                                               also drops sharply, from 73.8% under KL-GRPO step 1500 to 36.9%
+                                                                               under GRPO 𝜆𝑒 =0.3.
+
+                                                                                   Accuracy is as uneven as energy. Table 3 is the matching accu-
+                                                                               racy view of the same methods. The Overall row recovers Table 2,
+                                                                               but the benchmark mix is not uniform. K-NN is the only method that
+                                                                               stays high on both BBH (69.7%) and HumanEval (93.2%); RouteLLM
+                                                                               and always-large look strong in the aggregate table while BBH
+                                                                               falls to 27.6%. SFT’s 50.2% overall hides a GSM8K collapse to 38.2%,
+                                                                               whereas GRPO step 750 recovers GSM8K to 75.7% without mov-
+                                                                               ing into the high-energy band of Table 4. GreenServ 𝜆=0.5 and
+                                                                               GRPO 𝜆𝑒 =0.3 remain close overall (56.7% against 57.3%), yet GreenServ
+                                                                               keeps MATH-500 at 57.4% while the collapsed GRPO run does not.
+                                                                               KL-GRPO step 1500 is the mixed mid-band policy that is even on
+                                                                               ARC (78.2%) and MATH-500 (73.8%), weaker on MMLU (45.6%), and
+                                                                               still far cheaper than K-NN.
+        Figure 4: Energy–Accuracy Pareto comparison.
+                                                                                  Choice of energy coefficient. Our main-table schedule uses
+                                                                               𝜆𝑒 =0.5 at SFT and 𝜆𝑒 =0.4 at RL. The SFT stage is meant to warm-
+UniRoute use that arm. In that sense 7B is a useful pool member,
+                                                                               start an energy-aware hybrid policy that still under-routes toward
+not a substitute for routing.
+                                                                               cheap drafts. Softening the RL weight to 0.4 and adding a KL term
+  MATH-500 accounts for most energy. Table 4 breaks energy                     to that SFT policy is what lets the controller abandon the 0.5B
+down by benchmark and shows how uneven the cost is. Although                   model and move into the mid-accuracy band without jumping to
+MATH-500 is only about 13% of the held-out questions, it accounts              always-large energy. Setting both stages to 𝜆𝑒 =0.3 instead collapses
+Measured Joules, Learned Routes: Learning to Route for Energy-Efficient LLM Serving                          Preprint, In Submission, Publication time, Publishing venue
+
+
+                     always      GreenServ                      SFT          GRPO KL-GRPO            GRPO                                            always
+                     smallest     (𝜆=0.5) Smoothie            (𝜆𝑒 =0.5)    (step 750) (step 1500)   (𝜆𝑒 =0.3)   UniRoute        K-NN        RouteLLM largest
+MMLU                   14.8          51.7         49.0          40.9          38.9       45.6         50.3         58.4           63.1          65.1          65.1
+GSM8K                  27.1          82.6         86.8          38.2          75.7       61.8         81.2         70.8           89.6          89.6          89.6
+BBH                     2.1          15.2         42.8          33.8          40.7       52.4         37.9         19.3           69.7          27.6          27.6
+ARC Challenge          35.4          77.6         76.2          74.8          76.2       78.2         78.9         87.1           88.4          91.2          92.5
+HellaSwag              20.4          57.1         53.7          40.8          57.8       58.5         57.8         62.6           72.8          66.7          72.8
+Math500                17.2          57.4         62.3          73.0          67.8       73.8         36.9         78.7           86.1          85.2          86.9
+HumanEval              10.2          54.2         33.9          57.6          47.5       54.2         50.8         52.5           93.2          94.9          94.9
+Overall                18.9          56.7         59.9          50.2          58.4       60.9         57.3         61.8           79.0          72.1          73.5
+                                             Table 3: Held-out accuracy (%) by benchmark and method.
+
+
+
+
+Figure 5: SFT versus KL-GRPO effective GPU power on four held-out questions. Each panel shows the controller decode followed
+by the answer-model draft, with energy for the router, the answer, and their sum. Title deltas are relative to that total.
+
+onto Llama 3.1 8B on every scored item, with zero selection entropy                       SFT versus RL. Reinforcement learning improves the controller
+and the weak MATH-500 accuracy in Table 3. Under our hybrid                           from 50.2% accuracy under SFT to 60.9% at KL-GRPO step 1500.
+energy-rank setup, any positive 𝜆𝑒 yields the same hard oracle labels                 This gain raises mean answer energy from 0.82 to 1.69 kJ because
+(cheapest correct), so the SFT tags 0.3/0.5/0.7 share supervision                     the policy is more willing to pay for a capable answer model rather
+targets. What changes across these runs is the learned policy and,                    than fail cheaply. GRPO step 750 provides a different operating
+during RL training, the reward scale. In Table 2, KL-GRPO step 1500                   point, improving accuracy to 58.4% while reducing mean answer
+is the run among our own policies that reaches above 60% held-out                     energy to 0.81 kJ. The four examples in Figure 5 show that this
+accuracy at the lowest mean answer energy in that band. The fuller                    trade-off is question dependent. In HumanEval q149, RL is correct
+sweep is in Table 6.                                                                  and cheaper overall; in HellaSwag q395 and ARC-Challenge q438
+                                                                                      it is also cheaper once router energy is included with the answer;
+                                                                                      and in MATH-500 q351, RL avoids an expensive failed R1-32B call
+Preprint, In Submission, Publication time, Publishing venue                                                                                       Siddiqui et al.
+
+
+by selecting R1-8B. Thus, the effect of RL is not a uniform increase      As before, the duration column reflects answer model time only
+in model size or energy, but a change in when additional answer-          and does not include the controller.
+model cost is justified for higher accuracy.
+   The more direct training effect appears in the controller itself,          Controller Energy and Training Cost. Tables report answer-
+which is the only component updated by SFT and RL. On the held-           model energy because that is the quantity every baseline shares
+out evaluation, the majority of SFT controller decisions take about       once a model is chosen. Most competing methods are lookup-like
+2.4 s, whereas after KL-GRPO the majority take about 0.8 s, a reduc-      mechanisms rather than generative controllers like the proposed
+tion of more than 50%, which is also visible as the shorter controller    router, so we do not invent a controller cost for them or leave the
+band in every panel of Figure 5. Because we train only this decoder,      comparison on a guess. To visualize detailed per-session power
+that drop is a change in how the router writes. Indeed, SFT still         trajectories and investigate where the energy savings come from,
+spends time on a longer reasoning plus choice generation, while           Figure 5 and Figure 10 (in Appendix) use the same four held-out
+RL concentrates the policy on a short, decisive letter, so the routing    questions, the same 200 ms NVML protocol, and NVIDIA A100-
+step itself becomes cheaper even when the chosen answer model is          SXM4-80,GB GPUs. Across those sessions, the occupancy of the
+not. The effective controller power in the plotted traces is consistent   board actively change. SFT remains the longer decode (about 2.4–
+across more than thirty checkpoints from various policies collected       2.8 s versus about 0.8–1.0 s) because the warm-start samples emit
+on that A100-SXM4-80 GB machine; a later session on the same              more tokens, so SFT controller energy stays higher even when both
+GPU class produced a different effective draw for otherwise similar       runs sit on the same GPU class. KL-GRPO controller energy is a
+decisions, so controller watts follow machine condition more than         few hundred joules in Fig. 5 and about 30 J in Fig. 10. Latency, not
+the training method. Latency, not power, is therefore the reliable        watts, is the stable signature of the training paradigm shift. That
+signal of how RL changed the controller in our runs.                      add-on is why we keep answer model energy in the main table.
+                                                                          That cost grows if the controller itself is scaled (larger routers,
+   LLM controller versus bandits and plug-in routers. Figure 3            more candidates, or multi-turn routing) or if the pool moves to
+highlights the difference between an LLM-based router and the             still heavier answer models (48B and above), where choosing which
+baselines visible through their model-selection patterns. K-NN,           call to issue matters more than zeroing the router’s own watts.
+UniRoute, Smoothie, GreenServ, and RouteLLM never decode a                Depending on steps, total training cost varied from 0.32 to 0.40 kWh,
+routing token. They instead score embeddings, clusters, or a small        and remains a one-time investment for a reusable local controller.
+contextual vector, and then apply an explicit knob such as 𝜆, 𝛼, or
+a cost term. For instance, GreenServ 𝜆=0.5 stays cheap while still        5    Conclusion and Future Works
+mixing mid-size models, K-NN stays R1-heavy because neighbours            In this work, we look into the energy-efficient serving of LLMs, and
+vote for correctness (418 calls to R1-8B and 294 to R1-32B), and          investigate novel energy-aware model routing over a heterogeneous
+RouteLLM mostly sends traffic to its strong arm. In contrast, the         pool of LLMs via measured GPU energy rank. Instead of using model
+LLM controller directly reads the question and generates a rout-          size or monetary cost as the routing objective, we propose to let
+ing decision, enabling task-dependent model selection without a           the small language-model router evaluate the whole input queries’
+hand-built feature map. Under KL-GRPO, this results in structured         contexts and energy profiles and finetune the router model with tai-
+routing, with MATH-500 favoring R1-8B, ARC favoring Gemma,                lored reward. Such a router firstly undergoes supervised fine-tuning
+and GSM8K favoring the 1.5B model, which is the mix behind the            followed by reinforcement learning-based policy optimization, and
+even ARC and MATH-500 accuracies in Table 3. KL-GRPO step 1500            it is evaluated on a held-out mixture of seven benchmarks using
+distributes traffic across eight models and rarely selects R1-32B,        offline tournament logs. Our results show that routing policies can
+while GRPO step 750 is more 7B-heavy and achieves lower energy            substantially alter the accuracy–energy trade-off by changing how
+at similar accuracy. Therefore, it can match UniRoute without large       frequently different answer models are selected, leading to a promis-
+energy. GRPO step 750 is likewise mixed but more 7B-heavy, and            ing energy-efficient LLM serving paradigm while preserving model
+therefore cheaper at similar accuracy. This flexibility can also lead     performance. Compared with router trained via SFT, selected GRPO
+to policy collapse. With GRPO 𝜆𝑒 =0.3, the controller routes every        and KL-GRPO checkpoints achieve higher held-out accuracy while
+item to Llama 3.1 8B, yielding zero selection entropy despite com-        maintaining lower energy than several existing routing baselines at
+petitive aggregate energy and accuracy. SFT with 𝜆𝑒 =0.5 exhibits a       comparable operating points. These results suggest that just with
+different failure mode by over-selecting the 0.5B model, resulting        a mild-size finetuning dataset collected, measured-energy-aware
+in low energy but poor accuracy. These results show that effec-           routing is effective for realizing heterogeneous LLM serving, which
+tive learned routing requires maintaining task-dependent model            is both flexible and generalizable across task domains. Future work
+diversity rather than collapsing to a single low-cost decision.           will evaluate the approach in online and multi-turn agent settings
+                                                                          and account for the full end-to-end routing overhead.
+   Latency and Power Profile. Latency and power follow the same
+three sections as accuracy. The high accuracy rows draw about             References
+121–175 W and take roughly 23–29 s, the middle rows draw about             [1] Chen, M., Tworek, J., Jun, H., Yuan, Q., Pinto, H. P. D. O., Kaplan, J., Edwards,
+48–85 W over 8–15 s, and the cheap rows draw about 23–47 W over                H., Burda, Y., Joseph, N., Brockman, G., et al. Evaluating large language models
+4–6 s. The TRL policies sit with Smoothie and GreenServ on power,              trained on code. arXiv preprint arXiv:2107.03374 (2021).
+                                                                           [2] Chu, T., Zhai, Y., Yang, J., Tong, S., Xie, S., Schuurmans, D., Le, Q. V., Levine,
+at 47–55 W, rather than with K-NN, and KL-GRPO step 1500 is                    S., and Ma, Y. Sft memorizes, rl generalizes: A comparative study of foundation
+faster than UniRoute while GRPO step 750 is faster than Smoothie.              model post-training. arXiv preprint arXiv:2501.17161 (2025).
+Measured Joules, Learned Routes: Learning to Route for Energy-Efficient LLM Serving                                    Preprint, In Submission, Publication time, Publishing venue
+
+
+                       always        GreenServ                         SFT           GRPO KL-GRPO              GRPO                                               always
+                       smallest       (𝜆=0.5) Smoothie               (𝜆𝑒 =0.5)     (step 750) (step 1500)     (𝜆𝑒 =0.3)    UniRoute          K-NN        RouteLLM largest
+MMLU                     116.5          213.6          228.8          146.3          123.9      154.2          263.4          2.8k            1.1k          3.9k           3.9k
+GSM8K                    91.1           306.0          1.5k           159.5          389.2      489.1          331.9          572.6           2.3k          2.4k           2.4k
+BBH                      62.7           122.2          1.4k           1.6k           2.3k       2.5k           305.8          234.0           3.6k          4.3k           4.4k
+ARC Challenge            72.0           157.3          161.8          77.6           129.7      180.1          204.4          1.9k            2.0k          3.2k           3.3k
+HellaSwag                45.5           127.5          154.3          100.5          382.0      162.3          176.6          1.5k            2.9k          3.4k           3.8k
+Math500                  167.6          854.0          3.8k           3.5k           2.0k       6.6k           571.4          6.3k            9.6k          8.6k           9.1k
+HumanEval                110.3          223.7          388.0          312.1          178.3      3.9k           238.0          3.3k            7.8k          16.5k          16.5k
+Overall                  91.8           277.0           1.1k          822.8          811.8       1.7k          297.0           2.2k           3.7k           5.0k           5.1k
+                                         Table 4: Mean effective answer energy (J) by benchmark and method.
+
+
+
+ [3] Chung, J.-W., Ma, J. J., Wu, R., Liu, J., Kweon, O. J., Xia, Y., Wu, Z., and Chowd-           and test-time scaling. Joule (2026).
+     hury, M. The ml. energy benchmark: Toward automated inference energy mea-                [21] Patel, P., Choukse, E., Zhang, C., Goiri, Í., Warrier, B., Mahalingam, N., and
+     surement and optimization. Advances in Neural Information Processing Systems                  Bianchini, R. Characterizing power management opportunities for llms in the
+     38 (2026).                                                                                    cloud. In Proceedings of the 29th ACM International Conference on Architectural
+ [4] Chung, J.-W., Wu, R., Ma, J. J., and Chowdhury, M. Where do the joules go?                    Support for Programming Languages and Operating Systems, Volume 3 (2024),
+     diagnosing inference energy consumption. arXiv preprint arXiv:2601.22076 (2026).              pp. 207–222.
+ [5] Clark, P., Cowhey, I., Etzioni, O., Khot, T., Sabharwal, A., Schoenick, C.,              [22] Shao, Z., Wang, P., Zhu, Q., Xu, R., Song, J., Bi, X., Zhang, H., Zhang, M., Li, Y.,
+     and Tafjord, O. Think you have solved question answering? try arc, the ai2                    Wu, Y., et al. Deepseekmath: Pushing the limits of mathematical reasoning in
+     reasoning challenge. arXiv preprint arXiv:1803.05457 (2018).                                  open language models. arXiv preprint arXiv:2402.03300 (2024).
+ [6] Cobbe, K., Kosaraju, V., Bavarian, M., Chen, M., Jun, H., Kaiser, L., Plappert,          [23] Song, W., Huang, Z., Cheng, C., Gao, W., Xu, B., Zhao, G., Wang, F., and Wu, R.
+     M., Tworek, J., Hilton, J., Nakano, R., et al. Training verifiers to solve math               Irt-router: Effective and interpretable multi-llm routing via item response theory.
+     word problems. arXiv preprint arXiv:2110.14168 (2021).                                        In Proceedings of the 63rd Annual Meeting of the Association for Computational
+ [7] Guha, N., Chen, M. F., Chow, T., Khare, I. S., and Re, C. Smoothie: Label free                Linguistics (Volume 1: Long Papers) (2025), pp. 15629–15644.
+     language model routing. Advances in Neural Information Processing Systems 37             [24] Suzgun, M., Scales, N., Schärli, N., Gehrmann, S., Tay, Y., Chung, H. W.,
+     (2024), 127645–127672.                                                                        Chowdhery, A., Le, Q., Chi, E. H., Zhou, D., et al. Challenging big-bench tasks
+ [8] He, X., Fang, Z., Lian, J., Tsang, D. H., Zhang, B., and Chen, Y. Freesh: Fair,               and whether chain-of-thought can solve them. In Findings of the Association for
+     resource-and energy-efficient scheduling for llm serving on heterogeneous gpus.               Computational Linguistics: ACL 2023 (2023), pp. 13003–13051.
+     arXiv preprint arXiv:2511.00807 (2025).                                                  [25] von Werra, L., Belkada, Y., Tunstall, L., Beeching, E., Thrush, T., Lambert,
+ [9] Hendrycks, D., Burns, C., Basart, S., Zou, A., Mazeika, M., Song, D., and                     N., Huang, S., Rasul, K., and Gallouédec, Q. TRL: Transformers Reinforcement
+     Steinhardt, J. Measuring massive multitask language understanding. arXiv                      Learning, 2020.
+     preprint arXiv:2009.03300 (2020).                                                        [26] Wang, D., Liu, B., Lu, R., Zhang, Z., and Zhu, S. Storellm: Energy efficient large
+[10] Hu, Q. J., Bieker, J., Li, X., Jiang, N., Keigwin, B., Ranganath, G., Keutzer, K.,            language model inference with permanently pre-stored attention matrices. In
+     and Upadhyay, S. K. Routerbench: A benchmark for multi-llm routing system.                    Proceedings of the 16th ACM International Conference on Future and Sustainable
+     arXiv preprint arXiv:2403.12031 (2024).                                                       Energy Systems (2025), pp. 398–406.
+[11] Jiang, D., Lu, Y., Li, Z., Lyu, Z., Nie, P., Wang, H., Su, A., Chen, H., Zou, K., Du,    [27] Wilkins, G., Keshav, S., and Mortier, R. Hybrid heterogeneous clusters can
+     C., et al. Verltool: Towards holistic agentic reinforcement learning with tool                lower the energy consumption of llm inference workloads. In Proceedings of the
+     use. arXiv preprint arXiv:2509.01055 (2025).                                                  15th ACM international conference on future and sustainable energy systems (2024),
+[12] Jitkrittum, W., Narasimhan, H., Rawat, A. S., Juneja, J., Wang, C., Wang, Z.,                 pp. 506–513.
+     Go, A., Lee, C.-Y., Shenoy, P., Panigrahy, R., et al. Universal model routing for        [28] Yang, J., Hou, B., Wei, W., Bao, Y., and Chang, S. Ares: Adaptive reasoning
+     efficient llm inference. In International Conference on Learning Representations              effort selection for efficient llm agents. arXiv preprint arXiv:2603.07915 (2026).
+     (2026), vol. 2026, pp. 10169–10218.                                                      [29] You, J., Chung, J.-W., and Chowdhury, M. Zeus: Understanding and optimizing
+[13] Li, H., Zhang, Y., Guo, Z., Wang, C., Tang, S., Zhang, Q., Chen, Y., Qi, B., Ye, P.,          { GPU } energy consumption of { DNN } training. In 20th USENIX Symposium on
+     Bai, L., et al. Llmrouterbench: A massive benchmark and unified framework                     Networked Systems Design and Implementation (NSDI 23) (2023), pp. 119–139.
+     for llm routing. In Findings of the Association for Computational Linguistics: ACL       [30] Yu, Q., Zhang, Z., Zhu, R., Yuan, Y., Zuo, X., Yue, Y., Dai, W., Fan, T., Liu, G.,
+     2026 (2026), pp. 37733–37754.                                                                 Liu, L., et al. Dapo: An open-source llm reinforcement learning system at scale.
+[14] Li, L., Chu, W., Langford, J., and Schapire, R. E. A contextual-bandit approach to            Advances in Neural Information Processing Systems 38 (2026), 113222–113244.
+     personalized news article recommendation. In Proceedings of the 19th international       [31] Zellers, R., Holtzman, A., Bisk, Y., Farhadi, A., and Choi, Y. Hellaswag: Can
+     conference on World wide web (2010), pp. 661–670.                                             a machine really finish your sentence? In Proceedings of the 57th annual meeting
+[15] Li, Y., Mughees, M., Chen, Y., and Li, Y. R. The unseen ai disruptions for power              of the association for computational linguistics (2019), pp. 4791–4800.
+     grids: Llm-induced transients. arXiv preprint arXiv:2409.11416 (2024).                   [32] Zhao, H., Yan, Y., Shen, Y., Xu, H., Zhang, W., Song, K., Shao, J., Lu, W., Xiao,
+[16] Lightman, H., Kosaraju, V., Burda, Y., Edwards, H., Baker, B., Lee, T., Leike,                J., and Zhuang, Y. Let lrms break free from overthinking via self-braking tuning.
+     J., Schulman, J., Sutskever, I., and Cobbe, K. Let’s verify step by step. In                  Advances in Neural Information Processing Systems 38 (2026), 1861–1887.
+     International Conference on Learning Representations (2024), vol. 2024, pp. 39578–       [33] Ziller, T., Ilager, S., Tundo, A., Bartocci, E., Mariani, L., and Brandic, I.
+     39601.                                                                                        Greenserv: Energy-efficient context-aware dynamic routing for multi-model llm
+[17] Luccioni, S., Jernite, Y., and Strubell, E. Power hungry processing: Watts                    inference. arXiv preprint arXiv:2601.17551 (2026).
+     driving the cost of ai deployment? In Proceedings of the 2024 ACM conference on
+     fairness, accountability, and transparency (2024), pp. 85–99.
+[18] Luo, X., Zhang, Y., He, Z., Wang, Z., Zhao, S., Li, D., Qiu, L. K., and Yang, Y.
+     Agent lightning: Train any ai agents with reinforcement learning. arXiv preprint
+     arXiv:2508.03680 (2025).
+[19] Ong, I., Almahairi, A., Wu, V., Chiang, W.-L., Wu, T., Gonzalez, J. E., Kadous,
+     M., and Stoica, I. Routellm: Learning to route llms from preference data. In
+     International Conference on Learning Representations (2025), vol. 2025, pp. 34433–
+     34448.
+[20] Oviedo, F., Kazhamiaka, F., Choukse, E., Kim, A., Luers, A., Nakagawa, M.,
+     Bianchini, R., and Ferres, J. M. L. Energy use of ai inference, efficiency pathways,
+Preprint, In Submission, Publication time, Publishing venue                                                                        Siddiqui et al.
+
+
+A     Simulation Details                                                     Table 6 orders the TRL sweep by mean answer energy. Matched
+Table 5 lists how many questions we collected per benchmark and          𝜆𝑒 =0.3 is cheap and collapsed (57.3% at 297 J). Matched 𝜆𝑒 =0.7 stays
+how they split into train and held-out. We originally collected          below 44% accuracy. The 0.5→0.4 family occupies the mid band.
+3,000 tournament items. Before building the final evaluation set         KL-GRPO step 1500 is the highest-accuracy run in that family at
+we dropped 37 questions where at least one pool model failed             60.9% and 1691.9 J. GRPO step 750 is the cheaper 0.5→0.4 operating
+to load or return a usable log, so those incomplete items never          point at 58.4% and 811.8 J. Runs warmed from SFT (𝜆𝑒 =1.0) jump
+enter train or held-out scoring. The retained mix is 2,050 train and     to about 74% accuracy at more than 5 kJ because that warm start
+913 held-out questions. Train prefixes and held-out suffixes are         is the accuracy-oracle policy, not a hybrid 𝜆𝑒 =1.0 label set. Table 7
+benchmark-specific as in the table. Every retained question was run      makes the same split at SFT. Hybrid warm starts sit near 45–54%
+through all nine answer models to build the offline correctness and      and 0.75–0.82 kJ. SFT (𝜆𝑒 =1.0) is sft_acc at 73.8% and 4706.6 J.
+energy logs used for oracle labeling, SFT, RL, and replay evaluation.        Table 8 is the pool profile that those policies draw from. On held-
+                                                                         out testing, Always-Qwen2.5-7B is 64.0% at 281.6 J, but BBH is only
+                                                                         26.2%, indicating Qwen2.5-7B’s imbalanced performance across
+Table 5: Number of questions per benchmark used for train-               benchmarks. DeepSeek-R1-8B is the strongest overall arm (79.1%),
+ing and held-out evaluation. Collected counts are before re-             but also comes as the expensive always-medium baseline (4127.9 J).
+moving 37 incomplete tournament items.                                   DeepSeek-R1-32B is weaker than R1-8B on BBH (27.6% versus
+                                                                         69.7%) despite higher energy. Train and held-out accuracy ranks
+         Benchmark              Collected        Train        Held-out   are similar. Train energy is higher because long MATH generations
+                                                                         are more common in the train prefix.
+         MMLU                        475           325          149
+                                                                             Figure 10 repeats the four-question layout of Fig. 5 on a later
+         GSM8K                       473           325          144
+                                                                         A100-SXM4-80GB session using the KL-GRPO step 1500 of a dif-
+         BBH                         472           325          145
+                                                                         ferent KL beta variation and the matching SFT eval. The KL-GRPO
+         ARC Challenge               472           325          147
+                                                                         controller is still about 0.8 s and here about 27–32 J. SFT is still
+         HellaSwag                   472           325          147
+                                                                         about 2.8 s and about 470–560 J. Answer traces for HumanEval
+         MATH-500                    472           325          122
+                                                                         q149 and ARC q438 overlap because both policies pick the same
+         HumanEval                   164           100           59
+                                                                         model. The large SFT fill is extra controller tokens, not a different
+         Total                     3,000         2,050          913      GPU. The two figures disagree on absolute watts because board
+                                                                         occupancy differed across sessions on the same SKU. Controller
+                                                                         energy is therefore a mild add-on to Table 2, not a reason to move
+                                                                         the main comparison off answer joules.
+B     Additional Simulation Results
+The duration plots explain why KL-GRPO step 1500 is cheaper
+than UniRoute at almost the same held-out accuracy. Figure 7
+shows that 564 of 913 KL-GRPO answers finish in 0–5 s, versus
+212 for UniRoute, while UniRoute places 307 items in the 15–30 s
+band against 114 for KL-GRPO. The stacks are model-specific. KL-
+GRPO fills the short bins with Qwen2.5-1.5B, Gemma2-2B, and
+Qwen2.5-7B. UniRoute fills the 15–30 s band with DeepSeek-R1-8B
+and DeepSeek-R1-32B. Neither policy uses many calls above 60 s
+(27 versus 16). Figure 6 splits the same bins by task. KL-GRPO’s
+short bin is mostly GSM8K, ARC, and HellaSwag. UniRoute’s 5–
+8 s peak is BBH-heavy, and its 15–30 s peak mixes MMLU, ARC,
+and HellaSwag. MATH-500 and HumanEval dominate the 30 s and
+longer bands for both policies, which is why a minority of items
+still drive mean energy.
+    Figure 8 shows two cases where the controller picks a small
+correct arm instead of a large one. GSM8K q448 goes to Qwen2.5-
+1.5B at 87.6 J. MMLU q358 goes to Gemma2-2B at 108.8 J. The traces
+are illustrative. The written reasons are generic and should not be
+read as causal explanations of the policy.
+    Figure 9 is the task-conditional view of the same mix. KL-GRPO
+step 1500 uses Qwen2.5-1.5B on GSM8K, DeepSeek-R1-8B on MATH-
+500, and Gemma2-2B on ARC. GRPO step 750 is 7B-heavy on
+GSM8K and MATH and Gemma-heavy on ARC. SFT still puts mass
+on Qwen2.5-0.5B on GSM8K. RouteLLM stays on R1-32B. GRPO
+𝜆𝑒 =0.3 locks onto Llama 3.1 8B on every task. That is why aggregate
+mid-band rows can hide collapse or under-routing.
+Measured Joules, Learned Routes: Learning to Route for Energy-Efficient LLM Serving                           Preprint, In Submission, Publication time, Publishing venue
+
+
+
+
+Figure 6: Held-out answer-duration band counts by bench-                              Figure 7: Held-out answer-duration band counts aggregated
+mark for KL-GRPO step 1500 and UniRoute.                                              over all benchmarks for KL-GRPO step 1500 and UniRoute.
+Example 1. GSM8K, question 448.                                                       Example 2. MMLU, question 358.
+A salesman bought 48 sneakers for $576. He sold 17 at a Monday flash sale for $20     Why does the sky appear blue? (multiple choice; correct option D: molecules scatter
+each and the remaining 31 to a department store for $25 each. What was his profit?    blue light more effectively than red light.)
+
+ Qwen2.5-1.5B (correct)                                                      87.6 J    Gemma2-2B (correct)                                                      108.8 J
+ Controller. Choice: B                                                                 Controller. Choice: E
+ REASONING: The chosen model (qwen2.5:1.5b) has been shown to perform well on          REASONING: The chosen model (gemma2:2b) is known for its large language model
+ tasks involving financial calculations.                                               capacity.
+ Answer. Cost per pair $576/48 = $12. Flash sale 17 × $20 = $340. Store 31 × $25 =     Answer. Blue light is scattered more by air molecules than other colors.
+ $775. Profit $340 + $775 − $576 = $539.                                               Final answer: D
+ Final answer: 539
+
+
+Figure 8: Two held-out routing examples. GSM8K q448 to Qwen2.5-1.5B (87.6 J). MMLU q358 to Gemma2-2B (108.8 J). Controller
+text is from a free-form run. Answers and joules are tournament logs.
+Preprint, In Submission, Publication time, Publishing venue                                                                       Siddiqui et al.
+
+
+
+
+Figure 9: Held-out model-selection mix on GSM8K, MATH-500, and ARC Challenge for the non-always policies. KL-GRPO
+step 1500 is mostly Qwen2.5-1.5B on GSM8K, DeepSeek-R1-8B on MATH-500, and Gemma2-2B on ARC; GRPO step 750 is
+7B-heavy on GSM8K/MATH and Gemma-heavy on ARC; SFT still places mass on the 0.5B model on GSM8K. RouteLLM stays on
+R1-32B and GRPO 𝜆𝑒 =0.3 locks onto Llama 3.1 8B on every task.
+
+Table 6: TRL RL checkpoints from Table 2 and the blue-circle sweep in Fig. 4, ordered by increasing mean energy. Choice only
+means the controller is trained to emit a route letter (Choice: A) without a free-form reasoning line.
+
+                             Checkpoint                                                     Acc. Dur. (ms) Energy (J) Power (W)
+                             GRPO step 1000 (SFT 𝜆𝑒 =0.3, RL 𝜆𝑒 =0.3)                       0.573      6002       297.0   46.8
+                             GRPO step 750 (SFT 𝜆𝑒 =0.7, RL 𝜆𝑒 =0.7, run2)                  0.421     5634       354.7    30.4
+                             GRPO step 1000 (SFT 𝜆𝑒 =0.7, RL 𝜆𝑒 =0.7, run3)                 0.432      6821       561.8   31.8
+                             GRPO step 1500 (SFT 𝜆𝑒 =0.7, RL 𝜆𝑒 =0.7)                       0.384      6070       569.3   27.9
+                             KL-GRPO step 500 (SFT 𝜆𝑒 =0.7, RL 𝜆𝑒 =0.7)                     0.527      7286       648.7   45.5
+                             KL-GRPO step 1536 (SFT 𝜆𝑒 =0.3, RL 𝜆𝑒 =0.3)                    0.503      7410       719.2    44.4
+                             KL-GRPO step 500 (SFT 𝜆𝑒 =0.5, RL 𝜆𝑒 =0.4, choice only)        0.524      7987       786.6   46.0
+                             GRPO step 750 (SFT 𝜆𝑒 =0.5, RL 𝜆𝑒 =0.4, choice only)           0.584     7942       811.8    48.5
+                             KL-GRPO step 1750 (SFT 𝜆𝑒 =0.5, RL 𝜆𝑒 =0.4, choice only)       0.563      8703       986.8    50.9
+                             KL-GRPO step 500 (SFT 𝜆𝑒 =0.3, RL 𝜆𝑒 =0.3)                     0.549      9814      1296.8   48.6
+                             KL-GRPO step 500 (SFT 𝜆𝑒 =0.5, RL 𝜆𝑒 =0.4)                     0.591     10932      1339.8   47.1
+                             KL-GRPO step 500 (SFT 𝜆𝑒 =0.2, RL 𝜆𝑒 =0.2)                     0.552     11809      1526.8   49.8
+                             GRPO step 1500 (SFT 𝜆𝑒 =0.5, RL 𝜆𝑒 =0.4, choice only)          0.581     11860      1588.5   54.8
+                             GRPO step 1000 (SFT 𝜆𝑒 =0.5, RL 𝜆𝑒 =0.4)                       0.575     12561      1599.5   49.2
+                             KL-GRPO step 1500 (SFT 𝜆𝑒 =0.5, RL 𝜆𝑒 =0.4)                    0.609     13118      1691.9   55.2
+                             GRPO step 1750 (SFT 𝜆𝑒 =0.5, RL 𝜆𝑒 =0.4, choice only)          0.589     11764      1796.2   78.9
+                             GRPO step 1250 (SFT 𝜆𝑒 =0.2, RL 𝜆𝑒 =0.2)                       0.590     14076      1875.9   52.9
+                             GRPO step 2000 (SFT 𝜆𝑒 =1.0, RL 𝜆𝑒 =0.3)                       0.744     25574      5033.7   170.9
+                             GRPO step 1250 (SFT 𝜆𝑒 =1.0, RL 𝜆𝑒 =0.6)                       0.736     25581      5051.1   173.5
+                             GRPO step 500 (SFT 𝜆𝑒 =1.0, RL 𝜆𝑒 =1.0)                        0.738     25825      5126.7   174.2
+
+Table 7: SFT warm-start checkpoints for the TRL sweep and Table 2. The labelled SFT 𝜆𝑒 =0.5 marker in Fig. 4 matches the 𝜆𝑒 =0.5
+row. SFT (𝜆𝑒 =1.0) is the accuracy-oracle warm start sft_acc, not a hybrid 𝜆𝑒 =1.0 label set.
+
+                                              Checkpoint                   Acc.    Dur. (ms)   Energy (J)     Power (W)
+                                              SFT (𝜆𝑒 =0.7)                0.468    7517            749.9       45.5
+                                              SFT (𝜆𝑒 =0.3)                0.456    7588            776.7       45.0
+                                              SFT (𝜆𝑒 =0.5, choice only)   0.544    7912            779.9       47.0
+                                              SFT (𝜆𝑒 =0.5)                0.502    7821            822.8       45.9
+                                              SFT (𝜆𝑒 =1.0)                0.738    24414           4706.6      160.3
+Measured Joules, Learned Routes: Learning to Route for Energy-Efficient LLM Serving                    Preprint, In Submission, Publication time, Publishing venue
+
+
+ Table 8: Held-out per-model accuracy (%) and mean effective answer energy (J) on 913 questions. Overall is item-weighted.
+
+
+ Model                                    MMLU GSM8K BBH                              ARC HellaSwag MATH-500 HumanEval Overall
+ Qwen 2.5 0.5B               Acc.           14.8           27.1         2.1           35.4     20.4          17.2                  10.2                18.9
+                             Energy         116.5          91.1         62.7          72.0     45.5          167.6                 110.3               91.8
+ Qwen 2.5 1.5B               Acc.           37.6          59.0          8.3           68.7     44.9          32.8                  30.5               41.4
+                             Energy         126.5         129.7         84.0          92.9     66.1          226.7                 105.0              117.1
+ Qwen 2.5 3B                 Acc.           53.7          64.6         11.0            74.8   59.9           49.2                  33.9               51.2
+                             Energy         198.4         233.5        195.3          136.7   124.4          497.6                 167.7              219.6
+ Phi-3 Mini 3.8B             Acc.           49.0          50.0          6.2            78.9   55.1           18.0                  20.3               42.2
+                             Energy         236.1         297.0        233.8          177.5   172.3          471.4                 246.7              257.8
+ Gemma 2 2B                  Acc.           38.3          55.6         10.3           74.8     56.5          20.5                   25.4              42.2
+                             Energy         108.5         141.3        100.6          63.2     46.4          227.1                  92.1              109.9
+ Qwen 2.5 7B                 Acc.           59.1          84.0         26.2            84.4   61.9           67.2                  67.8               64.0
+                             Energy         219.9         311.6        263.4          149.2   141.0          701.0                 221.5              281.6
+ Llama 3.1 8B                Acc.           50.3          81.2         37.9            78.9   57.8           36.9                  50.8               57.3
+                             Energy         263.4         331.9        305.8          204.4   176.6          571.4                 238.0              297.0
+ DeepSeek-R1 8B              Acc.    59.7                 92.4          69.7   93.2            70.7           86.1                 89.8               79.1
+                             Energy 2997.6               3318.5        3626.6 2095.0          3744.1         8882.8               6379.1             4127.9
+ DeepSeek-R1 32B Acc.    65.1                             89.6          27.6   92.5            72.8           86.9                 94.9               73.5
+                 Energy 3874.6                           2354.2        4403.3 3276.1          3750.8         9080.4               16475.5            5112.4
+
+   Table 9: Train per-model accuracy (%) and mean effective answer energy (J) on 2,050 questions. Overall is item-weighted.
+
+
+ Model                                    MMLU GSM8K BBH                              ARC HellaSwag MATH-500 HumanEval Overall
+ Qwen 2.5 0.5B               Acc.           20.9          34.5          6.8           29.5     29.5           11.7                 30.0               22.5
+                             Energy         125.8         300.7        859.4          63.4     57.6          2063.2                117.1              555.8
+ Qwen 2.5 1.5B               Acc.           42.5          61.5         18.8           65.5     40.0           32.0                 64.0               44.4
+                             Energy         151.3         888.4        803.3          80.4     72.9          2000.3                100.8              638.5
+ Qwen 2.5 3B                 Acc.           45.8          52.0         23.7            71.7   56.6            46.2                 52.0               49.5
+                             Energy         203.6         250.4        698.4          129.4   135.1          1198.4                172.6              423.1
+ Phi-3 Mini 3.8B             Acc.           41.8          58.5          16.9   80.9           55.4            11.1                 30.0               43.4
+                             Energy         249.5        1806.7        4574.7 167.4           181.6          2971.3                238.2             1589.2
+ Gemma 2 2B                  Acc.           40.9          51.7          21.2          71.1     53.5           14.8                 45.0               42.3
+                             Energy         112.5         153.5         92.3          53.1     56.2          1740.8                111.5              355.5
+ Qwen 2.5 7B                 Acc.           59.4          86.2         24.6            88.3   64.6            59.4                 70.0               64.0
+                             Energy         273.4         338.7        241.0          137.0   159.4          1292.8                213.4              397.6
+ Llama 3.1 8B                Acc.           43.7          76.6          40.6   80.9           55.4           31.4                  56.0               54.8
+                             Energy         336.8        1242.2        1905.0 192.4           188.0         16106.0                223.4             3176.9
+ DeepSeek-R1 8B              Acc.    66.8                 95.1          71.4   93.2            72.9          85.8                  85.0               81.1
+                             Energy 3812.9               3586.1        5815.8 2163.6          4468.3        13004.1               8476.1             5621.5
+ DeepSeek-R1 32B Acc.    70.8                             94.2          32.6   94.5            69.8          79.1                  93.0               74.4
+                 Energy 4981.8                           2448.9        6337.2 3322.3          3862.0        12974.5               13168.3            6021.0
+Preprint, In Submission, Publication time, Publishing venue                                                       Siddiqui et al.
+
+
+
+
+Figure 10: Same four held-out questions as Fig. 5 on a later NVIDIA A100-SXM4-80,GB session. KL-GRPO step 1500 of a different
+KL beta variation versus SFT. Router energy is about 30 J for KL-GRPO and a few hundred joules for the longer SFT decode.
+Answer curves reuse tournament logs.
+

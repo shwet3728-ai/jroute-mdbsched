@@ -1,0 +1,53 @@
+PHASES 2-3: LITERATURE RESEARCH & PROBLEM FORMULATION
+
+LITERATURE RESEARCH SUMMARY:
+
+PRIMARY REFERENCE (Formatting):
+"Energy-Aware Scheduling for Serverless LLM Serving on Shared GPUs" 
+(arXiv:2606.30391v1) - Two-column layout, Linux Libertine typography, 
+19 pages, US Letter, justified text, academic conference format
+
+SECONDARY REFERENCE (Math/Formulation):
+"Measured Joules, Learned Routes: Learning to Route for Energy-Efficient LLM Serving" 
+(arXiv:2609.23085v1) - 16 pages, ACM-style, mathematical notation, 
+energy-routing formulations, GPU energy profiling, GRPO training
+
+KEY PRIOR WORK IDENTIFIED:
+
+1. FrugalGPT - Query routing based on cost-accuracy tradeoff
+2. RouteLLM - Binary strong-weak router from preference data
+3. Unified Routing/Cascading - Multi-stage routing with quality thresholds
+4. GUIDE - Gradient-based unified decision engine
+5. vLLM/PagedAttention - Paging and attention optimization
+6. SGLang/RadixAttention - Radix tree attention
+7. PEEK - Predictive Queue-Informed KV Cache
+8. Feather - Energy-aware serving
+9. HAServe - Hybrid attention scheduling
+10. CacheWeaver - Cache-aware evidence ordering
+11. Festina (conference paper) - Our target's conceptual cousin, two-tier control plane
+12. GreenServ - Energy-aware bandit routing
+13. ARES - Adaptive reasoning effort selection
+14. RouterBench - Benchmark for multi-LLM routing
+15. K-NN routing - Neighbor-based model selection
+16. UniRoute - Universal model routing
+17. Smoothie - Label-free language model routing
+18. GreenServ - Energy-aware context-aware dynamic routing
+18. Cost-Aware Model Orchestration (CAMO) - Our ParkEase reference PDF
+19. RouterBench - Multi-LLM routing benchmark
+
+RESEARCH GAPS CONFIRMED IN LITERATURE:
+- Existing routers optimize accuracy, embedding similarity, or API-style cost proxies
+- None explicitly minimize end-to-end energy per correct answer with quality constraint
+- Most do not jointly enforce quality threshold and energy optimization
+- DVFS-based approaches don't account for model placement, frequency affinity, SM availability
+- Prior work assumes dedicated GPU per model, not shared-GPU multiplexing
+- Phase-aware adaptation (prefill/decode) is underexplored in shared-GPU settings
+- Scale-in migration lacks frequency-affinity awareness and EWR metrics
+
+MATHEMATICAL FOUNDATIONS REQUIRED:
+- Optimization theory (constrained minimization)
+- Probability and statistics (correctness probability calibration)
+- Queueing theory (TTFT/TBT SLO constraints)
+- Energy models (CMOS, data movement, memory hierarchy)
+- Probability distributions (correctness calibration)
+- Complexity analysis

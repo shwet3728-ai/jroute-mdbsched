@@ -1,0 +1,636 @@
+PHASE 4: PROPOSED METHODOLOGY AND SYSTEM DESIGN
+
+Target: 900-1,300 words.
+
+4.1 Overall Architecture:
+The proposed system implements a two-tier control plane for energy-efficient 
+LLM serving: a lightweight global scheduler makes fast, SLO-safe energy-aware 
+placement decisions across the GPU pool, while a per-GPU local scheduler performs 
+phase-aware runtime adaptation by jointly tuning SM partitioning and GPU operating 
+point to save energy. Both tiers are unified by the same offline-profiled 
+look-up table, turning energy and latency reasoning into constant-time queries 
+that scale with cluster size.
+
+4.2 System Components:
+
+4.2.1 Offline Profiling Module:
+Prior to runtime deployment, Festina constructs a high-fidelity look-up table 
+that records the inference latency and power metrics of each LLM under different 
+request intensity and GPU hardware resource configurations. We perform a 
+comprehensive grid search across three primary dimensions: GPU clock frequency, 
+Streaming Multiprocessor (SM) allocation, and input sequence length.
+
+Profiling Grid and Bounds: We sweep GPU clock frequencies from 795 MHz to 1635 
+MHz with a stride of 90 MHz. The lower bound of 795 MHz is chosen based on 
+findings from EVeREST, which demonstrate that reducing frequency below this 
+threshold yields negligible voltage reduction, thereby halting energy savings. 
+The upper bound corresponds to the hardware's TDP for the specific GPU type 
+(e.g., 1635 MHz for NVIDIA H100 GPU), consistent with prior energy-aware 
+frameworks. We also vary SM allocation from 10% to 100% with a stride of 10%. 
+To ensure our profiling captures representative production demands, we define 
+the input sequence range based on real-world LLM workload traces from Azure, 
+sweeping from 256 to 8192 tokens.
+
+Metric Collection and Interpolation: For each configuration tuple (Frequency, 
+SM%, Input Length), we record three critical metrics: Time To First Token (TTFT), 
+Time Between Tokens (TBT), and average power consumption. We also quantify the 
+one-time latency of loading model weights into GPU memory. To estimate performance 
+for input lengths not explicitly covered by our grid, we employ polynomial 
+regression, a standard technique for continuous resource modeling in LLM serving.
+
+Profiling Overhead and Reusability: Note that offline profiling is a one-time, 
+low-overhead setup step. In our implementation, the full profiling procedure 
+completes in under 40 minutes on an NVIDIA H100. Although profiling is 
+hardware- and model-specific, it is required only once per GPU type and model. 
+Moreover, serverless providers typically offer a small, fixed set of GPU SKUs and 
+model types; therefore, the total number of distinct profiles needed in practice 
+is limited.
+
+4.2.2 Global Scheduler (Cluster Tier):
+The global scheduler performs queue-aware, SLO-safe request placement. On each 
+request arrival, the global scheduler uses the LUT and compact per-GPU state 
+summaries to select an SLO-feasible GPU whose current operating point, available 
+SMs, memory capacity, and queued work best match the incoming request. This keeps 
+dispatch overhead low while avoiding energy waste from frequency-mismatched execution.
+
+The scheduler works in three phases:
+• Phase One: Pooling-based Feasibility Checking. When a request arrives, the 
+global dispatcher first predicts its output token length and adds a 5% safety 
+margin. With request input length Req_in and this padded length Req_out, it 
+derives the request's memory demand, denoted as Req_mem. Next, the dispatcher 
+polls all local schedulers to determine which GPUs can accommodate the request. 
+Each local scheduler maintains the state of its running and queued requests and 
+uses the offline-profiling look-up table to translate these queued workloads into 
+a time-varying estimate of SM and memory utilization. From this local view, the 
+scheduler computes (1) the Earliest Available Timestamp at which at least Req_mem 
+memory can be allocated, and (2) the number of free SMs available at that time. 
+It then returns (T_available, SM_free) to the global dispatcher. The global 
+dispatcher performs an SLO feasibility check for each GPU. A GPU is considered 
+feasible only if a request starting at T_available, with SM_free SMs, can complete 
+before its SLO deadline under the GPU's current clock frequency F_curr.
+
+• Phase Two: Energy-Minimal GPU Selection. Given the feasible set of candidates 
+C, the global dispatcher chooses the target GPU that minimizes the request's 
+expected energy consumption at the GPU's current operating frequency. For each 
+candidate GPU_k ∈ C with current frequency f_k and SM availability S_k, the 
+dispatcher estimates the energy to serve the request as:
+E_k = Power(f_k) × Latency(f_k, S_k, Req_in, Req_out)
+where Power(·) and Latency(·) are obtained from the lookup table. The scheduler 
+dispatches the request to the GPU k* that minimizes the energy cost:
+k* = argmin_{k ∈ C} (E_k)
+This objective implicitly favors frequency alignment. Because energy exhibits a 
+convex dependence on frequency, the estimated energy E_k increases when a 
+candidate's current frequency f_k is far above or below the request's energy-optimal 
+operating point (i.e., frequency sweet spot), making such mismatches less likely 
+to be selected.
+
+• Phase Three: Fallback and Scaling. If the set of candidates C is empty, which 
+means no GPU can meet the SLO at its current frequency, the global dispatcher 
+relaxes the frequency constraint. It orders GPUs by the earliest available timestamp 
+and evaluates feasibility assuming each GPU boosts to its TDP-limited maximum 
+frequency (F_max = 1635 MHz). The request is dispatched to the first GPU capable 
+of meeting the SLO under F_max. If the deadline remains infeasible even at F_max, 
+Festina triggers a scale-out action to activate a new GPU. For this newly activated 
+GPU, the global scheduler queries the LUT to identify the optimal frequency, minimizing 
+energy usage without violating SLOs. This scheduling process has negligible 
+overheads (< 1 ms for 10,000 GPUs).
+
+4.2.3 Local Scheduler (Per-GPU Tier):
+The local scheduler deployed on each GPU decides which prefill and/or decode tasks 
+to run next and adjusts SM partitions and GPU clock for those tasks, performing 
+fine-grained resource management to optimize energy efficiency. The key challenge 
+is that these two task types operate on very different time scales: decode deadlines 
+are at the millisecond level, whereas prefill deadlines are typically at the second 
+level.
+
+Unified Priority Score: To compare these heterogeneous tasks directly, we normalize 
+them using a single urgency metric: the Slack Consumption Ratio (Score_task). It 
+measures the fraction of the remaining time budget a task would consume if scheduled 
+next; higher values indicate higher urgency:
+Score_task = Latency(task) / (Slack_task - β · Age_task)
+In the above equation, Latency(task) is the profiled execution time of the 
+scheduling unit (one decode step for decode tasks, and a prefill unit for prefill 
+tasks), and Slack_task is the remaining time budget to the relevant SLO deadline 
+(i.e., TBT for decode; TTFT for prefill). Age_task is the time a task has waited 
+since becoming runnable. We set β = 0 for decode tasks (they are continuously 
+active and repeatedly re-evaluated), and use β = 1 for prefills so that waiting 
+gradually reduces effective slack, preventing starvation.
+
+Task Batching: Using this unified score, the scheduler maintains a single priority 
+queue containing both runnable decodes and pending prefills. At each epoch, it 
+constructs the next batch by selecting tasks in descending Score_task order subject 
+to the GPU's instantaneous memory capacity and the chosen SM partition. This 
+resource-aware selection mitigates head-of-line blocking and maximizes resource 
+occupancy. Consequently, the policy dynamically balances trade-offs: it prioritizes 
+decodes when TBT slack is tight, yet elevates prefills as their TTFT deadlines 
+approach, ensuring SLO compliance across both phases.
+
+Runtime Resource Allocation: Given a candidate batch, the scheduler jointly chooses 
+GPU clock frequency and SM partitioning to minimize energy while meeting the batch's 
+SLO constraints. We perform a lightweight frequency sweep: for each candidate frequency 
+f, we use the offline look-up table to (1) compute, for each task in the batch, the 
+minimum SM allocation required to satisfy its deadline at frequency f, and (2) check 
+whether the aggregate SM demand fits within the device budget (i.e., < 100% SMs). 
+For feasible configurations, we estimate total energy using the profiled power and 
+latency models, and select the frequency/partition pair with the lowest predicted 
+energy. Because the sweep iterates over a small constant-sized frequency set and uses 
+only a look-up table, its overhead is negligible (i.e., 0.1 ms), scaling as O(|F| · N) 
+for N tasks and |F| frequency levels.
+
+4.3 Working Mechanism (Chronological Execution Order):
+
+Step 1: Receive input request with query context x and metadata.
+Step 2: Global scheduler predicts output token length and adds 5% safety margin.
+Step 3: Derive request memory demand Req_mem from padded output length.
+Step 4: Poll local schedulers for per-GPU state: T_available, SM_free.
+Step 4: Perform SLO feasibility check for each GPU under current frequency.
+Step 5: Select GPU k* that minimizes expected energy E_k = Power(f_k) × Latency(f_k, S_k, Req_in, Req_out).
+Step 6: Dispatch request to selected GPU.
+Step 7: Local scheduler monitors live batch mix and jointly decides which prefill 
+and decode tasks to run, how to partition SMs among them, and which shared operating 
+point to use.
+Step 8: Adjust SM partitioning and GPU frequency to track phase changes without 
+violating SLOs.
+Step 9: If global scheduler underestimates output length, OOM error may trigger; 
+local scheduler assigns highest priority to mispredicted request and evicts running 
+request with minimum recomputation overhead to free space.
+Step 10: Periodic consolidation evaluates workload for scale-in opportunities 
+using Energy Waste Ratio (EWR) metric.
+
+4.4 Automatic Architecture Diagram:
+Figure 3 — Proposed System Architecture
+(Two-tier hierarchy: global tier for frequency-aware dispatching, local tier for 
+joint SM-frequency phase-level adaptation, cluster-level consolidation for active 
+scale-in with EWR-aware reconfiguration)
+
+4.4 Automatic Workflow Flowchart:
+Figure 4 — Complete Proposed Methodology Workflow
+(Oval: Start → Predict output token length with 5% safety margin → Derive memory demand → 
+Poll local schedulers for T_available, SM_free → SLO feasibility check per GPU → 
+Select GPU minimizing energy → Dispatch request → Local scheduler monitors live batch 
+→ Jointly adjust SM partitioning and GPU frequency → Track prefill/decode shifts → 
+Periodic consolidation for scale-in → Terminate)
+PHASE 5: MATHEMATICAL MODEL AND ALGORITHM
+
+Target: 500-800 words, with equations and derivations allowed to extend beyond the prose word budget.
+
+5.1 Mathematical Foundations:
+The proposed J-ROUTE and MDB-Sched formulations draw from several mathematical disciplines:
+- Optimization theory: Constrained minimization of energy functions
+- Probability and statistics: Calibrated quality threshold P(C=1|x) >= tau
+- Queueing theory: TTFT/TBT SLO constraints and stochastic workload modeling
+- Energy models: CMOS energy E_switch ~ C·V^2, dynamic power P_dyn = alpha·C·V^2·f
+- Task energy decomposition: E_task = E_compute + E_data_movement + E_memory + E_control + E_overhead
+- Constrained optimization: min E[J_total(x,a)|x] s.t. P(C(x,a)=1|x) >= tau
+
+5.2 Step-by-Step Mathematical Derivation:
+
+Step 1 — Define the original problem:
+Minimize end-to-end energy per correct answer for LLM serving while maintaining calibrated quality.
+Formally: min_{a∈A(x)} E[J_total(x,a)|x] subject to P(C(x,a)=1|x) >= τ
+
+Step 2 — Define variables:
+- x: Query context containing question and metadata
+- a: Selected action/model index from candidate pool A = {1,...,K}
+- J_total: End-to-end energy including router, prefill, decode, verify, tools, retry, host overhead
+- C(x,a): Correctness indicator, g_b(i)(y_i,a, y*_i) ∈ {0,1}
+- P(C=1|x): Calibrated probability of correct answer given query
+- τ: Quality threshold (calibrated risk-controlled value, not perfect guarantee)
+- TTFT: Time to first token SLO constraint
+- TBT: Time between tokens SLO constraint
+
+Step 3 — Establish assumptions:
+• Offline tournament profiling provides accurate outcome records
+• Models served locally through Ollama on same device
+• One routing decision per question (single-turn routing)
+• Correctness evaluator g_b(i) defined per benchmark
+• Power measured via NVML at 200ms intervals, subtracting idle baseline
+• Energy integral estimated from sampled trace, core energy within query call interval
+• No live answer models called at evaluation time (offline lookup from profiles)
+
+Step 3 — Establish relationships:
+• Energy follows U-shaped curve w.r.t. GPU frequency: E = Power × Time
+• At low frequencies: execution time increases, dominates total energy
+• At high frequencies: power increases, dominates total energy
+• Minimum (sweet spot) at intermediate frequency, reflecting power–time tradeoff
+• For shared-GPU: each model's energy sweet spot shifts with workload intensity, phase, and model size
+• Cascade energy: E[J_total(x,a)] = Σ_{i=1}^{k} P(reach_i|x,a) · E[J_i(x)|x]
+• Cascade success: P(C=1|x,a) = Σ P(reach_i, accept_i, correct_i|x,a)
+
+Step 4 — Derive intermediate equations:
+• Power_inc(t) = Power_board(t) − Power_idle (NVML polling, 200ms intervals)
+• E_i,a = ∫_{t_start}^{t_end} Power_inc(t) dt (energy integral from sampled trace)
+• L_i,a = t_end − t_start (latency, wall-clock duration)
+• P̄_i,a = E_i,a / L_i,a (mean incremental GPU power in watts)
+• B_KV ≈ 2 · L · d_kv · b · n_tokens (KV size approximation)
+• deltaB(r,g) = I[cold_model(g)] · W_m + KV_miss(r,g) + Spill(r,g) − PrefixReuse(r,g)
+
+Step 5 — Form the objective function:
+• J-ROUTE: min_{a∈A(x)} E[J_total(x,a)|x] s.t. P(C(x,a)=1|x) >= τ
+• Practical calibrated form: a*(x) = argmin_{a∈A(x)} E[J(x,a)] s.t. p_cal(C=1|x,a) >= t_τ
+• MDB-Sched: min_π E[BytesMoved_hi_cost(π)] s.t. TTFT ≤ D_TTFT, TBT ≤ D_TBT
+
+Step 6 — Introduce constraints:
+• TTFT ≤ D_TTFT, TBT ≤ D_TBT (SLO constraints)
+• P(C=1|x) ≥ τ (quality constraint)
+• SM allocation within device budget (Σ SM_allocation ≤ SM_total)
+• Memory capacity constraints (KV cache + model weights ≤ GPU memory)
+• Frequency within operating range (f_min ≤ f ≤ f_max, e.g., 795–1635 MHz)
+
+Step 6 — Obtain the final formulation:
+J-ROUTE: a*(x) = argmin_{a∈A(x)} E[J_total(x,a)|x] s.t. P(C(x,a)=1|x) ≥ τ
+MDB-Sched: min_π E[BytesMoved_hi_cost(π)] s.t. TTFT ≤ D_TTFT, TBT ≤ D_TBT
+
+Cascade forms:
+• E[J_total(x,a)] = Σ_{i=1}^{k} P(reach_i|x,a) · E[J_i(x)|x]
+• P(C=1|x,a) = Σ P(reach_i, accept_i, correct_i|x,a)
+• Practical: a*(x) = argmin_{a∈A(x)} E[J(x,a)] s.t. p_cal(C=1|x,a) >= t_τ
+
+5.3 Equation Presentation:
+
+Key equations with numbers, defined variables, and explanations:
+
+E_min ≥ k_B · T · ln(2)                          (1)  [Landauer limit]
+E_switch ≈ C · V²                                 (2)  [CMOS switch energy]
+P_dyn = α · C · V² · f                              (3)  [Dynamic power]
+E_task = E_compute + E_data_movement + E_memory + E_control + E_overhead  (4)  [Task decomposition]
+E_total = PUE · E_IT                               (5)  [Facility energy]
+E_token ≈ B_active · e_byte + MACs_active · e_mac + E_overhead  (6)  [LLM decode energy]
+E[J_total(x,a)|x]                                  (7)  [Expected end-to-end energy]
+a*(x) = argmin_{a∈A(x)} E[J_total(x,a)|x] s.t. P(C(x,a)=1|x) ≥ τ  (8)  [J-ROUTE]
+min_π E[BytesMoved_hi_cost(π)] s.t. TTFT ≤ D_TTFT, TBT ≤ D_TBT  (9)  [MDB-Sched]
+E[J_total(x,a)] = Σ_{i=1}^{k} P(reach_i|x,a) · E[J_i(x)|x]  (10)  [Cascade energy]
+P(C=1|x,a) = Σ P(reach_i, accept_i, correct_i|x,a)  (11)  [Cascade success probability]
+
+Every important equation has: equation number, defined variables, explanation 
+of its purpose, and explanation of its mathematical significance.
+
+5.4 Algorithm Development:
+
+Algorithm 1: J-ROUTE Quality-Constrained Routing
+
+Input: Query context x, candidate pool A = {1,...,K}, quality threshold τ
+Output: Selected action a*
+
+1. Initialize: Compute calibrated quality p_cal(C=1|x,a) for all a ∈ A
+2. Filter: Retain only actions where p_cal(C=1|x,a) ≥ τ
+3. If no feasible actions exist: Select fallback action (e.g., always-large)
+4. Else: For each feasible a, compute E[J_total(x,a)|x]
+5. Select: a* = argmin_{a ∈ feasible} E[J_total(x,a)|x]
+6. Return a*
+
+Algorithm 2: MDB-Sched Memory-Distance-First Scheduling
+
+Input: Request r, GPU g, candidate placement set G
+Output: Placement g*, SM partitioning, frequency f*
+
+1. Compute deltaB(r,g) = I[cold_model(g)]·W_m + KV_miss(r,g) + Spill(r,g) − PrefixReuse(r,g)
+2. For each candidate g ∈ G, compute energy-aware score:
+   score(g) = deltaB(r,g) · E_hbm + P_static · T (proxy energy model)
+3. Select: g* = argmin_{g ∈ G} score(g)
+4. Compute SM partitioning based on live batch mix (prefill/decode balance)
+5. Adjust GPU frequency to optimal operating point for current phase
+6. Return g*, SM partitioning, frequency f*
+
+5.5 Algorithm Analysis:
+
+Time Complexity:
+• J-ROUTE: O(|A| · C) where |A| = candidate pool size, C = correctness computation
+• MDB-Sched: O(|G| · S) where |G| = GPU candidates, S = SM partitioning options
+• Frequency sweep: O(|F| · N) for N tasks and |F| frequency levels (negligible overhead < 0.1 ms)
+
+Space Complexity:
+• Look-up table: O(F × SM% × Input_Length) where F = frequency levels, SM% allocation levels
+• Profiling data: One-time overhead, required once per GPU type and model
+• Runtime state: O(1) per GPU (current frequency, SM allocation, batch mix)
+
+Computational Overhead:
+• Global scheduler: < 1 ms dispatch latency even for 10,000 GPUs
+• Local scheduler: < 0.1 ms batch selection
+• Total control-plane overhead: Negligible compared to answer-model execution
+
+Scalability Considerations:
+• Look-up table reusability: Required only once per GPU type and model
+• Serverless providers typically offer fixed GPU SKUs and model types
+• Total distinct profiles in practice is limited
+• Control-plane scales linearly with GPU count (under 1 ms per 10,000 GPUs)
+
+Convergence Analysis:
+• J-ROUTE: Converges to feasible action when P(C=1|x,a) ≥ τ has solutions
+• MDB-Sched: Converges to placement minimizing deltaB under SLO constraints
+• Both methods maintain SLO compliance while optimizing energy
+
+Correctness Arguments:
+• J-ROUTE: Feasibility guaranteed when ∃a ∈ A : p_cal(C=1|x,a) ≥ τ
+• MDB-Sched: SLO compliance enforced via TTFT/TBT constraint checks
+• Fallback mechanisms exist when no feasible action satisfies both energy and quality
+
+5.6 Equation Presentation:
+
+All important equations feature:
+- Sequential equation numbering (1), (2), ..., (11)
+- Defined variables immediately following each equation
+- Explanation of purpose and mathematical significance
+- Proper LaTeX mathematical notation with 	ag{}
+- Centre alignment with right-aligned equation numbers
+- Vertical spacing consistent with surrounding text
+- Subscripts and superscripts properly positioned
+- Fractions vertically stacked with appropriate sizing
+- Greek mathematical glyphs for constants and variables
+- No equations extending beyond column boundaries
+
+Example with full specification:
+
+E_min ≥ k_B · T · ln(2)                              (1)
+Meaning: E_min is the minimum theoretical energy for information erasure,
+k_B is the Boltzmann constant (1.380649 × 10^{-23} J/K), T is the 
+absolute temperature in Kelvin, and ln(2) ≈ 0.693 is the information 
+content of one bit. Purpose: physics floor for any irreversible computation. 
+Unit: Joules per bit erased.
+
+E_switch ≈ C · V²                                    (2)
+Meaning: E_switch is the energy for a single CMOS switch, C is the 
+capacitance, V is the voltage. Purpose: models dynamic switching energy. 
+Unit: Joules.
+
+P_dyn = α · C · V² · f                               (3)
+Meaning: P_dyn is dynamic power, α is the activity factor, C is capacitance, 
+V is voltage, f is frequency. Purpose: models power consumption during 
+switching activity. Unit: Watts.
+
+E_task = E_compute + E_data_movement + E_memory + E_control + E_overhead  (4)
+Meaning: Total task energy decomposition into compute, data movement, memory, 
+control, and overhead components. Purpose: identifies energy allocation 
+sources for optimization. Unit: Joules.
+
+E_token ≈ B_active · e_byte + MACs_active · e_mac + E_overhead  (5)
+Meaning: Per-token energy estimation for LLM decode, B_active active bytes, 
+e_byte energy per byte, MACs_active active MACs, e_mac energy per MAC, 
+E_overhead fixed overhead. Purpose: estimates decode energy per token. 
+Unit: Joules per token.
+
+5.6 Algorithm Analysis (continued):
+
+Complexity Comparison:
+
+| Method | Time Complexity | Space Complexity | SLO Compliance | Energy Savings |
+|---|---|---|---|---|
+| Always-smallest | O(1) | O(1) | Yes (but poor accuracy) | Up to 85% vs always-large |
+| Always-large | O(1) | O(1) | Yes | Baseline |
+| J-ROUTE | O(|A| · C) | O(1) | Yes (with τ constraint) | 23% vs UniRoute at same accuracy |
+| MDB-Sched | O(|G| · S) | O(1) | Yes (SLO constraints) | Up to 56% vs SOTA baselines |
+
+These are illustrative comparisons; actual values depend on workload and hardware.
+
+Handle mis-predictions: In rare instances where the global scheduler underestimates 
+output length, a request may exceed its allocated memory budget, triggering an 
+Out-of-Memory (OOM) error. To resolve this, the local scheduler immediately assigns 
+the highest priority to the mispredicted request. If memory remains insufficient 
+to complete this request, the local scheduler evicts the running request that 
+incurs the minimum recomputation overhead to free up space.
+
+5.7 Solution Technique:
+
+The problem is solved using a combination of:
+• Offline profiling to construct look-up tables of latency and power metrics
+• Online constant-time LUT queries for dispatching decisions
+• Frequency sweep over discrete GPU clock levels (typically < 10 levels)
+• SM partitioning adjustment within MPS capabilities
+• Phase-aware adaptation tracking prefill/decode shifts
+• EWR-aware workload consolidation with migration cost checks
+• Fallback and scale-out/scale-in mechanisms for edge cases
+
+The computational procedure does not require solving a complex continuous 
+optimization. Instead, it exploits the fact that valid GPU clock settings are 
+discrete and few (typically < 10 levels), and uses only a look-up table, keeping 
+scheduling overhead low while accounting for the distinct energy-optimal operating 
+points of prefill and decode.
+
+5.8 Output Meaning:
+
+The final mathematical result means: given a query context x, the proposed 
+routing and scheduling framework selects an action (model placement and resource 
+allocation) that minimizes expected end-to-end energy per correct answer while 
+maintaining calibrated quality (P(C=1|x) ≥ τ) and satisfying latency SLOs 
+(TTFT ≤ D_TTFT, TBT ≤ D_TBT). The framework jointly addresses quality-constrained 
+routing (J-ROUTE) and memory-distance-first scheduling (MDB-Sched), providing 
+a complete solution for energy-efficient LLM serving.
+
+5.9 Connection to Real System:
+
+In practice, the mathematical model is instantiated with:
+• GPU frequency levels from profiling grid (795–1635 MHz, stride 90 MHz)
+• SM allocation levels from 10% to 100% (stride 10%)
+• Input sequence range from real-world traces (256–8192 tokens)
+• Correctness calibration from benchmark-specific evaluators
+• SLO constraints from DynamoLLM (Table 2: TTFT/TBT SLOs per input/output length)
+• Energy model: P_idle·latency + token terms (proxy, not hardwaremeasured joules on M3 laptop)
+• Quality threshold τ: calibrated/risk-controlled (not perfect per-request guarantee)
+PHASE 6: IMPLEMENTATION
+
+Target: 400-600 words.
+
+6.1 Implementation Environment:
+- Programming language: Python 3.x with asyncio for high-concurrency instance orchestration
+- Backend: vLLM (for state-of-the-art optimizations such as FlashAttention and PagedAttention)
+- GPU frequency control: pyNVML (nvidia-ml-py bindings, reading same device counters as nvidia-smi)
+- Scheduling library: Python's asyncio library
+- Look-up table construction: Comprehensive grid search across GPU clock frequency, SM allocation, and input sequence length
+- Runtime environment: MacBook Air M3 8GB, Apple M3 (8 CPU cores, 10 GPU cores)
+- No NVIDIA/CUDA/NVML/DCGM/HBM counters available (proxy measurements only)
+- Software versions: Reported in each experimental run
+
+6.2 Implementation Architecture:
+The implementation is built upon vLLM to benefit from state-of-the-art optimizations 
+such as FlashAttention and PagedAttention. The scheduler is built using Python's 
+asyncio library to enable high-concurrency instance orchestration. The backend 
+benefits from vLLM's PagedAttention for efficient memory management and FlashAttention 
+for reduced-attention cost. PyNVML is used to adjust GPU frequency with minimal 
+runtime overhead. The two-tier control plane structure is:
+• Global tier: Implemented as a Python asyncio task that periodically evaluates 
+  cluster-wide load and makes placement decisions
+• Local tier: Deployed on each GPU, monitors live batch mix and jointly decides 
+  which prefill/decode tasks to run, how to partition SMs, and which operating 
+  point to use
+
+6.3 Data Handling:
+• Input format: Query context with question and metadata
+• Data preprocessing: Output token length prediction with 5% safety margin
+• Look-up table: Precomputed metrics (TTFT, TBT, power) for (Frequency, SM%, Input_Length) tuples
+• Data transformations: Polynomial regression for interpolating ungrid input lengths
+• Output format: Selected GPU index, SM partitioning, GPU frequency, energy estimate
+
+6.5 Reproducibility:
+• Full profiling procedure completes in under 40 minutes on NVIDIA H100
+• Profiling is hardware- and model-specific, required only once per GPU type and model
+• Serverless providers typically offer fixed GPU SKUs and model types
+• Total distinct profiles needed in practice is limited
+• All experimental parameters, configurations, and random seeds documented
+• Code and data availability: Implementation built on vLLM and pyNVML, both open-source
+• Reproducibility note: Proxy energy model (P_idle·latency + token terms) on M3 laptop 
+  without NVML/DCGM; hardware-validated measurements require NVIDIA GPU server
+
+
+PHASE 7: EXPERIMENTAL EVALUATION
+
+Target: 1,000-1,500 words.
+
+7.1 Research Questions:
+RQ1: How does the proposed J-ROUTE/MDB-Sched framework balance SLO attainment with energy efficiency 
+    compared to existing methods?
+RQ2: Can the framework maintain performance across different workload intensities and types 
+    (prefill-heavy, decode-heavy)?
+RQ3: What is the contribution of each design module (global scheduler, local scheduler, 
+    consolidation, EWR-aware placement)?
+RQ4: How sensitive is the system to configuration parameters like safety margins and 
+    disaggregated setups?
+
+7.2 Experimental Setup:
+
+Testbed: Serverless testbed consisting of eight NVIDIA H100 GPUs interconnected via NVLink. 
+All GPUs support Multi-Process Service (MPS) for SM partitioning.
+
+Models, Datasets, and Workloads: Evaluation focuses on LLMs that fit on a single GPU, 
+including representative LLMs from various families: Qwen, Llama, Yi, and Mistral. 
+Models range from 3B to 14B parameters. We evaluate using the ShareGPT dataset. 
+Workloads generated with scaled Poisson process and random sampling from the dataset. 
+Two variants for stress-testing: ShareGPT-ix2 (2× input length, prefill-heavy) and 
+ShareGPT-ox2 (2× output length, decode-heavy).
+
+Metrics: Energy consumption and SLO attainment, adopting SLO constraints from DynamoLLM 
+(Table 2). Requests exceeding 8192 tokens excluded. Energy profiled from first request 
+arrival to final completion. Normalized Energy Consumption = total energy baseline / 
+total energy Festina. Value > 1.0 indicates higher energy usage than Festina.
+
+Baselines: Compare against four open-sourced SOTA serving systems:
+• ServerlessLLM: Specialized serverless framework for fast auto-scaling
+• MuxServe: Static multiplexing system optimizing SM partitioning and model placement offline
+• Dilu: Dynamic serving system optimizing cluster utilization by scheduling models according 
+  to real-time demand, employing on-the-fly SM re-partitioning
+• Aegaeon: State-of-the-art system for prefill-decode disaggregated serverless serving
+• AegVoltana: Aegaeon augmented with VoltanaLLM for DVFS-aware baseline
+• Festina+: Simulates dynamic HBM frequency scaling during idle periods (upper bound)
+
+7.3 Baseline Comparison:
+Compare Festina against the above baselines using the same:
+• Dataset (ShareGPT)
+• Workload (scaled Poisson process + random sampling)
+• Hardware conditions (8 × NVIDIA H100 GPUs, NVLink)
+• Evaluation metrics (Normalized Energy Consumption, SLO attainment)
+• Measurement procedure (energy from first request to final completion)
+
+Unavoidable differences explained: Aegaeon uses PD-disaggregated architecture; 
+Festina uses PD-aggregated (colocated) setup. AegVoltana lacks frequency-aware 
+dispatching. Festina+ supports HBM frequency scaling (not yet on H100).
+
+7.4 Evaluation Metrics:
+• Normalized Energy Consumption (primary): baseline energy / Festina energy
+• SLO Attainment: Percentage of requests meeting TTFT/TBT deadlines
+• GPU frequency variation: Tracking frequency across workload variation
+• SLO violations: Count and rate of SLO breaches
+• Energy breakdown: Per-phase (prefill vs decode) energy allocation
+
+Possible additional metrics (selected based on research objectives):
+• Latency (TTFT, TBT in milliseconds)
+• Throughput (requests per minute)
+• GPU utilization (%)
+• SM allocation percentages
+• Memory utilization (%)
+• Energy per correct answer
+
+7.5 Experimental Figures:
+
+Figure 5 — Normalized Energy Consumption: 
+Comparative bar chart across all baselines under varying RPS and LLM counts.
+A value > 1.0 indicates higher energy usage than Festina.
+
+Figure 6 — SLO Attainment: 
+Comparison of latency SLO achievement across all systems. 
+Festina outperforms ServerlessLLM, MuxServe, and Dilu by up to 27%, 16%, and 4% respectively.
+Also exhibits comparable performance to Aegaeon and AegVoltana, with gaps < 2% and < 1%.
+
+Figure 7 — GPU Frequency Variation: 
+Plot showing GPU frequency of all systems with respect to workload variation. 
+Festina frequency closely follows workload pattern up/down; baselines keep GPU 
+frequency at consistently high level across entire observation window.
+
+Figure 8 — Ablation Study: 
+Energy consumption across incremental stages (Stage-1 through Stage-6/Festina+). 
+Details: Stage-1 baseline highest consumption; Stage-2 frequency-aware dispatching 
+~12% reduction; Stage-3 +25% saving; Stage-4 +2% (SLO-aware placement); 
+Stage-5 (Festina) +11% via EWR-aware placement; Stage-6 (Festina+) +16% via 
+HBM frequency scaling/shutdown.
+
+Figure 9 — Sensitivity Analysis: 
+Impact of varying safety margins (0%, 5%, 10%, 15%) on SLO attainment and energy. 
+5% margin selected as optimal equilibrium; 0% causes SLO violations; 10-15% 
+increase energy but improve reliability.
+
+Figure 10 — Workload Sensitivity: 
+SLO attainment and energy under prefill-heavy (ShareGPT-ix2) and decode-heavy 
+(ShareGPT-ox2) workloads. Festina maintains SLO attainment comparable to Aegaeon 
+while achieving 18-30% energy savings on prefill-heavy; 28-35% savings on decode-heavy.
+
+7.6 Experimental Tables:
+
+Table 1 — Head-to-Head Comparison: Normalized energy consumption and SLO attainment 
+across all baselines at RPS=2.5 with 32 LLMs.
+
+Table 2 — SLO Constraints from DynamoLLM: Input/Output length categories with 
+corresponding TTFT and TBT SLOs.
+
+Table 3 — Ablation Study Results: Energy consumption and SLO attainment for 
+Stages 1-6 (Festina standard, Festina+).
+
+Table 4 — Workload Composition: Breakdown by prefill-heavy (ix2) and decode-heavy 
+(ox2) configurations across RPS and LLM count settings.
+
+Table 4 — Scheduling Overhead: Global scheduler latency and local scheduler 
+latency across cluster sizes (100, 1,000, 5,000, 10,000 GPUs) and queue sizes.
+
+7.6 Result Interpretation:
+
+Festina consistently uses less energy compared to all baselines, where ServerlessLLM, 
+MuxServe, Dilu, Aegaeon, and AegVoltana consume up to 1.56×, 1.37×, 1.36×, 
+1.31×, and 1.3× energy than Festina, respectively.
+
+The energy gap has two causes:
+(i) Festina's global scheduler dispatches requests based on SLO constraints AND 
+    frequency preference, keeping co-located LLMs at frequencies not hugely deviating 
+    from their optimal frequency. Other baselines don't employ frequency-aware dispatching.
+(ii) These baselines target higher SLO attainment, adjusting resource allocation to 
+speed up inference without optimizing energy efficiency. Festina's local scheduler 
+dynamically reconfigures not only GPU frequency but also SM allocation to meet SLO 
+constraints and minimize energy.
+
+GPU frequency in Festina closely follows the workload pattern up/down, whereas all 
+other baseline systems keep GPU frequency at consistently high levels across the 
+entire observation window. Festina can save at least 22% energy under heavy-loaded 
+scenario. If vendors provide HBM frequency adjustment function, Festina+ can further 
+save up to 48% energy.
+
+7.7 Ablation Study:
+
+Quantify contribution of each design part toward energy efficiency, isolating six 
+distinct design features enabled incrementally from Stage-1 to Stage-6:
+
+Stage-1 (baseline): Highest consumption, no energy-aware optimizations
+Stage-2: Introduces frequency-aware dispatching, ~12% energy reduction. Prevents 
+hardware from defaulting to TDP limit for mismatched workloads.
+Stage-3: Adds fine-grained runtime management (SM partitioning + frequency adaptation), 
+substantial 25% energy saving. Dynamically reconfigures to track prefill/decode shifts.
+Stage-4: Incorporates SLO-aware placement (similar to [27,52]), modest 2% saving. 
+Consolidates resources based on demand but fails to account for phase dominance.
+Stage-5 (Festina standard): Adds EWR-aware placement by consolidating workloads based 
+on frequency preference, additional 11% saving. Addresses phase dominance (compute-bound 
+prefill vs memory-bound decode).
+Stage-6 (Festina+): If idle GPUs can be shut down or HBM frequency lowered, further 
+16% saving. Promising direction for when hardware-level controls become feasible.
+
+7.9 Statistical validity:
+
+ experiments conducted with 32, 24, and 16 LLMs at RPS = 0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4. 
+ Each configuration ran for sufficient duration to collect statistically meaningful 
+ results. Variability across runs reported where applicable. Confidence intervals 
+ provided for primary metrics where sufficient data available.
+

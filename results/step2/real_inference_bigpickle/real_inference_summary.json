@@ -1,0 +1,53 @@
+{
+  "generated_at": "2026-12-06T12:04:25.016698",
+  "model": "opencode/big-pickle",
+  "machine": "MacBook Air M3 8GB (local, no NVIDIA/NVML)",
+  "sample_n_requested": 500,
+  "real_llm_calls": 1000,
+  "questions_with_real_inference": 500,
+  "routing_direction_summary": {
+    "always_small": {
+      "n": 500,
+      "correct_n": 7,
+      "incorrect_n": 386,
+      "unknown_n": 107,
+      "accuracy_on_known": 0.0178,
+      "avg_E_proxy_j": 7.316688,
+      "avg_latency_s": 0.901951
+    },
+    "always_large": {
+      "n": 500,
+      "correct_n": 2,
+      "incorrect_n": 391,
+      "unknown_n": 107,
+      "accuracy_on_known": 0.0051,
+      "avg_E_proxy_j": 8.022206,
+      "avg_latency_s": 0.982126
+    },
+    "heuristic_cascade": {
+      "n": 500,
+      "correct_n": 7,
+      "incorrect_n": 386,
+      "unknown_n": 107,
+      "accuracy_on_known": 0.0178,
+      "avg_E_proxy_j": 14.356725,
+      "avg_latency_s": 1.763216
+    },
+    "jroute_proxy": {
+      "n": 500,
+      "correct_n": 2,
+      "incorrect_n": 391,
+      "unknown_n": 107,
+      "accuracy_on_known": 0.0051,
+      "avg_E_proxy_j": 8.022206,
+      "avg_latency_s": 0.982126
+    }
+  },
+  "limitations": [
+    "Only one model used: opencode/big-pickle (per user request). small/large are prompt-mode proxies, not different models.",
+    "Energy is proxy (P_idle*latency + token terms), NOT measured hardware joules.",
+    "Scheduling is proxy simulation, not real KV/HBM byte counters.",
+    "Sampled run, not full 10k x 4 real-model-direction matrix.",
+    "External GPU server + NVML/DCGM + multiple real models needed for physical validation."
+  ]
+}

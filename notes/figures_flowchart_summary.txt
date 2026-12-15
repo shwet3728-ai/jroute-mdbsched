@@ -1,0 +1,24 @@
+- **fig1_landauer**: Figure 1: Landauer Physics Floor vs CMOS Switch Approximation
+  Type: physics_energy_floor
+  Flowchart: No
+  Keywords: Landauer, k_B, T, ln(2), irreversible computation, thermodynamics
+
+- **fig2_energy_model**: Figure 2: Task Energy Decomposition (Proxy Units)
+  Type: energy_decomposition
+  Flowchart: No
+  Keywords: energy, compute, data movement, memory, control, overhead, proxy units
+
+- **fig3_bytes_model**: Figure 3: Bytes-Moved Decomposition
+  Type: bytes_movement
+  Flowchart: No
+  Keywords: bytes moved, KV cache, weights, activation, memory hierarchy, spill
+
+- **fig4_validation_flow**: Figure 4: Validation Flow Status
+  Type: validation_flow
+  Flowchart: Yes
+  Keywords: validation, math checks, crosscheck, real inference, file hash, PDF magic
+
+- **fig5_comparison**: Figure 5: Proposed vs Baseline Proxy Comparison
+  Type: comparison
+  Flowchart: Yes
+  Keywords: J-ROUTE, MDB-Sched, energy proxy, latency, routing directions, scheduling directions

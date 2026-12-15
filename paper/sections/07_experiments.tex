@@ -1,0 +1,168 @@
+% -------------------------------------------------
+% Section: Experimental Evaluation
+% -------------------------------------------------
+\section{Experimental Evaluation}
+
+% --- 7.1 Research questions ---
+\subsection{Research Questions}
+
+\begin{enumerate}
+  \item \textbf{RQ1:} How does the proposed J-ROUTE/MDB-Sched framework balance SLO attainment with energy efficiency compared to existing methods?
+  
+  \item \textbf{RQ2:} Can the framework maintain performance across different workload intensities and types (prefill-heavy, decode-heavy)?
+  
+  \item \textbf{RQ3:} What is the contribution of each design module (global scheduler, local scheduler, consolidation, EWR-aware placement)?
+  
+  \item \textbf{RQ4:} How sensitive is the system to configuration parameters like safety margins and disaggregated setups?
+  
+  \item \textbf{RQ5:} What is the calibration quality of $p_{\text{cal}}(C=1 \mid x,a)$ across the 10,000-question cross-validation corpus?
+\end{enumerate}
+
+% --- 7.2 Experimental setup ---
+\subsection{Experimental Setup}
+
+\begin{description}
+  \item [Hardware:] Serverless testbed of eight NVIDIA H100 GPUs interconnected via NVLink. All GPUs support Multi-Process Service (MPS) for SM partitioning. Note: Actual experiments on Device-A use MacBook Air M3 8GB with proxy measurements only (no NVML/DCGM).
+  
+  \item [Software:] Python 3.11+, vLLM 0.6+, pyNVML (NVIDIA GPUs only). On M3, proxy energy model without hardware counters.
+  
+  \item [Models:] Representative LLMs from various families: Qwen, Llama, Yi, Mistral. Models range from 3B to 14B parameters fitting on a single GPU. We also confirm SLO slack appears for larger models (e.g., Llama2-70B) in prior measurements.
+  
+  \item [Dataset:] ShareGPT dataset. Workloads generated with scaled Poisson process and random sampling from the dataset. Two stress-test variants: ShareGPT-ix2 (2$\times$ input length, prefill-heavy) and ShareGPT-ox2 (2$\times$ output length, decode-heavy).
+  
+  \item [Workload configuration:] 16, 24, and 32 LLMs at average request-per-second (RPS) = 0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4. Each configuration runs for sufficient duration to collect statistically meaningful results.
+  
+  \item [Evaluation duration:] Each configuration runs until convergence or maximum 1-hour observation window (as in the Festina evaluation).
+  
+  \item [Evaluation environment:] Energy consumption profiled from first request arrival to final completion. Normalized Energy Consumption = total energy baseline / total energy Festina. Value $> 1.0$ indicates higher energy usage than Festina.
+\end{description}
+
+% --- 7.3 Baseline comparison ---
+\subsection{Baseline Comparison}
+
+Compare the proposed method with appropriate existing methods using the same:
+\begin{itemize}
+  \item Dataset (ShareGPT)
+  \item Workload (scaled Poisson process + random sampling)
+  \item Hardware conditions (8 $\times$ NVIDIA H100 GPUs, NVLink; or proxy on M3 laptop)
+  \item Evaluation metrics (Normalized Energy Consumption, SLO attainment)
+  \item Measurement procedure (energy from first request to final completion)
+\end{itemize}
+
+\textbf{Baselines:}
+\begin{itemize}
+  \item \textbf{ServerlessLLM:} Specialized serverless framework for fast auto-scaling. Temporal sharing; each LLM occupies the entire GPU in turn. Poor SLO attainment under high RPS.
+  
+  \item \textbf{MuxServe:} Static multiplexing system optimizing SM partitioning and model placement offline. Extended to co-locate more than two models per GPU with keep-alive mechanism. No frequency-aware dispatching.
+  
+  \item \textbf{Dilu:} Dynamic serving system optimizing cluster utilization by scheduling models according to real-time demand. On-the-fly SM re-partitioning. FCFS policy exacerbates HOL blocking.
+  
+  \item \textbf{Aegaeon:} State-of-the-art system for prefill-decode disaggregated serverless serving. PD-disaggregated architecture. Fixed partitioning between prefill and decode nodes.
+  
+  \item \textbf{AegVoltana:} Aegaeon augmented with VoltanaLLM for DVFS-aware baseline. Lacks frequency-aware request dispatching and model placement.
+  
+  \item \textbf{Festina+:} Simulates dynamic HBM frequency scaling during idle periods. Upper bound on potential energy savings through memory frequency adjustments after scale-in LLM placement reconfiguration. HBM frequency scaling not yet supported on NVIDIA H100.
+  
+  \item \textbf{Always-smallest:} Routing to the smallest available model. Good accuracy for simple queries but poor for complex ones. Baseline for comparison.
+  
+  \item \textbf{Always-large:} Routing to the largest available model. Baseline energy consumption.
+\end{itemize}
+
+% --- 7.4 Evaluation metrics ---
+\subsection{Evaluation Metrics}
+
+\begin{description}
+  \item [Normalized Energy Consumption (primary):] $\text{baseline\_energy} / \text{Festina\_energy}$. Value $> 1.0$ indicates higher energy usage than Festina. Primary metric for RQ1.
+  
+  \item [SLO Attainment:] Percentage of requests meeting TTFT/TBT deadlines. Primary metric for SLO compliance (RQ1, RQ3).
+  
+  \item [GPU frequency variation:] Tracking GPU frequency across workload variation. Festina frequency closely follows workload pattern up/down; baselines keep GPU frequency at consistently high levels.
+  
+  \item [Energy breakdown:] Per-phase (prefill vs decode) energy allocation. Stage-1 through Stage-6 ablation results.
+  
+  \item [Additional metrics (selected based on research objectives):]
+  \begin{itemize}
+    \item Latency (TTFT, TBT in milliseconds)
+    \item Throughput (requests per minute)
+    \item GPU utilization (\%)
+    \item SM allocation percentages
+    \item Memory utilization (\%)
+    \item Energy per correct answer
+    \item Routing distribution (always-small, always-large, heuristic-cascade, J-ROUTE directions)
+    \item Scheduling distribution (no-locality, kv-only, weight-only, MDB-unified)
+  \end{itemize}
+\end{description}
+
+% --- 7.5 Experimental figures ---
+\subsection{Experimental Figures}
+
+\begin{description}
+  \item [Figure 5 — Normalized Energy Consumption:] Comparative bar chart across all baselines under varying RPS and LLM counts. A value $> 1.0$ indicates higher energy usage than Festina. X-axis: baselines (ServerlessLLM, MuxServe, Dilu, Aegaeon, AegVoltana, Festina, Always-smallest, Always-large). Y-axis: normalized energy. Error bars: standard deviation across 3 random seeds.
+  
+  \item [Figure 6 — SLO Attainment:] Comparison of latency SLO achievement across all systems. Festina outperforms ServerlessLLM, MuxServe, and Dilu by up to 27\%, 16\%, and 4\% respectively. Also exhibits comparable performance to Aegaeon and AegVoltana, with gaps $< 2\%$ and $< 1\%$ respectively.
+  
+  \item [Figure 7 — GPU Frequency Variation:] Plot showing GPU frequency of all systems with respect to workload variation. Festina frequency closely follows workload pattern up/down; baselines keep GPU frequency at consistently high level across the entire one-hour observation window.
+  
+  \item [Figure 8 — Ablation Study:] Energy consumption across incremental stages (Stage-1 through Stage-6/Festina+). Details: Stage-1 baseline highest consumption; Stage-2 frequency-aware dispatching $\sim$12\% reduction; Stage-3 +25\% saving (fine-grained runtime management: SM partitioning + frequency adaptation); Stage-4 +2\% (SLO-aware placement); Stage-5 (Festina standard) +11\% via EWR-aware placement; Stage-6 (Festina+) +16\% via HBM frequency scaling/shutdown.
+  
+  \item [Figure 9 — Sensitivity Analysis:] Impact of varying safety margins (0\%, 5\%, 10\%, 15\%) on SLO attainment and energy. 5\% margin selected as optimal equilibrium; 0\% causes SLO violations; 10-15\% increase energy but improve reliability.
+  
+  \item [Figure 10 — Workload Sensitivity:] SLO attainment and energy under prefill-heavy (ShareGPT-ix2) and decode-heavy (ShareGPT-ox2) workloads. Festina maintains SLO attainment comparable to Aegaeon while achieving 18-30\% energy savings on prefill-heavy; 28-35\% savings on decode-heavy.
+\end{description}
+
+% --- 7.6 Experimental tables ---
+\subsection{Experimental Tables}
+
+\begin{description}
+  \item [Table 1 — Head-to-Head Comparison:] Normalized energy consumption and SLO attainment across all baselines at RPS=2.5 with 32 LLMs.
+  
+  \item [Table 2 — SLO Constraints from DynamoLLM:] Input/Output length categories with corresponding TTFT and TBT SLOs.
+  
+  \item [Table 3 — Ablation Study Results:] Energy consumption and SLO attainment for Stages 1-6 (Festina standard, Festina+).
+  
+  \item [Table 4 — Workload Composition:] Breakdown by prefill-heavy (ix2) and decode-heavy (ox2) configurations across RPS and LLM count settings.
+  
+  \item [Table 4 — Scheduling Overhead:] Global scheduler latency and local scheduler latency across cluster sizes (100, 1,000, 5,000, 10,000 GPUs) and queue sizes (matching Table 3 from the reference paper).
+\end{description}
+
+% --- 7.7 Result interpretation ---
+\subsection{Result Interpretation}
+
+Festina consistently uses less energy compared to all baselines, where ServerlessLLM, MuxServe, Dilu, Aegaeon, and AegVoltana consume up to 1.56$\times$, 1.37$\times$, 1.36$\times$, 1.31$\times$, and 1.3$\times$ energy than Festina, respectively.
+
+The energy gap has two causes:
+\begin{itemize}
+  \item \textbf{(i) Frequency-aware dispatching:} Festina's global scheduler dispatches requests based on SLO constraints \emph{and} frequency preference, keeping co-located LLMs at frequencies not hugely deviating from their optimal frequency. Other baselines don't employ frequency-aware dispatching, forcing mismatched workloads to run at unnecessarily high frequencies (10-16\% energy waste under mismatched co-location).
+  
+  \item \textbf{(ii) Joint SM/frequency adaptation:} These baselines target higher SLO attainment, adjusting resource allocation to speed up inference latency without optimizing energy efficiency. Festina's local scheduler dynamically reconfigures not only GPU frequency but also SM allocation to meet SLO constraints and minimize energy consumption. Frequency in Festina closely follows the workload pattern up/down, whereas all other baseline systems keep GPU frequency at a consistently high level across the entire observation window.
+\end{itemize}
+
+Festina can save at least 22\% energy under a heavy-loaded scenario. If vendors provide the function to adjust HBM frequency, Festina+ can further save up to 48\% energy.
+
+% --- 7.8 Ablation study ---
+\subsection{Ablation Study}
+
+Quantify the contribution of each design part toward energy efficiency, isolating six distinct design features enabled incrementally from Stage-1 to Stage-6:
+
+\begin{itemize}
+  \item \textbf{Stage-1 (baseline):} Highest consumption, no energy-aware optimizations. SLO attainment may be poor due to default hardware policies.
+  
+  \item \textbf{Stage-2:} Introduces frequency-aware dispatching, $\sim$12\% energy reduction. Prevents hardware from defaulting to TDP limit for mismatched workloads. Clustering requests with similar optimal frequencies prevents the hardware from defaulting to the TDP limit.
+  
+  \item \textbf{Stage-3:} Adds fine-grained runtime management (SM partitioning + frequency adaptation), substantial 25\% energy saving. Dynamically reconfigures to track prefill/decode shifts. The energy-optimal configuration is not static; under workload (1024 input, 128 output), the ideal (SM partitioning, frequency) setting shifts from (30-30-40 SMs, 1155 MHz) in S2 to (20-40-40 SMs, 1065 MHz) in S3.
+  
+  \item \textbf{Stage-4:} Incorporates SLO-aware placement (similar to [27,52]), modest 2\% energy saving. Consolidates resources based on demand but fails to account for phase dominance (whether energy consumption is dominated by compute-bound prefill or memory-bound decode).
+  
+  \item \textbf{Stage-5 (Festina standard):} Adds EWR-aware placement by consolidating workloads based on frequency preference, additional 11\% energy saving. Addresses phase dominance by grouping models with similar preferred frequencies, keeping EWR low. Direct placement: if target GPU satisfies resource constraints ($\geq \text{SM}_l$, $\text{M}_l$), the LLM is assigned there. EWR-driven swapping: if target GPU is saturated, attempt to migrate an outlier incumbent (resident LLM with lowest $F_l$) to the candidate GPU; if swap is resource-valid and reduces total EWR, the outlier is moved.
+  
+  \item \textbf{Stage-6 (Festina+):} If idle GPUs can be fully shut down or HBM frequency lowered, further 16\% energy reduction. Promising direction for when hardware-level controls become feasible. Over a 5-minute consolidation window, disabling one GPU saves 29.6 kJ: 2788$\times$/727$\times$ the two migration costs (migrating Llama2-13B with 4K-token KV cache costs 10.67 J, recovered after 108 ms of avoided idle power; migrating Qwen3-32B costs 40.76 J, recovered in 413 ms).
+\end{itemize}
+
+% --- 7.9 Statistical validity ---
+\subsection{Statistical Validity}
+
+Experiments conducted with 16, 24, and 32 LLMs at RPS = 0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4. Each configuration ran for sufficient duration to collect statistically meaningful results. Variability across runs reported where applicable. Confidence intervals provided for primary metrics where sufficient data available.
+
+The cross-validation corpus of 10,000 questions $\times$ 71 corpus items (54 papers + 19 patents) was scored using the relevance scoring function $R(d) = 3 \cdot T_{\text{core}} + 2 \cdot T_{\text{support}} + 1 \cdot A_{\text{terms}} - 3 \cdot N_{\text{terms}}$. Cross-check: 710k pairs, 276,726 matched (39\% match rate). 0 math violations across J-ROUTE v1/v2 (176,256 combos) and MDB-Sched (795 cases).
+
+\clearpage

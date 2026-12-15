@@ -1,0 +1,1069 @@
+                                                         O BSERVATION , N OT P REDICTION : C ONVERSATION -L EVEL
+                                                          D ISAGGREGATED S CHEDULING FOR AGENTIC S ERVING
+
+
+                                                   Jianru Ding 1 Ryien Hosseini * 1 Pouya Mahdi Gholami * 1 Mingyuan Xiang * 1 Henry Hoffmann 1
+
+
+                                                                                                      A BSTRACT
+                                                LLM-based agents resolve a user task through many turns of dependent inference and tool calls, producing a
+                                                workload whose total cost is unknown when the task arrives. Existing multi-turn systems keep the turn as the
+
+
+
+
+arXiv:2606.01839v1 [cs.DC] 1 Jun 2026
+                                                scheduling unit and decide, turn by turn, whether to disaggregate prefill from decode. That decision rests on the
+                                                turn’s decode length, tool behavior, and KV growth, quantities that are not observable when the scheduler must
+                                                act, forcing the system to predict them. We show this dependence on prediction is imposed by the scheduling unit,
+                                                not the workload. Raising the scheduling unit from the turn to the conversation converts turn-level irregularity
+                                                into a stable, two-phase structure: 1) a compute-bound turn-1 prefill followed by 2) a long, memory-bound tail.
+                                                Thus, with the conversation as the scheduling unit, placement reduces to reading the first-turn input length and
+                                                per-decoder KV occupancy, both directly observable. We instantiate this principle in ConServe, which routes
+                                                the first-turn prefill to a high-throughput prefiller, transfers the KV cache exactly once, and pins the conversation
+                                                to a single decoder for its entire tail, with no learned model of decode-side cost. Against a per-turn prediction
+                                                baseline, ConServe reduces p95 time-to-first-effective-token (the latency of a conversation’s first user-visible
+                                                output) by 51.08% and improves energy efficiency by 7.51% while preserving last-turn TBT and SLOs; mapping
+                                                the two phases onto heterogeneous GPU tiers adds a further 22.75% in energy efficiency.
+
+                                        1       I NTRODUCTION                                                ing. For single-shot inference this approach is harmless,
+                                                                                                             as the unit the system schedules coincides with the unit
+                                        Traditional large language model (LLM) serving is built              the user values. Agentic workloads break this coincidence.
+                                        around a simple contract: a request arrives, the model pre-          What the user values is the conversation’s final, externally
+                                        fills its prompt and decodes a response, and the request             meaningful output, yet most intermediate turns emit only
+                                        departs (Vaswani et al., 2017). Agentic workloads break              tool calls that are never read by the user. The result is
+                                        this contract. A user task is no longer resolved by a sin-           a scheduling–value mismatch: the system optimizes per-
+                                        gle model invocation but by a sequence of dependent in-              turn latency while the user waits on a conversation-level
+                                        ference calls interleaved with tool use, environmental feed-         response. Consequently, existing serving systems that op-
+                                        back, and accumulating state (Yao et al., 2023). The served          timize each turn in isolation optimize the wrong objective.
+                                        object is therefore not a request but a stateful, multi-turn         To name the value the user actually cares about, we intro-
+                                        program which moreover exhibits a characteristic tempo-              duce time-to-first-effective-token (TTFET): the time until
+                                        ral asymmetry: its first turn encodes a long task descrip-           the first token of genuine, user-visible progress, as opposed
+                                        tion (e.g., instructions, repository state, retrieved context)       to the internal tokens that drive tool calls. TTFET is thus a
+                                        in a single compute-bound prefill, while later turns typi-           property of a conversation, not of any turn.
+                                        cally append only short tool outputs and observations, dom-
+                                        inated by memory-bound decoding over a key-value (KV)                Existing multi-turn serving systems do recognize that later
+                                        cache that only grows. A conversation is therefore, typi-            turns differ from the first. Building on prefill–decode disag-
+                                        cally, structured as one heavy prefill followed by a long,           gregation, which separates the compute-bound prefill from
+                                        light, memory-bound tail.                                            latency-sensitive decoding onto distinct workers (Zhong
+                                                                                                             et al., 2024), these systems add append-prefill routing, KV-
+                                        This shift is not merely quantitative. Current generic LLM           cache retention, and tool-aware scheduling to avoid recom-
+                                        serving systems typically take the request (equivalently, a          puting shared state across turns (Li et al., 2025; Abhyankar
+                                        single prefill–decode turn) as the atomic unit of schedul-           et al., 2024; Luo et al., 2025). Yet these designs share a sin-
+                                            *
+                                            Equal contribution 1 University of Chicago. Correspondence       gle design principle: the decision unit remains the turn. For
+                                        to: Jianru Ding <jrding@uchicago.edu>.                               each turn, such a system decides whether to disaggregate it
+                                                                                                             (i.e., whether to pay a remote prefill and a KV transfer or
+                                        Preprint
+                                                                                                         1
+process it locally) and reaches that decision by profiling or         straction at the conversation level: it routes the first-turn
+predicting the turn’s cost (He et al., 2026; Li et al., 2026).        prefill as the compute-bound phase, transfers the resulting
+                                                                      KV cache exactly once, and then runs the first-turn decode
+In this work, we first argue that this per-turn scheduling
+                                                                      and every subsequent append-prefill/decode turn as a single
+decision is structurally brittle. The cost that drives the de-
+                                                                      memory-bound phase. Under ConServe, a conversation is
+cision cannot be known in advance: a turn’s prefill is fixed
+                                                                      therefore pinned for its entire memory-bound tail, avoiding
+by its input length and can be read directly, but other key
+                                                                      repeated KV movement across turns. This paradigm shows
+behavior (e.g., how many tokens it will decode, whether
+                                                                      that placement should be reactive rather than predictive.
+it will call a tool, and how much it will enlarge the KV
+                                                                      New conversations are assigned using observable quanti-
+cache) is unobservable at the moment the scheduler must
+                                                                      ties: input-token counts for the initial prefill and decoder
+act. Yet such decode-side quantities are what determine
+                                                                      KV-cache utilization for the memory-bound tail. ConServe
+whether disaggregating the turn pays off, so per-turn place-
+                                                                      overprovisions decode replicas to absorb variation in con-
+ment must predict them. Any predictor, however well-
+                                                                      versation length; when a prefiller is saturated, or when de-
+tuned, will eventually misjudge a turn and route it incor-
+                                                                      coders approach saturation under bursts of long conversa-
+rectly (we characterize this prefill/decode predictability gap
+                                                                      tions, the scheduler routes the next conversation elsewhere
+empirically in Section 3). We argue this prediction is not
+                                                                      rather than migrating one already placed.
+a requirement of the workload but of the scheduling unit:
+partitioning a conversation into independently scheduled              We evaluate ConServe on representative agentic workloads
+turns discards precisely the structure that would have made           (Jimenez et al., 2024), using a Qwen3-0.6B model back-
+placement deterministic. Thus, in prior work, the unit, not           bone and a NVIDIA A40 GPU cluster, against collocated,
+the predictor, is the source of the fragility.                        fully disaggregated, and per-turn prediction-based base-
+                                                                      lines. Compared to the per-turn baseline (He et al., 2026),
+Key Insight. We schedule the conversation, not the turn.              ConServe reduces p95 TTFET by 51.08% and improves
+At turn granularity, agentic serving is irregular: decode             energy efficiency by 7.51% while maintaining similar last-
+lengths, tool calls, append-prefill sizes, and KV growth are          turn time-between-tokens (TBT) and preserving service-
+difficult to infer when placement decisions are made. At              level objectives (SLOs). It does so with a deliberately
+conversation granularity, this irregularity collapses into a          minimal policy: one disaggregation per conversation and
+stable two-phase structure: an initial compute-bound pre-             no learned cost model. On heterogeneous hardware, Con-
+fill that materializes task state, followed by a memory-              Serve preserves these latency results while improving en-
+bound trajectory consisting of the first decode and all               ergy efficiency by a further 22.75% over its homogeneous
+subsequent append-prefill/decode turns. Later turns may               configuration. These gains show that the relevant abstrac-
+contain append-prefill work, but their input is small rela-           tion is the conversation, not the turn. We therefore present
+tive to the accumulated KV cache, so execution is domi-               conversation-level scheduling as a principled paradigm for
+nated by KV movement and attention over existing state.               agentic serving, and ConServe as a minimal instantiation
+This restores the original prefill–decode abstraction but at          of this principle. We make the following contributions:
+conversation-level granularity: one compute-bound phase,
+one memory-bound phase, and a KV transfer at the bound-               • Conversation-level scheduling.            We identify a
+ary.                                                                    scheduling–value mismatch in agentic serving: sys-
+Two consequences follow. First, scheduling need not pre-                tems optimize per-turn latency, while users wait for
+dict turn-level outcomes such as future decode lengths or               conversation-level outcomes. We argue that the con-
+tool behavior; it can instead rely on the same kind of ob-              versation is therefore the correct unit of scheduling,
+servable phase structure that classical serving systems al-             and introduce time-to-first-effective-token (TTFET) and
+ready expose. Second, heterogeneous serving follows by                  last-turn time-between-tokens (TBT) as metrics that cap-
+construction: under heterogeneous cluster environments,                 ture this objective. Raising the unit to the conversation
+the same phase split maps compute-intensive initial prefills            replaces turn-level prediction with directly observable
+to high-throughput GPUs and the long memory-bound tail                  state, eliminating the source of brittleness in prior multi-
+to devices with sufficient memory bandwidth and capacity.               turn schedulers.
+
+                                                                      • ConServe. We introduce a disaggregation scheduler that
+ConServe. We instantiate this principle in ConServe1 ,                  routes first-turn prefills to high-power GPUs, transfers
+a conversation-level disaggregation scheduler for agentic               KV state exactly once, and executes a conversation’s en-
+serving. ConServe mirrors the original prefill–decode ab-               tire tail locally on a separate (possibly low-power) de-
+   1
+     So named as to reflect two commitments: ConServe serves            coder. Committing to one placement per conversation
+stateful, multi-turn agentic conversations and conserves energy         from observable signals allows ConServe to work with-
+by spending it only on the phase that requires it.                      out a learned cost model.
+                                                                  2
+• Empirical demonstration of structural brittleness.                 sumes generation with the tool result appended to the con-
+  We show that per-turn scheduling is brittle in a struc-            text (Yao et al., 2023; Schick et al., 2023; Shinn et al., 2023;
+  tural sense: under a per-turn prediction baseline, SLO             Qin et al., 2024). We refer to the full sequence of turns re-
+  violations and energy efficiency degrade linearly in pre-          quired to complete a single user request as a conversation.
+  diction error rate, while ConServe’s conversation-level            A conversation begins with a detailed, initial prompt that
+  placement holds constant by construction.                          establishes the task and environment context, followed by
+                                                                     a variable number of turns, each consisting of an LLM gen-
+• Heterogeneity and energy as corollaries. Because                   eration step and a subsequent tool invocation whose result
+  placement reads only observable states, tier-aware allo-           is fed back as additional input (Liu et al., 2024b). To
+  cation and conversation-level energy optimization follow           improve context efficiency, modern agentic systems fre-
+  without additional machinery, and both are largely unad-           quently restrict tool-call outputs to task-relevant informa-
+  dressed by prior multi-turn systems.                               tion, avoiding the inclusion of complete files, logs, or other
+                                                                     large artifacts in the prompt (Anthropic, 2026).
+2     BACKGROUND                                                     Unfortunately, neither collocated nor fully disaggregated
+2.1   LLM Serving Techniques                                         prefill-decode architectures are well matched to this work-
+                                                                     load structure. In a collocated deployment, chunked
+Transformer-based language models (Vaswani et al., 2017)             prefill (Agrawal et al., 2024) splits the long prefill into
+generate text autoregressively in two stages (Radford et al.,        smaller chunks interleaved with decode steps, but a turn-
+2018; 2019). Prefill processes the input prompt in a single          1 prompt spanning thousands of tokens still occupies the
+forward pass and produces a key-value (KV) cache for ev-             GPU for many chunk iterations, delaying collocated de-
+ery input token. Decode then generates each subsequent               codes throughout the chunking window. Full prefill-decode
+token by reading the full KV cache and appending one                 disaggregation eliminates this interference by routing pre-
+new entry. Prefill is consequently compute-bound; decode             fill and decode to dedicated GPUs (Zhong et al., 2024; Patel
+is memory-bound, gated by KV cache bandwidth at every                et al., 2024). In a multi-turn setting, however, this design
+step (Pope et al., 2023; Patel et al., 2024). Efficient man-         routes every turn through the prefill node, disregarding a
+agement of this growing KV cache is critical for serving             key structural property of agentic workloads: turn 2+ ap-
+throughput (Gao et al., 2024).                                       pends are short incremental prefills that could run directly
+A few techniques have been proposed and adopted in prac-             on the decoder holding the cached prefix, with minimal
+tice to address these characteristics and improve serving            contention (Figure 5). Full disaggregation forfeits this op-
+quality for user-facing LLM inference requests. Prefix               timization opportunity in turn 2+ requests.
+caching (Zheng et al., 2024) reuses the KV cache across              Two concurrent systems route incremental prefills in multi-
+requests sharing a common input prefix, eliminating re-              turn disaggregated serving, and both retain the turn as the
+dundant prefill computation. Dynamic batching (Yu et al.,            decision unit. AMPD (He et al., 2026) chooses, for each
+2022) batches forward passes from different requests at              Turn 2+ prefill, between local execution and remote exe-
+each iteration so finished requests can leave and new re-            cution on a prefill node using real-time queue states and
+quests can join continuously, raising GPU utilization. Its           an offline cost model; remote execution reads the history
+downside is that a long prefill batched into ongoing de-             KV from the decoder and writes the new KV back, a bidi-
+code iterations stalls the decoders for the prefill’s dura-          rectional transfer that departs from the one-way producer-
+tion; chunked prefill (Agrawal et al., 2024) mitigates this          consumer contract of standard disaggregation. PPD (Li
+by splitting long prefills into smaller chunks that interleave       et al., 2026) makes the same per-turn choice through an of-
+with decode, bounding the per-step stall. Prefill-decode             fline lookup table indexed by context length, input-output
+(PD) disaggregation (Zhong et al., 2024; Patel et al., 2024)         ratio, and load. Keeping the turn as the unit has two conse-
+eliminates the problem entirely by assigning prefill and de-         quences. First, each decision conditions on quantities un-
+code to separate replicas, exploiting the compute-bound vs           available when it is made: AMPD’s cost model omits the
+memory-bound asymmetry to raise aggregate GPU utiliza-               collocated-decode interference that dominates local execu-
+tion at the cost of transferring KV state between replicas.          tion cost, and PPD’s table is indexed by a request’s output
+                                                                     length, unknown at arrival. Second, both optimize per-turn
+2.2   Multi-turn Agentic Conversations                               TTFT and TBT, and neither measures TTFET or last-turn
+Agentic LLM applications (Chase, 2022; Richards, 2023)               TBT, the conversation-level metrics that determine user-
+follow a multi-turn ReAct execution loop, in which the               perceived performance (§1). Both consequences trace to
+model reasons about a user request prompt, emits a struc-            scheduling the turn rather than the conversation. The case
+tured tool call (e.g., an API invocation, code execution, or         for per-turn routing is also narrowest where agentic work-
+database query), suspends until the tool returns, and re-            loads sit: PPD’s dynamic routing is motivated by Turn 2+
+                                                                 3
+requests with heavy prefills, but agentic appends are uni-                               sands of tokens, whereas prompts appended in later turns
+formly short (§3), the regime in which local execution al-                               are far smaller, on the order of hundreds. Output token
+ready dominates and the per-turn decision collapses to a                                 counts, in contrast, are unpredictable and exhibit large vari-
+fixed local policy. ConServe adopts that policy at conversa-                             ance. To build the quantitative foundation to understand the
+tion granularity, conditioning only on observable state and                              impact of serving techniques on agentic conversations, we
+optimizing the metrics users experience.                                                 profile agentic workloads across computational phases, in-
+                                                                                         puts tokens, context lengths, and GPU power budgets and
+2.3                    Serving with Heterogeneous GPUs                                   analyze the impact of each variable on agentic serving.
+Several recent systems serve LLMs on heterogeneous GPU                                   Profiling Setup. Experiments are conducted on NVIDIA
+clusters. Some formulate GPU allocation as constrained                                   A40 GPUs running Qwen3-0.6B in bf16 precision. This
+optimization over cost or throughput, assigning GPU types                                model size is chosen to leave sufficient GPU memory head-
+to model replicas or partitions (Griggs et al., 2024; Mei                                room to accommodate the large and growing KV caches of
+et al., 2025; Jiang et al., 2024). Others route the prefill                              multi-turn agentic conversations, making the experimental
+and decode phases onto distinct GPU tiers, matching the                                  setup representative of realistic agentic serving conditions.
+compute-bound prefill and memory-bound decode to hard-                                   For heterogenous GPU experiments, we power cap GPUs
+ware suited to each (Patel et al., 2024; Jiang et al., 2025b;a;                          at 2/3 of their Thermal Dynamic Power (TDP) to repre-
+Shi et al., 2024). Although these approaches differ in op-                               sent lower-power GPUs that has less compute capacity but
+timization formulation and partitioning strategy, they share                             similar memory hardware. While results are model- and
+a common insight: LLM inference places non-uniform de-                                   hardware-specific, the general qualitative observations hold
+mands on compute, memory capacity, and memory band-                                      broadly across model sizes and GPU generations as the un-
+width, making it profitable to map workload to GPU capa-                                 derlying computational properties are architectural rather
+bilities rather than deploying a single homogeneous GPU                                  than configuration-specific.
+type. All of this work, however, targets single-turn infer-
+ence. At conversation granularity, agentic workloads ex-                                 3.1          Prefill Phase
+hibit a stable two-phase structure, a compute-bound first-
+turn prefill followed by a memory-bound trajectory, which                                We analyze the compute-bound prefill phase under multi-
+remains unexploited.                                                                     turn agentic conversations. We characterize each turn indi-
+                                                                                         vidually and use Time-to-first-token (TTFT) – latency from
+                                                                                         request arrival to the first generated token – for comparison.
+3                     C HARACTERIZATION OF AGENTIC                                       Our results show a clear picture: (1) first turn prefill la-
+                      W ORKLOADS                                                         tency is predictably expensive, but (2) caching and reusing
+                                                                                         the KV cache could substantially improve prefill latency at
+                                           Appended input          Output                later turns, and (3) KV cache transfer between model repli-
+                     100,000                                                             cas is relatively inexpensive in agentic scenarios. These
+                                                                                         insights motivate the design of ConServe in §4.
+
+
+Tokens (log scale)
+                      10,000
+
+                       1,000
+                                                                                                                  prefill
+                                                                                                                  prefill ( 1024 tokens):
+                        100                                                                          6000         1.47 ns·L² + 10.5 µs·L + 13.8 ms (R 2=1.000)
+                                                                                                                  prefill w/ prefix-cache hit
+                         10                                                                                       prefill w/ prefix-cache hit (median): 27 ms
+
+                                                                                         TTFT (ms)
+                               1   2   3      4    5     6     7    8       9   10
+                                                  Turn index                                         4000
+
+Figure 1. Input/Output token distribution of the first 10 turns from                                 2000
+agentic traces. For the appended input, turn-1 is the input prompt,
+turn-2+ is the tool call response.                                                                     0
+                                                                                                            102                 103                     104
+While LLM and agentic workloads share similar compu-                                                                                  Input tokens
+tational phases, agentic workloads behave differently due
+to their underlying characteristics, as shown empirically                                Figure 2. Characterization of TTFT under large inputs with and
+in Figure 1. The figure depicts the input and output to-                                 without caching. Uncached agentic prompts (≥ 104 ) incur
+ken distributions of agentic traces generated from SWE-                                  quadratic latency overheads but remain predictable as shown in
+bench bm25 13K with swe-agent, using Qwen3-Coder-                                        the label (R2 = 1.0).
+30B-A3B-Instruct as the trace-generation model. Agentic
+conversations begin with an initial input of tens of thou-                               Initial prefills are expensive but predictable.. We pro-
+                                                                                     4
+file prefill latency across a range of input lengths; results                                                                                                     35
+                                                                                               100         KV-transfer latency ( 1024 tokens): const   4.8 ms
+
+
+
+
+                                                                                                                                                                   KV-transfer share of TTFT (%)
+are shown in Figure 2. TTFT is nearly constant for short                                                                                                          30
+                                                                                                           KV-transfer latency ( 1024 tokens):
+
+
+
+
+                                                                    KV-transfer latency (ms)
+prompts, but grows quadratically once attention becomes                                                    linear 0.98 µs/tok + 5.3 ms (R 2=0.981)
+                                                                                               80          KV-transfer latency / TTFT                             25
+the dominant bottleneck. Prior work often models prefill la-
+tency as linear (Databricks, 2023), which is accurate when                                     60                                                                 20
+linear projection layers dominate the quadratic attention                                                                                                         15
+                                                                                               40
+term. First turn agentic prompts, however, can reach tens of                                                                                                      10
+thousands of tokens, where attention is no longer negligible                                   20                                                                 5
+and a quadratic fit is substantially more accurate. In both
+                                                                                                0                                                                 0
+regimes, TTFT is determined primarily by input length, al-                                           102                103            104                  10   5
+lowing prefill latency to be estimated accurately from the                                                                Input tokens
+input-token count alone. ConServe uses this observation to
+route incoming conversations away from saturated prefill            Figure 3. KV-transfer overhead is constant at short input lengths
+workers before they incur queueing delay.                           (< 1024) and scales linearly at long inputs (≥ 1024). KV-transfer
+                                                                    overhead between GPUs is significant when input is short but is
+Prefix caching reduces TTFT to near-constant in multi-              dominated by Prefill latency in agentic workloads where inputs
+turn agentic workloads. Figure 2 includes the latency               are tens of thousands of tokens long.
+of prefill stage with prefix-caching across a range of in-
+put tokens. As shown, prefix caching reduces TTFT to
+near-constant, reducing latency by two orders of magni-             der high batch sizes or long contexts lengths where mem-
+tude under long inputs. Since relatively small prompts are          ory bandwidth is saturated. Given the long context length
+appended to the whole history context after the first turn,         of agentic tasks, these workloads are memory-bound dur-
+prefix caching prior prompts and only calculating new KV            ing the decode stage.
+cache entries for the appended tokens would substantially
+speed up the prefill stage at later turns.                          Prefix-caching changes what impacts collocation over-
+                                                                    heads. We conduct a series of experiments to understand
+KV cache transfer between GPUs is marginal in agentic               the impact of collocating prefill and decode stages on a per
+workloads. Prefill-decode disaggregation – i.e., when pre-          iteration basis. In the first experiment, we begin a number
+fill and decode phases occur on separate model replicas –           of decode tasks and then introduce a prefill request after
+incurs additional KV cache transfer between the prefill and         58 – 92 decode iterations and measure the collocated itera-
+decode GPU. Figure 3 depicts the latency overhead of KV-            tions latency. Figure 5.a depicts these results across a range
+transfer and its relative impact on TTFT across a range of          of initial decode tasks (batch size) and prefill size requests.
+input tokens. While KV-transfer contributes significantly           In our second experiment, we maintain a consistent batch
+to TTFT at low input tokens (> 20%), it scales linearly             size and introduce the prefill request after a range of iter-
+with respect to input tokens and its impact is thus overshad-       ations. Figure 5.b depicts these results across a range of
+owed by quadratic prefill latency at long inputs, precisely         prefill size requests. Both figures depict results with and
+the operating domain of agentic workloads. Moreover, if             without prefix-cache hits. As shown, prefix-caching sig-
+no disaggregation happens for the rest of the turns given           nificantly improves results by approximately one order of
+huge speedup by prefix caching, the KV-transfer overhead            magnitude in both experiments. However, when the de-
+becomes negligible. ConServe relies on this insight when            coding context gets larger to where memory cost exceeds
+scheduling the first turn prefill stage for agentic requests.       to prefill compute cost, the iteration latency is largely af-
+                                                                    fected by the decoding context length. At 262,144 active
+3.2   Decode Phase                                                  kv-cache tokens, the iteration latency is determined by the
+                                                                    decoding instead of the collocated prefill. Hence, any pre-
+Output tokens are generated autoregressively across many            diction of such collocated iteration is invalid if the active
+iterations throughout the decode stage. We conclude                 kv-cache usage is not taken into account.
+that (1) agentic workloads are memory bound, (2) prefix-
+caching reduces collocation overheads, and (3) decoding             Decoding latency is highly variable. Our experimental re-
+latency is unpredictable. Our conclusions inform the the            sults indicate that decoding latency is highly variable, and
+design of ConServe in §4.                                           unlike the prefill stage, scheduling decisions should not
+                                                                    rely on estimating decoding latency. We record the TBT
+Agentic workloads are memory-bound. We profile the                  for 64 different, batched prompts across 32 runs and report
+average TBT across a range of batch sizes and KV lengths.           the iteration-level results in Figure 6. While the mean TBT
+As shown in Figure 4, mean TBT is relatively stable in              generally increases as the context length and number of it-
+low memory configurations but increases substantially un-           erations increase, individual TBT remains unpredictable.
+                                                                5
+                                 B·L = 64k                                                                                        Prefill tokens        4096    16384       32768
+               128 17.8 18.8 24.1 36.5                                 35                                                                    Prefix-cache    miss       hit
+                                                                                                                             a. Varying decoder batch size b. Varying decoder context length
+               64 16.1 15.9 16.5 21.6 34.1
+                                                                       30
+               32 15.1 14.9 15.8 15.6 20.7 33.9                                                                      103
+
+
+
+
+                                                                                            Iteration latency (ms)
+Batch size B                                                            Mean TBT (ms)
+               16 14.3 14.6 14.8 15.5 14.6 18.7 30.4
+                                                                       25
+                8 14.5 15.1 15.4 14.9 14.2 14.6 17.9 29.9                                                            102
+                4 15.5 14.7 14.9 14.8 15.0 15.9 14.8 17.6 29.5         20
+
+                2 15.9 15.4 15.4 14.9 15.0 14.4 14.6 15.8 17.7
+                                                                                                                     101
+                                                                       15                                                   20    21    22   23     24   25   210   211   212     213   214   215
+                1 13.8 12.5 13.1 13.0 14.2 13.6 13.9 14.4 13.7                                                                         Batch size             Individual context length (tokens)
+                   128   256     512 1024 2048 4096 8192 16384 32768
+                               Per-request context length L (tokens)
+                                                                                            Figure 5. Iteration latency of collocated prefill and decode stages.
+Figure 4. Heat map of mean time between tokens (TBT) across a                               (a) Latency of a prefill request arriving after 58 – 92 decode iter-
+range of batch sizes and context lengths. The dashed white line                             ations across a range decoder batch sizes. (b) Latency of a prefill
+highlights the boundary between unsaturated (lower left) and sat-                           request arriving after a range of decoding iterations with a fixed
+urated (upper right) memory bandwidth regions. Given the long                               batch size (8). Prefix-caching significantly improves collocation
+context length of agentic tasks, agentic workloads lay in the satu-                         overhead.
+rated memory bandwidth domain.
+                                                                                                                                        P5 P95 TBT Spread       P99 TBT         Mean TBT
+                                                                                                                     300
+                                                                                                                     250
+                                                                                                                     200
+Moreover, as shown in Figure 5.b, iteration latency under                                                            150
+collocation and prefix-caching depends on the prefill input                                                          100
+
+                                                                                             TBT (ms)
+size and the context length of running decode tasks. Fi-                                                               50
+nally, the total number of output tokens is input-dependent                                                            30
+and cannot be known apriori (Figure 1. Overall, while de-                                                              25
+coding latency is correlated with memory bandwidth uti-                                                                20
+                                                                                                                       15
+lization, we find that accurately estimating the per iteration                                                         10
+or end-to-end decoding latency is a challenging task that                                                                        800     1000      1200 1400 1600 1800                  2000
+depends on many complex or unknown factors. Hence,                                                                                                Decode Iteration Counter
+ConServe’s design opts to not rely on such estimates for
+scheduling purposes.                                                                                                 Figure 6. High variance in TBT throughout a long decode
+
+
+3.3              Heterogeneous Serving
+                                                                                            Power capping has a marginal effect on the decode stage
+We vary the GPU power caps to simulate the impact of het-                                   of agentic workloads. We repeat the experiments in Figure
+erogeneous agentic serving on the prefill and decode phase.                                 4 on power-capped GPUs and show the results in Figure 8.
+We find that prefill and decode are impacted significantly                                  As depicted, decoding is marginally impacted when mem-
+and marginally, respectively. These findings further moti-                                  ory is saturated, i.e., the operating regime where agentic
+vate ConServe’s design choices in §4.                                                       operations occur. This insight allows ConServe to delegate
+                                                                                            decoding to less powerful GPUs when possible.
+Power capping impacts the prefill stage heavily but has
+a marginal effect on prefix caching. We repeat the ex-                                      4                         C ON S ERVE
+periments in Figure 2 on power-capped GPUs and show
+the difference in performance in Figure 7. Since prefill is                                 ConServe instantiates conversation-level scheduling with a
+compute-bound at high input token ranges, power-capping                                     minimal placement policy. As illustrated in Figure 9, the
+significantly increases TTFT. On the other hand, prefill                                    system runs on a prefill-decode disaggregated architecture:
+with prefix-caching remains relatively stable irrespective of                               one model replica is dedicated to processing input prompts
+input size. This insight harmonizes well with ConServe’s                                    (the prefiller node), and the remaining replicas are dedi-
+heterogeneous mapping: turn 1 prefill stages are scheduled                                  cated to generating output tokens (the decoder replicas).
+on the best available GPUs, whereas later prefill stages with                               A conversation is bound to one decoder replica at arrival,
+prefix-cache hits can occur on less powerful decode GPUs                                    and the binding persists for the conversation’s lifetime. The
+with marginal performance penalties.                                                        first-turn prefill is routed to the prefiller where the long ini-
+                                                                                        6
+                                                                                                                         Online Scheduling
+
+                                prefill                                                                                                                                Prompt for
+                                                                                                                                                                                                Prefiller
+
+
+                                                                                                                                                                                        Compute-Bound
+
+
+                   40           prefill w/ prefix-cache hit                                                                     Prefill Latency Modeling
+
+                                                                                                                                                                       Turn-1 Prefill
+
+                                                                                                                                     Profilied Offline
+
+
+
+
+ TTFT change (%)
+                   30                                                                                                                                                       KV Cache for
+
+
+                                                                                                                                                                           Turn-1 Decode
+                                                                                                                Prompt
+
+                   20
+                                                                                                                                        ConServe
+
+                                                                                                                                        Scheduler
+
+                                                                                                                                                                                 Decoder Pool
+
+
+                                                                                                                                                                              Memory-Bound Tail
+
+
+                   10                                                                                                                                                              Decoder 1
+
+
+
+
+                    0                                                                                                     Prefiller Context
+
+                                                                                                                                                     Decoder
+
+
+                                                                                                                                               KV-Cache Utilization
+
+                                                                                                                                                                                   Decoder 2
+
+
+                                                                                                                             Monitoring                                                 ...
+                                                                                                                                                    Monitoring
+
+
+                        102                  103                   104                                                                                                             Decoder N
+
+
+
+                                                   Input tokens
+                                                                                                                                                                                              Conversation
+                                                                                                                                                            KV Occupancy
+                                                                                                                                                                                                pinned
+                                                                                                                                   Prefill Completion
+
+Figure 7. TTFT difference between uncapped GPUs and GPUS
+capped at 2/3 TDP. Power capping impacts the prefill stage heav-                                                Compute Bound             Memory Bound             Data Path            Monitoring Signal
+
+
+ily but has a marginal effect on prefix caching.
+                                                                                                                         Figure 9. ConServe System Architecture.
+                                B·L = 64k
+               128 +3.4% -2.9% +2.3% +2.2%
+                                                                               10
+                                                                                                          can therefore decide whether to admit a new conversation,
+                   64 +1.2% +0.1% +2.7% +1.9% +2.0%
+                                                                                                          where to bind it, and when to scale out by reading current
+                   32 -2.9% -0.8% -5.4% -1.7% +2.0% +2.7%                      5                          system state rather than forecasting decode behavior.
+
+
+Batch size B                                                                           Mean TBT (%)
+                   16 +12.5% +9.4% +6.5% -5.7% +3.9% +1.8% +1.4%
+                                                                               0                          4.1     Instance Configuration
+                    8 +12.7% +5.8% -3.0% -0.0% +3.9% +10.1% +1.5% +1.6%
+                                                                                                          Provisioning N is bounded by two constraints on the de-
+                    4 -6.9% -1.2% +2.3% +9.0% -0.6% -10.0% +5.3% +1.5% +1.0%       5
+                                                                                                          coder side. The first is throughput: aggregate decoder
+                    2 +5.3% +6.0% -2.0% -0.0% +1.8% +2.3% -1.7% -9.4% +2.0%                               throughput must process the tokens consumed and gener-
+                                                                                   10                     ated across each conversation’s lifetime. The second is
+                    1 -1.1% +6.5% -2.3% +1.9% +0.8% +3.9% -0.8% -4.1% -1.8%
+                                                                                                          memory: each decoder pins its bound conversations and
+                         128   256     512 1024 2048 4096 8192 16384 32768                                holds their KV cache in GPU memory, limiting concurrent
+                                     Per-request context length L (tokens)
+                                                                                                          conversations per replica to B slots, where B is determined
+Figure 8. Heat map of mean TBT difference uncapped GPUs and                                               by GPU memory capacity and per-conversation peak KV
+GPUS capped at 2/3 TDP across a range of batch sizes and context                                          footprint.
+lengths. The dashed black line highlights the boundary between
+unsaturated (lower left) and saturated (upper right) memory band-                                         Let R denote the arrival rate, Td the per-decoder token
+width regions. Power capping has a marginal effect in the satu-                                           throughput, Ld the mean per-conversation token volume
+rated memory bandwidth domain.                                                                            handled by decoders (turn-1 decode plus all turn 2+ prefill
+                                                                                                          and decode), and W the mean wall-clock lifetime including
+                                                                                                          time spent on external tool calls. N decoders must satisfy
+tial prompt is processed; the resulting KV cache is trans-                                                both constraints simultaneously:
+ferred once to the bound decoder. The first-turn decode
+and every subsequent turn’s incremental prefill and decod-
+ing then execute on that decoder with full KV cache reuse
+across turns. The system makes one routing decision per                                                                     N · Td ≥ R · Ld                     (throughput)                                 (1)
+conversation and predicts no decode-side quantity at any                                                                     N ·B ≥R·W                          (memory)                                     (2)
+point.
+A ConServe deployment consists of one prefill node and                                                    The prefill node saturates at arrival rate R∗ = Tp /Lin ,
+N decoder replicas, with N chosen such that the prefill                                                   where Tp is the prefill input throughput and Lin the mean
+node saturates before the decoder pool under the work-                                                    first-turn input length. ConServe provisions N as an in-
+load’s input-to-output token ratio. This deliberate over-                                                 teger more than satisfying both inequalities at R = R∗ .
+provisioning of decoders places the system’s throughput                                                   This places the throughput bottleneck on the prefill node,
+ceiling on the prefill side, where the relevant signal (input                                             where input token rate maps deterministically to expected
+token rate) is observable at admission time and the cost-per-                                             utilization via the offline-profiled latency curve. The spe-
+token relationship is deterministic (§3.1). The scheduler                                                 cific value of N used in our evaluation is given in §5.1.
+                                                                                                      7
+4.2   Reactive Scheduling                                                                   Collocated         Full Disagg     AMPD      ConServe     SLO (5×)
+                                                                                          100         TTFET                  Last-turn TBT            E2E
+The scheduler operates on two signals, both directly ob-
+servable. The first, the prefill latency curve, is profiled of-                            10
+                                                                      gmean
+                                                                                            5
+fline as a deterministic function of input token count (§3.1);
+given an incoming conversation’s first-turn prompt length,
+the scheduler reads off the prefill node’s expected utiliza-                                1
+tion in constant time. The second is per-decoder active KV                                100
+cache occupancy. Because every turn reuses the conver-
+sation’s accumulated history, every byte of KV cache held                                  10
+                                                                                            5
+for a live conversation is part of its active working set; the        p95
+scheduler decrements occupancy on conversation termina-
+                                                                                            1
+tion so the signal always reflects only currently active state
+rather than allocated-but-idle memory. Both signals are                                   100
+
+
+
+                                                                      SLO violation (%)
+properties of state the system already maintains, not fore-                                25
+casts of what the workload will do next.
+A new conversation enters the system at its first turn.
+The first-turn prefill is routed unconditionally to the prefill                             0
+                                                                                                0.5      1       1.5 0.5           1    1.5 0.5       1     1.5
+node. Once the prefill completes and the KV cache is trans-                                                       Request rate (conv / s)
+ferred, the scheduler binds the conversation to the decoder
+replica with the lowest current KV cache occupancy. The
+                                                                      Figure 10. Normalized agentic performance results over multiple
+binding is persistent: every subsequent turn for this conver-         request arrival rates (lower is better). AMPD has 10% wrong pre-
+sation executes on the same decoder, with no re-evaluation            diction rate.
+of where it should go.
+                                                                                                Collocated           Full Disagg        AMPD          ConServe
+Because the two signals are direct measurements of system
+state, the same observability extends to capacity manage-                                 1.0
+ment. Imminent prefill saturation is detectable from the                                  0.8
+input token rate against the profiled curve, and decoder sat-
+uration surfaces as aggregate KV cache pressure across the                                0.6
+                                                                         CDF
+pool. Provisioning additional capacity in either tier follows                             0.4
+from the same observations the scheduler already makes.
+                                                                                          0.2
+4.3   Heterogeneous GPU Mapping                                                           0.0
+                                                                                                      102        103   104                           102
+ConServe segments a conversation into a compute-bound                                                        TTFT (ms)                         TBT (ms)
+first-turn prefill and a memory-bound tail, mirroring the
+phase structure that prefill-decode disaggregation exploits.
+                                                                      Figure 11. Overall TTFT and TBT distribution at RPS 1.634.
+This segmentation maps cleanly onto heterogeneous GPU
+tiers. Memory-bound workloads scale less aggressively
+with newer hardware than compute-bound workloads do,                  5                    E VALUATION
+so decoder replicas, which run the memory-bound tail, can
+execute on older lower-power GPUs without proportional                Our evaluation addresses the following questions:
+throughput loss, while the prefill node takes the newest
+high-power GPU available.                                                             • Q1: Does ConServe match or beat all baselines on
+                                                                                        latency?
+This mapping requires no changes to the scheduling logic.
+The same two observable signals drive placement on either
+                                                                                      • Q2: Does ConServe maintain SLO at saturation?
+uniform or heterogeneous hardware, and the conversation-
+level commitment ensures KV state is transferred be-
+tween tiers at most once per conversation. Energy effi-                               • Q3: Does ConServe avoid the routing error sensitivi-
+ciency emerges as a consequence: the system spends high-                                ties of per-turn approaches?
+power compute only on the turn that requires it, while the
+memory-bound tail runs on hardware that consumes sub-                                 • Q4: Does the heterogeneous variant translate to en-
+stantially less power.                                                                  ergy efficiency wins?
+                                                                  8
+5.1   Experiment Setup                                                     with our offline profiling results at best effort. Be-
+                                                                           cause in all our experiments, executing the turn 2+
+Workload and hardware We evaluate on agentic
+                                                                           prefill locally on the decoders is more effecient than
+traces generated from SWE-bench bm25 13K with swe-
+                                                                           migrating it to the prefiller, all reported AMPD results
+agent, using Qwen3-Coder-30B-A3B-Instruct as the trace-
+                                                                           except Figure 12 induce a 10% wrong prediction rate,
+generation model. Traces are replayed on a 4-GPU
+                                                                           i.e., the scheduler migrates the turn 2+ prefill to the
+NVIDIA A40 machine with Qwen3-0.6B as the served
+                                                                           prefiller for 10% of all turns.
+model. The smaller served model leaves sufficient memory
+headroom for the long KV caches characteristic of multi-
+turn agentic conversations. To simulate the serving per-             Metrics. We report three latency metrics: TTFET, last-
+formance on heterogeneous GPUs, we power cap 3 GPUs                  turn TBT, and end-to-end (E2E) latency, motivated in §2.2.
+to 2/3 of their TDP (300W) to represent prior-generation             Together they capture the three user-facing performance di-
+GPUs with less compute capacity but similar memory hard-             mensions that matter for multi-turn agentic conversations.
+ware.                                                                For comparison with prior work, we additionally report
+                                                                     conventional per-turn TTFT and TBT distributions, though
+System configuration. Each served model replica occu-                these metrics conflate intermediate tool-call turns with the
+pies one GPU. The prefiller sustains roughly 25k input to-           final user-facing reply and therefore do not reflect end-user
+kens per second, while each decoder produces 1k output               experience.
+tokens per second and accommodates approximately 300k
+tokens of KV cache. We allocate one prefiller and three              5.2   Q1: Agentic Conversation Performance
+decoders across the four-GPU machine. As a sanity check
+following the analysis in §4.1, an average of 15k input to-          Agentic performance. Figure 10 reports normalized geo-
+kens and 1k output tokens per conversation would require             metric mean and p95 latencies for TTFET, last-turn TBT,
+at least 1.67 decoders per prefiller. The 3 decoder config-          and E2E across the five systems at request rates from 0.5
+uration is a guarantee that the prefiller saturates before the       to 1.5 conversations per second under Poisson arrivals. We
+decoders.                                                            additionally report results at 1.634 conv/s, which is not a
+                                                                     Poisson rate but a synthesized arrival pattern that holds the
+Implementation and Baselines.                                        prefiller exactly at its saturation throughput, isolating be-
+We implement ConServe on with vLLM (Kwon et al.,                     havior at the system’s capacity limit. For AMPD we fixed
+2023) as the LLM serving engine and LMCache (Cheng                   a wrong prediction rate of 10%, with further discussion in
+et al., 2025) as the Prefill-Decode disaggregation manager.          section 5.4.
+We configure the prefiller model replica with a vLLM stan-           ConServe outperforms AMPD by reducing up to 19.17%
+dard 8192 chunked token size per batch to prevent aggres-            and +51.08% on geometric mean and p95 TTFET. At low
+sive queueing due to long context. We compare against                to moderate loads (0.5 to 1.25 conv/s), ConServe, AMPD,
+three baselines.                                                     and Collocated remain within 2× of the baseline. At satu-
+                                                                     ration (1.5 to 1.634 conv/s), ConServe holds steady while
+   • Collocated uses all four GPUs as mixed-batch repli-             Collocated and AMPD degrade sharply at p95, reflecting
+     cas, and runs each conversation on a single replica             their respective structural failure modes: Collocated suf-
+     with prefill and decode batched together. Each model            fers from prefill-decode contention growing with load, and
+     replica is configured with a 2944 chunked token size.           AMPD accumulates routing-decision errors that compound
+     This size is derived from our offline profiling, such           into prefiller queue pressure (§5.4). Full Disaggregation is
+     that the iteration latency is within 5x baseline SLO, as        uncompetitive at every operating point, with gmean TTFET
+     practiced in prior work (Stojkovic et al., 2025).               and E2E exceeding 10× the baseline. Routing every turn
+                                                                     through the prefill node forfeits the cross-turn KV cache
+   • Full Disaggregation routes every turn through a ded-            reuse that dominates efficiency in multi-turn workloads,
+     icated prefill node.                                            and additionally pays a per-turn KV transfer cost.
+   • We also implement AMPD (He et al., 2026) at                     Last-turn TBT inverts the ordering. Full Disaggregation
+     our best effort, which performs per-turn prediction-            achieves the lowest TBT across all loads, since its de-
+     based disaggregation for multi-turn workloads. As               coder replicas process only decode tokens with no prefill
+     bi-directional KV cache transfer (between two model             interference. At saturation, ConServe’s gmean last-turn
+     replicas) and management is infeasible to implement             TBT (2.49× baseline) is 91.85% higher than Full Disag-
+     in a reasonable amount of time, we simulate the la-             gregation’s (1.35×). This penalty is the price of preserv-
+     tency of KV cache transfer and stall requests for that          ing cross-turn KV cache reuse, and is dwarfed by the pre-
+     period. We further post-process the experiment trace            fill latency that Full Disaggregation incurs on every turn:
+                                                                 9
+its gmean TTFET reaches 18.78× baseline against Con-                 Collocated violates both TTFET and last-turn TBT SLOs at
+Serve’s 2.53×, translating to 4.7× worse E2E. AMPD pro-              1.634 conv/s, since prefill-decode contention degrades both
+duces essentially identical TBT to ConServe despite dis-             phases simultaneously. AMPD violates only the TTFET
+aggregating roughly 10% of turn 2+ prefills, showing that            SLO, because its per-turn routing errors accumulate on the
+partial disaggregation at this rate gains no measurable TBT          prefiller but leave the decoder workload unchanged (§5.4).
+benefit while still paying the TTFET cost of those routing           Full Disaggregation violates the TTFET and E2E SLOs at
+decisions (§5.4). Collocated has the worst p95 TBT at satu-          nearly 100% across all loads, with last-turn TBT remaining
+ration (7.52× baseline, 72% worse than ConServe), reflect-           under the SLO due to its interference-free decoder design.
+ing the prefill-decode contention from batching long initial
+                                                                     The structural reason for ConServe’s SLO robustness is that
+prefills with ongoing decoder workloads.
+                                                                     the prefiller’s load is bounded by design. Only turn-1 pre-
+A deeper look at LLM metrics. Figure 11 shows the per-               fills route to the prefill node, and the rate at which they ar-
+turn TTFT and TBT CDFs across all turns and conversa-                rive is gated by incoming conversation arrival. Since turn-
+tions. Full Disaggregation pays both the full prefill cost           1 prefill latency is a deterministic function of input token
+and the KV transfer on every turn, producing the right-              count (§3.1), the system operates exactly at the prefiller’s
+most TTFT distribution; its prefill-free decoders produce            saturation capacity without exceeding it. Neither baseline
+the leftmost TBT distribution.                                       has this property: Collocated absorbs all load on a single
+                                                                     batched replica pool, and AMPD’s per-turn routing injects
+The TTFT CDF resolves into three regimes for the remain-             unpredictable additional prefiller load that breaks the oper-
+ing systems. Below the 0.7 percentile, ConServe, AMPD,               ating bound.
+and Collocated overlap: these are turn 2+ prefills, which
+complete quickly regardless of where they execute. Be-               5.4   Q3: Pitfalls of Per-Turn Routing
+tween 0.7 and 0.8, ConServe pulls ahead significantly. This
+regime contains turn-1 prefills, which in Collocated batch           AMPD’s per-turn predictions are susceptible to three
+with ongoing turn 2+ prefills on the same replicas, and in           sources of error: the cost model does not account for de-
+AMPD wait behind the queue formed by wrongly disag-                  coder KV cache utilization, which directly affects decode
+gregated turn 2+ prefills on the prefill node. Above 0.8,            throughput (§3.2); when incremental prefills batch with
+the ordering inverts: Collocated becomes best because its            heavy ongoing decode, the resulting latency has high vari-
+four-GPU pool prevents compute saturation, while AMPD                ance that offline profiling cannot capture; and most con-
+becomes worst as its accumulated prefill queue stretches             sequentially, the cost model does not account for prefiller
+into the tail.                                                       queueing pressure, so each erroneously disaggregated turn
+                                                                     2+ prefill adds to the prefiller’s queue and delays all sub-
+The TBT CDF completes the picture. ConServe and
+                                                                     sequent prefill workload. ConServe sidesteps all three by
+AMPD produce nearly identical distributions across the
+                                                                     scheduling on incoming input prompt size alone, which is
+full range; AMPD’s 10% per-turn disaggregation does not
+                                                                     fully observable and makes the prefiller’s saturation point
+meaningfully change which prefills reach the decoders. Be-
+                                                                     deterministic, enabling predictable autoscaling.
+low the 0.7 percentile, Collocated outperforms both be-
+cause it dedicates four GPUs to decoding while ConServe              Figure 12 shows that AMPD is highly sensitive to even
+and AMPD dedicate only three, giving Collocated one-                 small cost-estimation errors. At a 0% wrong-prediction
+third more aggregate memory bandwidth. Above the 0.7                 rate, AMPD routes every turn 2+ prefill locally and re-
+percentile, this advantage inverts as long turn-1 prefills           duces to ConServe, so the curves begin at ConServe’s op-
+batch with ongoing decode on Collocated’s replicas and in-           erating point. At just 5% wrong predictions, SLO viola-
+flate per-step latency, while ConServe and AMPD insulate             tions reach roughly 7.8% for TTFET and 6.3% for E2E.
+the decoders from this contention.                                   As the wrong-prediction rate climbs to 50%, both gmean
+                                                                     and p95 latencies grow linearly and SLO violations ex-
+5.3   Q2: Serving Throughput and Quality                             ceed 50%. The linearity follows directly from the queue-
+                                                                     ing mechanism: each wrong decision adds one unit of
+Figure 10 (third row) reports SLO violation rates. We set            unanticipated load to a system operating at saturation, so
+the SLO threshold at 5× the baseline latency for each met-           the resulting queue delay scales with the cumulative ex-
+ric, where the baseline is measured by executing a single            cess load. Our evaluation runs a finite trace subset, after
+request without batching or interference. This 5× threshold          which the prefiller queue drains. In a sustained production
+follows standard practice in prior LLM serving work. Con-            workload, the queueing pressure continues to accumulate,
+Serve sustains zero SLO violations across all three metrics          and the SLO violations observed here form a lower bound
+at every request rate tested, including the 1.634 conv/s sat-        on AMPD’s deployment-scale impact. Last-turn TBT re-
+uration point. The baselines fail at saturation in metric-           mains flat throughout, since routing errors affect interme-
+specific patterns that reveal their underlying failure modes.
+                                                                10
+                                                                                                           300W / 300W       300W / 200W         SLO (5×)
+                  TTFET      Last-turn TBT         E2E       SLO (5× baseline)
+                                                                                                      TTFET p95                              Last-turn TBT p95
+                              a. Normalized gmean latencies                             100
+              6
+                                                                                         50
+
+                  ConServe
+              5                                                                          25
+              4                                                                          10
+                                                                                          7
+                                                                                          6
+              3                                                                           5
+                                                                                          4
+              2
+                                                                                          3
+                                                                                          2
+                                                                                          1
+                                   b. Normalized p95 latencies
+             14                                                                                        E2E p95                                Tokens per Joule
+
+                  ConServe
+             12                                                                         100                                     80
+             10
+                                                                                         50                                     70
+                                                                                         25                                     60
+              8
+              6                                                                          10                                     50
+                                                                                          7
+              4                                                                           6                                     40
+                                                                                          5
+                                                                                          4
+                                         c. SLO violation                                 3                                     30
+       60%                                                                                2
+                                                                                          1                                     20
+
+                  ConServe
+       50%
+                                                                                             cated isagg
+                                                                                        Collo Full D         AMPD ConServe      Collo
+                                                                                                                                     catedull Disagg   AMPD ConServe
+       40%                                                                                                                               F
+       30%
+       20%                                                                              Figure 13. P95 agentic performance and energy efficiency on het-
+       10%                                                                              erogeneous GPUs.
+        0%
+                                      d. Energy efficiency
+             64                                                        ConServe         rather than computing. The effect compounds with error
+                                                                                        rate: AMPD’s tokens-per-joule declines monotonically to-
+tokens / J
+             62
+                                                                                        ward 58 tokens/J at a 50% wrong-prediction rate, while
+             60
+                                                                                        ConServe holds constant by construction.
+             58
+                     0%      10%          20%        30%         40%         50%        5.5   Q4: Serving with Heterogeneous GPUs
+                                     Wrong-prediction rate
+                                                                                        ConServe segments each conversation into a compute-
+                                                                                        bound first-turn prefill and a memory-bound tail, mirroring
+Figure 12. Comparison between ConServe and AMPD over dif-                               the prefill-decode abstraction at conversation granularity. If
+ferent wrong prediction rate.                                                           this segmentation is faithful, the memory-bound tail should
+                                                                                        tolerate a reduced power budget on the decoder GPUs:
+                                                                                        its throughput is gated by memory bandwidth, not by the
+diate turns but never reach the user-visible final turn. Con-
+                                                                                        compute capacity a power cap removes. Figure 13 tests
+Serve has no equivalent degradation curve: it makes no per-
+                                                                                        this, comparing a homogeneous configuration (300W pre-
+turn routing decision and therefore generates no prediction
+                                                                                        fill, 300W decoders) against a heterogeneous one (300W
+error.
+                                                                                        prefill, 200W decoders).
+The same routing errors degrade energy efficiency (Fig-
+                                                                                        ConServe realizes two energy wins. Its scheduling alone
+ure 12.d). A wrongly migrated turn 2+ prefill carries sub-
+                                                                                        is energy-efficient in the homogeneous configuration, since
+stantial reused KV cache; mixing this memory-heavy work
+                                                                                        confining compute-bound work to one prefill node and run-
+with the compute-bound turn-1 prefills on the prefiller low-
+                                                                                        ning the memory-bound tail without per-turn disaggrega-
+ers the prefiller’s utilization. The misrouted conversations
+                                                                                        tion avoids the wasted transfers and idle cycles that lower
+also incur longer latency, and these delays accumulate into
+                                                                                        the baselines’ tokens-per-joule. Capping the decoders to
+a longer wall-clock time to serve the full workload. At
+                                                                                        200W then adds a further gain: tokens-per-joule rises by
+the 1.634 conv/s saturation point, with 10% wrong pre-
+                                                                                        22.75% while p95 TTFET, last-turn TBT, and E2E remain
+dictions, AMPD takes 15% longer than ConServe to drain
+                                                                                        essentially unchanged. The memory-bound tail absorbs the
+the workload while delivering 7.5% lower tokens-per-joule.
+                                                                                        power cap, so the heterogeneous mapping does not trade
+Because the workload processes a fixed token volume, the
+                                                                                        away ConServe’s scheduling advantage but compounds it.
+lower efficiency reflects higher total energy; that the 15%
+time penalty exceeds this energy increase indicates the                                 The baselines do not share this property. Collocated
+GPUs spend the extra time under-utilized, idling on queue                               batches prefill and decode on the same GPUs, so reducing
+                                                                                   11
+decoder power to 200W starves the compute-bound pre-                    Agentic and Application-Aware Serving. A growing
+fill: its p95 TTFET worsens by 11.15% under the hetero-                 body of work optimizes serving for the structure of agen-
+geneous configuration. Full Disaggregation cannot meet                  tic applications. Parrot recovers prompt sharing and re-
+the SLO in either configuration, leaving its energy num-                quest dependencies through application-level dataflow (Lin
+bers moot. AMPD gains the same power-cap benefit as                     et al., 2024). A second line targets the tool-call period that
+ConServe, since it also runs decode on the capped GPUs,                 separates an agent’s turns: InferCept retains, discards, or
+but it carries the per-turn routing penalties characterized in          swaps the paused KV cache while an external call runs (Ab-
+§5.5.                                                                   hyankar et al., 2024), Continuum retains KV state across
+                                                                        pauses under a time-to-live policy (Li et al., 2025), and Su-
+6    R ELATED W ORK                                                     tradhara co-designs orchestrator and engine to overlap tool
+                                                                        execution with subsequent prefill and decode (Biswas et al.,
+                                                                        2026). KVFlow evicts and prefetches cache entries ac-
+LLM Request Scheduling. LLM request scheduling has                      cording to an agent execution graph (Pan et al., 2025), and
+been studied along several axes. Iteration-level scheduling             Autellix raises the scheduling unit to the agentic program
+batches and preempts at the granularity of individual de-               to order calls against head-of-line blocking (Luo et al.,
+code steps to raise utilization (Yu et al., 2022; Sun et al.,           2025). Several of these optimize conversation-level rather
+2024), and recent schedulers route or reorder requests us-              than per-turn objectives: Continuum targets job completion
+ing predicted output lengths or learned rankings (Fu et al.,            time, and Sutradhara optimizes final-answer latency, the
+2024; Jain et al., 2025). A parallel line schedules across the          same quantity ConServe captures as TTFET. All of them
+prefill-decode split: disaggregation systems decide where               operate within a conversation whose physical placement is
+each phase executes and how the two scale independently                 fixed, managing its cache, overlapping its tool calls, and
+(Zhong et al., 2024; Patel et al., 2024), while intra-GPU               ordering its requests on an instance already chosen. None
+and unified designs revisit where the split is drawn (Shi               makes the placement decision itself: where the first-turn
+et al., 2025; Gao et al., 2025; Wang et al., 2025). Elastic             prefill runs, when its KV state transfers, and which decoder
+systems extend this to autoscaling prefill and decode ca-               holds the conversation for its lifetime. ConServe commits
+pacity in response to load (Zhang et al., 2025; Lai et al.,             this decision once from observable state and is orthogonal
+2025). Production frameworks fold all of these together:                to this line of work, which caches, overlaps, and sched-
+NVIDIA Dynamo unifies KV-cache-aware routing, condi-                    ules the calls within a conversation ConServe has already
+tional prefill-decode disaggregation, SLO-driven autoscal-              placed.
+ing, and tiered KV cache management in one serving sys-
+tem (NVIDIA, 2025). Whether these mechanisms are stud-
+                                                                        7   C ONCLUSION
+ied in isolation or integrated this way, the unit of scheduling
+remains the request, or its constituent phases and iterations.          We introduce ConServe, a conversation-level disaggrega-
+ConServe raises the unit to the conversation: it commits                tion scheduler for agentic serving. ConServe raises the
+one placement per conversation and never revisits it, which             scheduling unit from the turn to the conversation, which
+is what lets scheduling condition on observable state rather            collapses turn-level irregularity into a stable two-phase
+than predicted per-request cost.                                        structure: a compute-bound first-turn prefill followed by
+                                                                        a memory-bound tail. ConServe routes the first-turn prefill
+KV Cache Management. A separate line of work tar-                       to a high-power prefiller provisioned as the system bottle-
+gets how key-value state is stored and reused rather than               neck, transfers the KV cache exactly once, and pins each
+where the computation that produces it runs. Hierarchical               conversation to a decoder replica for its lifetime, condition-
+and distributed cache layers move KV state across memory                ing placement only on observable turn-1 input length and
+tiers and across the cluster to extend reuse beyond a sin-              per-decoder KV occupancy rather than predicted per-turn
+gle instance (Gao et al., 2024; Qin et al., 2025; Hu et al.,            cost. Experiments on agentic workloads show that Con-
+2024; Cheng et al., 2025), and compression and offload-                 Serve reduces p95 TTFET by 51.08% over per-turn routing
+ing shrink or relocate the cache to fit larger working sets             while sustaining zero SLO violations at saturation, and its
+(Li et al., 2024; Liu et al., 2024a). These mechanisms                  phase split maps onto heterogeneous GPU tiers for a further
+operate at a different layer than ConServe, which sched-                22.75% gain in energy efficiency.
+ules computation and assumes only standard local prefix
+caching beneath it. The two compose: richer cache man-                  R EFERENCES
+agement widens what can be reused, while ConServe’s
+                                                                        Reyna Abhyankar, Zijian He, Vikranth Srivatsa, Hao
+conversation-level placement keeps the reusable prefix on
+                                                                          Zhang, and Yiying Zhang. 2024. InferCept: Effi-
+the instance that will read it, so after the first turn it never
+                                                                          cient Intercept Support for Augmented Large Language
+crosses the network again.
+                                                                   12
+  Model Inference. arXiv:2402.01869 [cs.LG] https:             Tyler Griggs, Xiaoxuan Liu, Jiaxiang Yu, Doyoung Kim,
+  //arxiv.org/abs/2402.01869                                     Wei-Lin Chiang, Alvin Cheung, and Ion Stoica. 2024.
+                                                                 M\’elange: Cost efficient large language model serv-
+Amey Agrawal, Nitin Kedia, Ashish Panwar, Jayashree              ing by exploiting gpu heterogeneity. arXiv preprint
+ Mohan, Nipun Kwatra, Bhargav S. Gulavani, Alexey                arXiv:2404.14527 (2024).
+ Tumanov, and Ramachandran Ramjee. 2024. Tam-
+ ing Throughput-Latency Tradeoff in LLM Inference              Wenhao He, Youhe Jiang, Penghao Zhao, Quanqing Xu,
+ with Sarathi-Serve. In 18th USENIX Symposium on                Eiko Yoneki, Bin Cui, and Fangcheng Fu. 2026. Effi-
+ Operating Systems Design and Implementation, OSDI              cient multi-round llm inference over disaggregated serv-
+ 2024, Santa Clara, CA, USA, July 10-12, 2024, Ada              ing. arXiv preprint arXiv:2602.14516 (2026).
+ Gavrilovska and Douglas B. Terry (Eds.). USENIX As-
+ sociation, 117–134.                                      Cunchen Hu, Heyang Huang, Junhao Hu, Jiang Xu,
+                                                            Xusheng Chen, Tao Xie, Chenxi Wang, Sa Wang, Yun-
+Anthropic.     2026.          Models,     Usage,     and    gang Bao, Ninghui Sun, and Yizhou Shan. 2024. Mem-
+  Limits     in    Claude    Code.           https://       Serve: Context Caching for Disaggregated LLM Serving
+  support.claude.com/en/articles/                           with Elastic Memory Pool. arXiv:2406.17565 [cs.DC]
+  14552983-models-usage-limits-in-claude-code.              https://arxiv.org/abs/2406.17565
+  Accessed: 2026-05-30.
+                                                          Kunal Jain, Anjaly Parayil, Ankur Mallick, Esha Choukse,
+Anish Biswas, Kanishk Goel, Srivarshinee S, Jayashree
+                                                            Xiaoting Qin, Jue Zhang, Íñigo Goiri, Rujia Wang,
+  Mohan, Alind Khare, Anjaly Parayil, Ramachandran
+                                                            Chetan Bansal, Victor Rühle, Anoop Kulkarni, Steve
+  Ramjee, and Chetan Bansal. 2026. Sutradhara: An In-
+                                                            Kofsky, and Saravan Rajmohan. 2025.              Intelli-
+  telligent Orchestrator-Engine Co-design for Tool-based
+                                                            gent Router for LLM Workloads: Improving Per-
+  Agentic Inference. arXiv:2601.12967 [cs.DC] https:
+                                                            formance Through Workload-Aware Load Balancing.
+  //arxiv.org/abs/2601.12967
+                                                            arXiv:2408.13510 [cs.DC] https://arxiv.org/
+Harrison Chase. 2022. LangChain. https://github.            abs/2408.13510
+  com/langchain-ai/langchain
+                                                          Youhe Jiang, Fangcheng Fu, Xiaozhe Yao, Taiyi Wang, Bin
+Yihua Cheng, Yuhan Liu, Jiayi Yao, Yuwei An, Xiaokun        Cui, Ana Klimovic, and Eiko Yoneki. 2025a. Thunder-
+  Chen, Shaoting Feng, Yuyang Huang, Samuel Shen,           Serve: High-performance and Cost-efficient LLM Serv-
+  Kuntai Du, and Junchen Jiang. 2025. LMCache: An           ing in Cloud Environments. In Proceedings of the Eighth
+  Efficient KV Cache Layer for Enterprise-Scale LLM In-     Conference on Machine Learning and Systems, MLSys
+  ference. arXiv preprint arXiv:2510.09665 (2025).          2025, Santa Clara, CA, USA, May 12-15, 2025, Matei
+                                                            Zaharia, Gauri Joshi, and Yingyan (Celine) Lin (Eds.).
+Databricks.     2023.          LLM      Inference    Per-
+                                                            OpenReview.net/mlsys.org.
+  formance       Engineering:         Best     Practices.
+  https://www.databricks.com/blog/                        Youhe Jiang, Ran Yan, Xiaozhe Yao, Yang Zhou, Beidi
+  llm-inference-performance-engineering-best-practices.     Chen, and Binhang Yuan. 2024. HexGen: Genera-
+                                                                 tive Inference of Large Language Model over Hetero-
+Yichao Fu, Siqi Zhu, Runlong Su, Aurick Qiao, Ion Sto-           geneous Environment. In Forty-first International Con-
+  ica, and Hao Zhang. 2024. Efficient LLM Schedul-               ference on Machine Learning, ICML 2024, Vienna, Aus-
+  ing by Learning to Rank. arXiv:2408.15792 [cs.LG]              tria, July 21-27, 2024 (Proceedings of Machine Learning
+  https://arxiv.org/abs/2408.15792                               Research), Ruslan Salakhutdinov, Zico Kolter, Kather-
+                                                                 ine A. Heller, Adrian Weller, Nuria Oliver, Jonathan
+Bin Gao, Zhuomin He, Puru Sharma, Qingxuan Kang,                 Scarlett, and Felix Berkenkamp (Eds.). PMLR / Open-
+  Djordje Jevdjic, Junbo Deng, Xingkun Yang, Zhou Yu,            Review.net, 21946–21961.
+  and Pengfei Zuo. 2024. Cost-Efficient Large Lan-
+  guage Model Serving for Multi-turn Conversations with        Youhe Jiang, Ran Yan, and Binhang Yuan. 2025b. HexGen-
+  CachedAttention. arXiv:2403.19708 [cs.CL] https:               2: Disaggregated Generative Inference of LLMs in Het-
+  //arxiv.org/abs/2403.19708                                     erogeneous Environment. In The Thirteenth Interna-
+                                                                 tional Conference on Learning Representations, ICLR
+Lei Gao, Chaoyi Jiang, Hossein Entezari Zarch, Daniel            2025, Singapore, April 24-28, 2025. OpenReview.net.
+  Wong, and Murali Annavaram. 2025.        DuetServe:
+  Harmonizing Prefill and Decode for LLM Serving               Carlos E. Jimenez, John Yang, Alexander Wettig, Shunyu
+  via Adaptive GPU Multiplexing.       arXiv preprint            Yao, Kexin Pei, Ofir Press, and Karthik Narasimhan.
+  arXiv:2511.04791 (2025).                                       2024. SWE-bench: Can Language Models Resolve
+                                                          13
+  Real-World GitHub Issues? arXiv:2310.06770 [cs.CL]           Yuhan Liu, Hanchen Li, Yihua Cheng, Siddhant Ray,
+  https://arxiv.org/abs/2310.06770                               Yuyang Huang, Qizheng Zhang, Kuntai Du, Jiayi Yao,
+                                                                 Shan Lu, Ganesh Ananthanarayanan, Michael Maire,
+Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng,              Henry Hoffmann, Ari Holtzman, and Junchen Jiang.
+ Lianmin Zheng, Cody Hao Yu, Joseph Gonzalez, Hao                2024a. CacheGen: KV Cache Compression and Stream-
+ Zhang, and Ion Stoica. 2023.       Efficient Memory             ing for Fast Large Language Model Serving. In Proceed-
+ Management for Large Language Model Serving with                ings of the ACM SIGCOMM 2024 Conference, ACM
+ PagedAttention. In Proceedings of the 29th Sympo-               SIGCOMM 2024, Sydney, NSW, Australia, August 4-8,
+ sium on Operating Systems Principles, SOSP 2023,                2024. ACM, 38–56.
+ Koblenz, Germany, October 23-26, 2023, Jason Flinn,
+ Margo I. Seltzer, Peter Druschel, Antoine Kaufmann,           Michael Luo, Xiaoxiang Shi, Colin Cai, Tianjun Zhang,
+ and Jonathan Mace (Eds.). ACM, 611–626.                        Justin Wong, Yichuan Wang, Chi Wang, Yanping Huang,
+                                                                Zhifeng Chen, Joseph E. Gonzalez, and Ion Stoica.
+Ruiqi Lai, Hongrui Liu, Chengzhi Lu, Zonghao Liu, Siyu          2025. Autellix: An Efficient Serving Engine for LLM
+  Cao, Siyang Shao, Yixin Zhang, Luo Mai, and Dmitrii           Agents as General Programs. arXiv:2502.13965 [cs.LG]
+  Ustiugov. 2025. TokenScale: Timely and Accurate Au-           https://arxiv.org/abs/2502.13965
+  toscaling for Disaggregated LLM Serving with Token
+  Velocity. arXiv preprint arXiv:2512.03416 (2025).            Yixuan Mei, Yonghao Zhuang, Xupeng Miao, Juncheng
+                                                                 Yang, Zhihao Jia, and Rashmi Vinayak. 2025. He-
+Hanchen Li, Runyuan He, Qiuyang Mang, Qizheng Zhang,             lix: Serving Large Language Models over Heteroge-
+  Huanzhi Mao, Xiaokun Chen, Hangrui Zhou, Alvin                 neous GPUs and Network via Max-Flow. In Proceed-
+  Cheung, Joseph Gonzalez, and Ion Stoica. 2025. Con-            ings of the 30th ACM International Conference on Archi-
+  tinuum: Efficient and robust multi-turn llm agent              tectural Support for Programming Languages and Op-
+  scheduling with kv cache time-to-live. arXiv preprint          erating Systems, Volume 1, ASPLOS 2025, Rotterdam,
+  arXiv:2511.02230 (2025).                                       The Netherlands, 30 March 2025 - 3 April 2025, Lieven
+Yuhong Li, Yingbing Huang, Bowen Yang, Bharat                    Eeckhout, Georgios Smaragdakis, Kaitai Liang, Adrian
+  Venkitesh, Acyr Locatelli, Hanchen Ye, Tianle Cai,             Sampson, Martha A. Kim, and Christopher J. Rossbach
+  Patrick Lewis, and Deming Chen. 2024. SnapKV: LLM              (Eds.). ACM, 586–602.
+  Knows What You are Looking for Before Generation.            NVIDIA. 2025. NVIDIA Dynamo: A Low-Latency Dis-
+  arXiv:2404.14469 [cs.CL] https://arxiv.org/                   tributed Inference Framework for Scaling Reasoning
+  abs/2404.14469                                                AI Models. https://developer.nvidia.com/
+                                                                dynamo.
+Zongze Li, Jingyu Liu, Zhen Xu, Yineng Zhang, Tahseen
+  Rabbani, and Ce Zhang. 2026. Not All Prefills Are            Zaifeng Pan, Ajjkumar Patel, Zhengding Hu, Yipeng Shen,
+  Equal: PPD Disaggregation for Multi-turn LLM Serv-             Yue Guan, Wan-Lu Li, Lianhui Qin, Yida Wang, and
+  ing. arXiv:2603.13358 [cs.NI] https://arxiv.                   Yufei Ding. 2025. KVFlow: Efficient Prefix Caching
+  org/abs/2603.13358                                             for Accelerating LLM-Based Multi-Agent Workflows.
+                                                                 arXiv:2507.07400 [cs.DC] https://arxiv.org/
+Chaofan Lin, Zhenhua Han, Chengruidong Zhang, Yuqing
+                                                                 abs/2507.07400
+  Yang, Fan Yang, Chen Chen, and Lili Qiu. 2024. Par-
+  rot: Efficient Serving of LLM-based Applications with        Pratyush Patel, Esha Choukse, Chaojie Zhang, Aashaka
+  Semantic Variable. In 18th USENIX Symposium on                 Shah, Íñigo Goiri, Saeed Maleki, and Ricardo Bianchini.
+  Operating Systems Design and Implementation, OSDI              2024. Splitwise: Efficient Generative LLM Inference
+  2024, Santa Clara, CA, USA, July 10-12, 2024, Ada              Using Phase Splitting. In 51st ACM/IEEE Annual In-
+  Gavrilovska and Douglas B. Terry (Eds.). USENIX As-            ternational Symposium on Computer Architecture, ISCA
+  sociation, 929–945.                                            2024, Buenos Aires, Argentina, June 29 - July 3, 2024.
+                                                                 IEEE, 118–132.
+Xiao Liu, Hao Yu, Hanchen Zhang, Yifan Xu, Xuanyu Lei,
+  Hanyu Lai, Yu Gu, Hangliang Ding, Kaiwen Men, Ke-            Reiner Pope, Sholto Douglas, Aakanksha Chowdhery, Ja-
+  juan Yang, Shudan Zhang, Xiang Deng, Aohan Zeng,               cob Devlin, James Bradbury, Jonathan Heek, Kefan
+  Zhengxiao Du, Chenhui Zhang, Sheng Shen, Tianjun               Xiao, Shivani Agrawal, and Jeff Dean. 2023. Effi-
+  Zhang, Yu Su, Huan Sun, Minlie Huang, Yuxiao Dong,             ciently Scaling Transformer Inference. In Proceedings
+  and Jie Tang. 2024b. AgentBench: Evaluating LLMs               of the Sixth Conference on Machine Learning and Sys-
+  as Agents. In The Twelfth International Conference on          tems, MLSys 2023, Miami, FL, USA, June 4-8, 2023,
+  Learning Representations, ICLR 2024, Vienna, Austria,          Dawn Song, Michael Carbin, and Tianqi Chen (Eds.).
+  May 7-11, 2024. OpenReview.net.                                mlsys.org.
+                                                          14
+Ruoyu Qin, Zheming Li, Weiran He, Jialei Cui, Feng Ren,          Xiaoxiang Shi, Colin Cai, Junjia Du, and Zhihao Jia.
+  Mingxing Zhang, Yongwei Wu, Weimin Zheng, and                    2025. Nexus: Proactive Intra-GPU Disaggregation of
+  Xinran Xu. 2025. Mooncake: Trading More Storage                  Prefill and Decode in LLM Serving. arXiv preprint
+  for Less Computation - A KVCache-centric Architec-               arXiv:2507.06608 (2025).
+  ture for Serving LLM Chatbot. In 23rd USENIX Con-
+  ference on File and Storage Technologies, FAST 2025,           Noah Shinn, Federico Cassano, Ashwin Gopinath, Karthik
+  Santa Clara, CA, February 25-27, 2025, Haryadi S. Gu-            Narasimhan, and Shunyu Yao. 2023. Reflexion: lan-
+  nawi and Vasily Tarasov (Eds.). USENIX Association,              guage agents with verbal reinforcement learning. In Ad-
+  155–170.                                                         vances in Neural Information Processing Systems 36:
+                                                                   Annual Conference on Neural Information Processing
+Yujia Qin, Shihao Liang, Yining Ye, Kunlun Zhu, Lan                Systems 2023, NeurIPS 2023, New Orleans, LA, USA,
+  Yan, Yaxi Lu, Yankai Lin, Xin Cong, Xiangru Tang, Bill           December 10 - 16, 2023, Alice Oh, Tristan Naumann,
+  Qian, Sihan Zhao, Lauren Hong, Runchu Tian, Ruob-                Amir Globerson, Kate Saenko, Moritz Hardt, and Sergey
+  ing Xie, Jie Zhou, Mark Gerstein, Dahai Li, Zhiyuan              Levine (Eds.).
+  Liu, and Maosong Sun. 2024. ToolLLM: Facilitating              Jovan Stojkovic, Chaojie Zhang, Íñigo Goiri, Josep
+  Large Language Models to Master 16000+ Real-world                Torrellas, and Esha Choukse. 2025. DynamoLLM:
+  APIs. In The Twelfth International Conference on Learn-          Designing LLM Inference Clusters for Performance
+  ing Representations, ICLR 2024, Vienna, Austria, May             and Energy Efficiency. In 2025 IEEE International
+  7-11, 2024. OpenReview.net.                                      Symposium on High Performance Computer Archi-
+                                                                   tecture (HPCA). IEEE, 1348–1362. doi:10.1109/
+Alec Radford, Karthik Narasimhan, Tim Salimans, Ilya
+                                                                   hpca61900.2025.00102
+  Sutskever, et al. 2018. Improving language under-
+  standing by generative pre-training. (2018). https:            Biao Sun, Ziming Huang, Hanyu Zhao, Wencong Xiao,
+  //cdn.openai.com/research-covers/                                Xinyi Zhang, Yong Li, and Wei Lin. 2024. Llumnix:
+  language-unsupervised/language_                                  Dynamic Scheduling for Large Language Model Serv-
+  understanding_paper.pdf                                          ing. In 18th USENIX Symposium on Operating Systems
+                                                                   Design and Implementation (OSDI 24). USENIX Asso-
+Alec Radford, Jeffrey Wu, Rewon Child, David Luan,                 ciation, 173–191.
+  Dario Amodei, Ilya Sutskever, et al. 2019. Lan-
+  guage models are unsupervised multitask learn-                 Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob
+  ers.   (2019).      https://cdn.openai.com/                      Uszkoreit, Llion Jones, Aidan N. Gomez, Lukasz Kaiser,
+  better-language-models/language_                                 and Illia Polosukhin. 2017. Attention is All you Need.
+  models_are_unsupervised_multitask_                               In Advances in Neural Information Processing Systems
+  learners.pdf                                                     30: Annual Conference on Neural Information Process-
+                                                                   ing Systems 2017, December 4-9, 2017, Long Beach,
+Toran Bruce Richards. 2023. AutoGPT. https:                        CA, USA, Isabelle Guyon, Ulrike von Luxburg, Samy
+  //github.com/Significant-Gravitas/                               Bengio, Hanna M. Wallach, Rob Fergus, S. V. N. Vish-
+  AutoGPT                                                          wanathan, and Roman Garnett (Eds.). 5998–6008.
+
+Timo Schick, Jane Dwivedi-Yu, Roberto Dessı̀, Roberta            Chao Wang, Pengfei Zuo, Zhangyu Chen, Yunkai
+  Raileanu, Maria Lomeli, Eric Hambro, Luke Zettle-                Liang, Zhou Yu, and Ming-Chang Yang. 2025.
+  moyer, Nicola Cancedda, and Thomas Scialom. 2023.                Prefill-Decode Aggregation or Disaggregation? Uni-
+  Toolformer: Language Models Can Teach Themselves                 fying Both for Goodput-Optimized LLM Serving.
+  to Use Tools. In Advances in Neural Information Pro-             arXiv:2508.01989 [cs.DC] https://arxiv.org/
+  cessing Systems 36: Annual Conference on Neural In-              abs/2508.01989
+  formation Processing Systems 2023, NeurIPS 2023, New           Shunyu Yao, Jeffrey Zhao, Dian Yu, Nan Du, Izhak
+  Orleans, LA, USA, December 10 - 16, 2023, Alice Oh,              Shafran, Karthik R. Narasimhan, and Yuan Cao. 2023.
+  Tristan Naumann, Amir Globerson, Kate Saenko, Moritz             ReAct: Synergizing Reasoning and Acting in Language
+  Hardt, and Sergey Levine (Eds.).                                 Models. In The Eleventh International Conference on
+                                                                   Learning Representations, ICLR 2023, Kigali, Rwanda,
+Tianyao Shi, Yanran Wu, Sihang Liu, and Yi Ding.                   May 1-5, 2023. OpenReview.net.
+  2024. GreenLLM: Disaggregating Large Language
+  Model Serving on Heterogeneous GPUs for Lower Car-             Gyeong-In Yu, Joo Seong Jeong, Geon-Woo Kim, Soo-
+  bon Emissions. arXiv:2412.20322 [cs.AR] https:                   jeong Kim, and Byung-Gon Chun. 2022. Orca: A Dis-
+  //arxiv.org/abs/2412.20322                                       tributed Serving System for Transformer-Based Genera-
+                                                            15
+  tive Models. In 16th USENIX Symposium on Operating
+  Systems Design and Implementation, OSDI 2022, Carls-
+  bad, CA, USA, July 11-13, 2022, Marcos K. Aguilera
+  and Hakim Weatherspoon (Eds.). USENIX Association,
+  521–538.
+Dingyan Zhang, Haotian Wang, Yang Liu, Xingda Wei,
+  Yizhou Shan, Rong Chen, and Haibo Chen. 2025.
+  BlitzScale: Fast and Live Large Model Autoscaling with
+  O(1) Host Caching. In 19th USENIX Symposium on Op-
+  erating Systems Design and Implementation (OSDI 25).
+  USENIX Association, 275–293.
+Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue
+  Sun, Jeff Huang, Cody Hao Yu, Shiyi Cao, Christos
+  Kozyrakis, Ion Stoica, Joseph E. Gonzalez, Clark W.
+  Barrett, and Ying Sheng. 2024. SGLang: Efficient Exe-
+  cution of Structured Language Model Programs. In Ad-
+  vances in Neural Information Processing Systems 38:
+  Annual Conference on Neural Information Processing
+  Systems 2024, NeurIPS 2024, Vancouver, BC, Canada,
+  December 10 - 15, 2024, Amir Globersons, Lester
+  Mackey, Danielle Belgrave, Angela Fan, Ulrich Paquet,
+  Jakub M. Tomczak, and Cheng Zhang (Eds.).
+
+Yinmin Zhong, Shengyu Liu, Junda Chen, Jianbo Hu,
+  Yibo Zhu, Xuanzhe Liu, Xin Jin, and Hao Zhang.
+  2024. DistServe: Disaggregating Prefill and Decoding
+  for Goodput-optimized Large Language Model Serving.
+  In 18th USENIX Symposium on Operating Systems De-
+  sign and Implementation, OSDI 2024, Santa Clara, CA,
+  USA, July 10-12, 2024, Ada Gavrilovska and Douglas B.
+  Terry (Eds.). USENIX Association, 193–210.
+
+
+
+
+                                                           16
+

@@ -1,0 +1,577 @@
+                                               LLMET: Enabling Cross-Layer Evaluation of Emerging M3D
+                                                     Memories for Energy-Efficient LLM Serving
+                                               Ming-Yen Lee∗1 , Hanchen Yang∗1 , Faaiq Waqar1 , Harsono Simka2 , Tushar Krishna1 , Muhammed
+                                                                             Ahosan Ul Karim2 , Shimeng Yu1
+                                                       1 Georgia Institute of Technology, Atlanta, GA, USA       2 Samsung Semiconductor Inc., San Jose, CA, USA
+
+                                                                              mlee838@gatech.edu, hanchen@gatech.edu, shimeng.yu@ece.gatech.edu
+
+                                         Abstract                                                                demonstrating their potential for general-purpose computing plat-
+                                         The energy consumption of Large Language Model (LLM) serving            forms [37, 38]. These advances therefore raise a critical question
+                                         is becoming a major system challenge as deployment scales, driven       of whether on-chip memory scaling with advanced memory tech-
+                                         by hardware power and thermal constraints and rising electricity        nology can meaningfully address the memory bottleneck in LLM
+                                         costs. A key contributor to chip energy dissipation is data move-       serving. In particular, Can Emerging M3D Memories Enable Energy-
+                                         ment between limited on-chip cache and off-chip High Bandwidth          Efficient LLM Serving?
+                                         Memory (HBM). Meanwhile, emerging memory technologies such                 Prior work has studied LLM serving from several perspectives [2,
+                                         as monolithic 3D (M3D) integration of cache memories at the Back-       20, 31, 39, 41, 43, 44]. Large on-chip buffers have been used for
+                                         End-Of-Line (BEOL) of logic chips enable larger and denser on-chip      KV-cache storage and prefetching to reduce latency and HBM
+                                         memories, creating new opportunities to reduce costly off-chip          bandwidth pressure [22], but their energy impact remains unclear.
+
+
+
+
+arXiv:2607.26491v1 [cs.AR] 29 Jul 2026
+                                         traffic. However, it remains unclear whether continuously scaling       Cluster-level studies optimize throughput and performance across
+                                         on-chip memory using emerging technologies can effectively im-          multi-GPU systems [35], yet do not capture per-chip memory-
+                                         prove the energy efficiency of LLM serving. To address this gap,        access energy. Several simulators provide fast performance mod-
+                                         we develop LLMET (LLM with Emerging Technology), a validated            eling for LLM inference [1, 4, 22, 42], and some explore memory
+                                         cross-layer simulation framework, and conduct a comprehensive           hierarchy scaling [42]. Despite the importance of understanding
+                                         study on the impact of large-capacity on-chip memory technologies       the cross-layer impact of emerging memory technologies on LLM
+                                         across a broad range of models, applications and platforms. Utilizing   serving platforms, existing tools and prior studies do not capture
+                                         M3D technology to expand the L2 cache from 40MB to 1GB yields a         these insights.
+                                         44 % reduction in chip energy during the Llama3.1-70B prefill phase        To address these limitations, we make the following contribu-
+                                         with a 16K context window, based on LLMET simulation on a dual          tions:
+                                                                                                                       • We present LLMET, a cross-layer simulation framework
+                                         NVIDIA A100 GPU setup. On the 8xNVIDIA B200-like platform,                       for LLM serving that supports emerging memory technolo-
+                                         extending the L2 cache from 128MB to 4GB saves the prefill energy                gies. LLMET combines front-end execution tracing with
+                                         by up to 24%. For the edge platform and workloads, the decode                    back-end power, performance, and area (PPA) modeling to
+                                         energy saving reaches 30 % when increasing the 8MB cache size to                 evaluate custom accelerators with large on-chip memories
+                                         256MB. These results highlight the promise of ultra-large on-chip                enabled by emerging M3D memory technology.
+                                         memories for energy-efficient LLM serving systems.                            • Using LLMET, we conduct a comprehensive study on the
+                                                                                                                          energy-efficiency of LLM serving across models, applica-
+                                         CCS Concepts                                                                     tions, platforms, and emerging technologies. Figure 1 shows
+                                         • Computer systems organization → Neural networks.                               a snapshot of the scope of our study.
+                                                                                                                       • We validate LLMET against publicly reported NVIDIA A100
+                                         1    Introduction                                                                data [27, 42]. The estimation error for both total die area
+                                         The rapid growth of large language models (LLMs) [6, 15, 36] is                  and core area is within 7%.
+                                         placing increasing pressure on the memory subsystem, where fre-               • Guided by the results, we provide design insights and high-
+                                         quent transfers of heavy model weights and long KV caches be-                    light future directions and use cases for emerging memory
+                                         tween on-chip cache and High Bandwidth Memory (HBM) dom-                         technologies.
+                                         inates the energy consumption of AI accelerators [14, 16, 25, 32].
+                                         Meanwhile, emerging memory technologies are expanding the de-           2 Background and Related Work
+                                         sign space of on-chip storage for energy-efficient LLM systems.
+                                         Monolithic 3D (M3D) integration enables high-density, low-latency,      2.1 LLM Serving Architecture
+                                         and energy-efficient embedded memories at the Back-End-Of-Line          Modern LLMs are built on the decoder-only transformer architec-
+                                         (BEOL) of logic chips. Recent foundry proposals based on amor-          ture [15, 36], in which each layer interleaves multi-head attention
+                                         phous oxide semiconductor (AOS) devices demonstrate eDRAM-like          with a feed-forward network (FFN). Serving an inference request
+                                         buffers with capacities potentially reaching hundreds of megabytes      proceeds in two distinct phases [20, 33]. In the prefill phase, the
+                                         [8, 40]. Previous studies have extensively explored these technolo-     entire input prompt is processed in parallel to populate the key-
+                                         gies from the perspective of device, circuit, and micro-architecture,   value (KV) cache and emit the first output token; this phase is
+                                                                                                                 dominated by large general matrix multiplications (GEMMs) and is
+                                         ∗ Both authors contributed equally to this research.                    typically compute-bound. In the decode phase, output tokens are
+                                                                                                                                                                                                                                             M.-Y. Lee et al.
+
+
+                                                 Table 1: Comparison of LLMET with representative LLM modeling tools and simulators.
+  Work / Tool                              Emerging Memory /            Detailed Memory-           Cache-Aware                                       Energy/PPA                                              Main Scope
+                                             M3D Support                Hierarchy Traffic         Mapping/Fusion                                     Breakdown
+  Calculon [18]                                      No                      No                           No                                     No                                                High-level LLM system co-design
+  Vidur [1]                                          No                      No                           No                                     No                                              LLM serving performance simulation
+  GenZ [4]                                           No             No; capacity/BW only                  No                                     No                                                 Platform requirement analysis
+  LLMCompass [42]                                    No                      Yes                      Mapping only                         Area/cost only                                          LLM hardware design exploration
+  DynamoLLM [35]                                     No                      No                           No                   No; profile-based energy management                                 Cluster-level energy optimization
+  LLMServingSim 2.0 [9]                      Profile-based only   System-level/profile-based              No                        Power/profile metrics only                              Heterogeneous/disaggregated serving simulation
+  LLMET (This Work)                                 Yes                          Yes                         Yes                                        Yes                Cross-layer simulation for LLM serving system w/ emerging technology support.
+
+
+
+
+                                                                                                                                                                                                                M3D Memory Systolic Array
+                                Short Ctx, Long Out               Long Ctx, Long Out
+                                                                                                                                                                                                                          Vector Unit
+                                                                                                                     40
+                                                            +14/ -8      +45/ -8        +14/ -9                                                                                                                      Compute Core
+                                                                               +42 / -8                              30
+                         104                      +14/ -7 InteractAgent Translation LongCtxAgent
+                                                                                            +14/ -9                                                              AOS                                      HBM Compute Cores HBM
+
+
+
+
+Output length (tokens)
+                                                                                CodeRefactor                                                                  Transistor
+                                                ReasoningCoT
+
+
+
+
+                                                                                                                              Energy reduction (%)
+                                                                                                                                                                              M3D Memory
+                                                  -1 / -7                                  BookSynthesis             20
+                                                CodeGen
+                                                                                                                     10
+                                Short Ctx, Short Out +18/-6Long Ctx, Short Out                                                                            Figure 2: AI accelerators with large Monolithic 3D (M3D) on-
+                         103                                                                                         0                                    chip memories.
+                                                   -27 / +32 LongChat                       +11/ -8
+                                           -4 / -7 OnDeviceQA         +36/ -7       +26/ -8RepoRAG                       10                               retained and reused on chip directly reduces this costly traffic [22],
+                                                   -22 / +29
+                                -13 / +29ShortChat                    LongBench        InfBench                                                           which is the central opportunity that motivates this work.
+                                                   NotifSum                 Edge, small model (1B INT4)                  20
+                         102   VoiceCmd                                     Server, mid model (32B FP16)
+                                                                            Server, large model (70B FP16)
+                                                                                                                                                          2.2      Emerging M3D Technology
+                               102                 103                    104                     105
+                                                                                                                                                          Monolithic 3D (M3D) embedded memories offer a scalable and
+                                                     Input length (tokens)
+                                                                                                                                                          high-density alternative for implementing next-generation, ultra-
+                                                                                                                                                          large on-chip caches. Driven by recent manufacturing milestones
+Figure 1: Impact of large on-chip memory across LLM appli-                                                                                                from leading foundries [8, 40], amorphous oxide semiconductor
+cations. Each workload is plotted as a pair of markers (left                                                                                              (AOS) transistors enable low-leakage, high-speed embedded DRAM
+= prefill, right = decode) and annotated as “±P/±D”, where                                                                                                (eDRAM) buffers. This "CMOS+X" architecture shown in Figure
+the first value is the prefill and the second is the decode                                                                                               2 integrates dense memory cells, such as two-transistor gain cell
+total-energy reduction (%) obtained by scaling the L2 cache                                                                                               (2T-GC), directly within the back-end-of-line (BEOL) interconnects,
+from 8MB to 256MB for edge and from 32MB to 1024MB for                                                                                                    vertically stacked above the front-end-of-line (FEOL) logic and
+server. Positive values denote energy savings; negative values                                                                                            peripheral circuits. By bypassing traditional 2D planar constraints,
+denote overhead. Workloads span representative edge use                                                                                                   this approach can scale on-chip memory capacity to several hundred
+cases (Voice/Command, Notification Summary, On-device QA                                                                                                  megabytes [38], offering the space for data storage and reuse.
+on Llama-3.2 1B INT4) and server inference (Llama-3.1 32B                                                                                                    State-of-the-art commercial implementations like AMD’s 3D V-
+and 70B in FP16) covering interactive chat, long-context QA                                                                                               Cache achieve a 96MB cache capacity by bonding a separate SRAM
+(e.g., LongBench, InfBench), code generation and refactoring,                                                                                             die on top of the microprocessor core [5, 24]. However, vertically
+multi-turn agentic dialog, and long-doc synthesis, with each                                                                                              stacking multiple SRAM layers to achieve larger capacities remains
+workload modeled by its (input, output) token length.                                                                                                     severely constrained by thermal dissipation issues, aggravated by
+                                                                                                                                                          the dozens-of-micrometers thickness of the bonded dies. On the
+                                                                                                                                                          other hand, M3D architectures are fabricated directly within the
+generated autoregressively one at a time, with each step reloading
+                                                                                                                                                          standard BEOL metallization stack (spanning only a few microme-
+the full model weights and the growing KV cache from memory
+                                                                                                                                                          ters). This ultra-thin profile yields superior thermal characteristics,
+to compute a single token; the matrix-vector nature of this phase
+                                                                                                                                                          tighter interconnect pitches, and lower data-transfer latency.
+makes it strongly memory-bound [4, 42]. The KV cache itself scales
+linearly with batch size and sequence length, so long-context and
+high-throughput serving place increasing pressure on the memory                                                                                           2.3      LLM Modeling Tools and Simulators
+subsystem [20].                                                                                                                                           A growing body of tools models LLM inference at different levels of
+   Because on-chip cache capacity (tens of MB on current accel-                                                                                           abstraction, but none capture the cross-layer interaction between
+erators) is far smaller than the multi-gigabyte footprint of model                                                                                        emerging on-chip memory technologies and serving energy that
+weights and KV cache, these tensors are repeatedly streamed be-                                                                                           this work targets. At the cluster and serving level, Vidur [1] and
+tween High Bandwidth Memory (HBM) and the compute cores.                                                                                                  LLMServingSim 2.0 [9] simulate request scheduling and through-
+This off-chip data movement, rather than arithmetic, dominates                                                                                            put across heterogeneous or disaggregated platforms, while Dy-
+both latency and energy: an HBM access costs roughly two orders of                                                                                        namoLLM [35] optimizes cluster-level energy through profile-based
+magnitude more energy than an on-chip SRAM access [14, 25, 32].                                                                                           power management; none of these expose per-chip memory-access
+Enlarging on-chip memory so that more weights and KV data can be                                                                                          energy or the on-chip memory hierarchy. At the system co-design
+LLMET: Enabling Cross-Layer Evaluation of Emerging M3D Memories for Energy-Efficient LLM Serving
+
+
+level, Calculon [18] and GenZ [4] provide fast high-level perfor-                    while the other is streamed in tiles from DRAM. The remaining
+mance and platform-requirement analysis, but treat memory only                       capacity then determines which of four mapping regimes is selected
+as aggregate capacity and bandwidth rather than modeling hier-                       (Algorithm 1 in Figure 3(b)). This capacity-aware case selection is
+archical traffic. Closest to our work, LLMCompass [42] performs                      what lets LLMET expose how off-chip traffic scales with on-chip
+detailed hardware design exploration with memory-hierarchy traf-                     cache size—an effect that fixed-tiling simulators, which assume a
+fic and area modeling, yet it assumes a fixed tiling strategy and                    single mapping regardless of cache, cannot capture.
+reports only area and cost, leaving it unable to expose how off-chip                    To precisely capture modern LLM system behavior, LLMET also
+traffic scales as on-chip capacity grows.                                            performs inter-operator fusion in attention layers [11, 12]. The
+    Critically, all of these tools assume conventional SRAM/HBM                      QKT and SV stages are scheduled head-by-head, so the only DRAM
+memory and lack support for emerging M3D memory technologies,                        traffic per head is loading 𝑄, 𝐾, 𝑉 and writing the attention output
+cache-aware mapping and operator fusion, and a per-component                         𝐴, while intermediate logits and softmax results stay on chip. This
+energy breakdown—the three capabilities required to evaluate ultra-                  fusion is profitable when the per-head working set 𝑛 seq · 𝑑 head ·
+large on-chip memories for LLM serving. Table 1 summarizes this                      bytes · (|𝑄 | + |𝐾 | + |𝑉 | + |𝐴|) fits in the cache. For grouped-query
+gap, and LLMET is designed to fill it; we detail the framework and                   attention (GQA) [3, 34], the reused KV heads are pinned across all
+its distinguishing features in Section 3.                                            query heads in a group whenever 𝐶𝐿2 ≥ 𝑛 kv · 𝑛 seq · 𝑑 head · bytes,
+                                                                                     eliminating redundant KV reloads across the entire group—a regime
+3     Proposed LLMET Framework                                                       that becomes critical for ≥16K-token contexts where attention KV
+In this section, we present LLMET, a cross-layer evaluation frame-                   dominates DRAM traffic.
+work for LLM inference workloads, with three key features that dis-
+tinguish LLMET from prior LLM simulators (Table 1). First, device-                   3.3     Device-Calibrated PPA with
+calibrated, technology-specific PPA: per-bit access energy and area                          Emerging-Memory Support
+for emerging M3D 2T gain-cell (2T-GC) memories are drawn from                        The back-end instantiates hardware modules from the target ar-
+circuit-level NS-Cache models [37], rather than the profile-based ab-                chitecture and evaluates each with a technology-calibrated model.
+stractions used in LLMServingSim 2.0 [9], enabling forward-looking                   Compute units (systolic arrays, vector units, DFF chains) [7, 19] are
+evaluation of memory technologies that have not yet been fabri-                      derived from ASAP7 RTL synthesis [10]. SRAM components (RF, L1,
+cated at full capacity. Second, capacity-aware mapping: LLMET                        L2) are evaluated with NS-Cache [37]. M3D 2T-GC memories are
+selects from four operator-fusion regimes per operator as a func-                    evaluated with the same NS-Cache flow but using the 2T-GC device
+tion of available L2, exposing how off-chip traffic scales with cache                model and the 3D layer-stacking area cost rather than 2D H-tree
+size—an effect that fixed-tiling tools such as LLMCompass [42] and                   area, so technology changes propagate directly into per-bit energy
+GenZ [4] cannot capture. Third, hardware-component-level energy                      and area. On-chip interconnects are modeled with NeuroSim [21],
+accounting: coupled with the device-level backend, LLMET emits a                     and HBM/LPDDR I/O energy is taken from foundry-reported per-
+per-component energy breakdown (DRAM, L2/L1/RF, systolic array,                      bit numbers [25]. This front-end/back-end co-design framework
+vector unit, on-chip interconnect) suitable for cross-layer co-design,               makes LLMET the first LLM system simulator that can propagate
+rather than the aggregate latency or cluster-level power numbers                     device-level design choices all the way to system-level serving en-
+reported by Calculon [18], Vidur [1], and DynamoLLM [35]. The                        ergy and performance, turning emerging-memory pathfinding for
+backend hardware calibration is validated against published A100                     LLM and AI accelerators from a device-only debate into a measur-
+die-area within 7% (Figure 4). Such implementation and integration                   able system-design choice. Next we present our exploration and
+enable LLMET to precisely model the cross-layer effects of memory                    findings with LLMET.
+technologies on LLM applications.
+                                                                                     4     Evaluations
+3.1    Cross-Layer Modeling
+                                                                                     Using LLMET, we study three deployment regimes that span server,
+As shown in Figure 3(a), LLMET takes both LLM model parameters                       technology-scaling, and edge LLM serving. The server study uses
+and a hardware configuration as inputs. The front-end produces                       Llama 3.1 70B on a 2×NVIDIA A100 platform at 7nm technology
+a per-operator trace that carries (i) the operator type and tensor                   node [27]. The technology-scaling study uses Llama 3.1 405B on
+shapes; (ii) the tile sizes selected by the mapping pass; (iii) the cho-             an 8×NVIDIA B200-like platform at 3nm technology node, with
+sen capacity-aware mapping case (Section B); (iv) the byte counts                    parameters extrapolated from disclosed Blackwell performance met-
+read from and written to each level of the memory hierarchy (RF, L1,                 rics [26, 28] relative to the A100 baseline. The edge study uses Llama
+L2, DRAM, link); and (v) compute-cycle counts per functional unit;                   3.2 1B (INT4) on an edge platform following the hardware config-
+the back-end consumes that trace, together with an instantiated                      urations of Jetson Orin NX-class accelerators [29] with LPDDR5
+device model, to evaluate system PPA.                                                main memory at a 7nm technology node. The 7nm platform is
+                                                                                     benchmarked via ASAP7 RTL synthesis [10], whereas the 3nm
+3.2    Capacity-Aware Mapping + Operator Fusion                                      node utilizes projection values from NeuroSim [21], which are
+The front-end uses cache-aware mapping and inter-operator fu-                        aligned with the 2024 International Roadmap for Devices and Sys-
+sion [30] to expose the benefit of ultra-large on-chip caches (Fig-                  tems (IRDS) [17]. Within each regime, we sweep the on-chip L2
+ure 3(b)). For matrix multiplication, if the L2 can hold one input                   cache capacity from a small SRAM baseline up to GB-scale M3D
+operand, the smaller matrix is pinned on chip as a static operand                    memory and report HBM traffic, total inference energy (compute
+                                                                                                                                                                                                  M.-Y. Lee et al.
+
+
+
+
+                                             Figure 3: (a) LLMET overview. (b) Cache-aware mapping in LLMET.
+
+and data movement), and chip-area overhead. Sweep ranges per                                                A100 GPU Die Area Breakdown of Different Cache Sizes           A100 GPU Core Area Breakdown
+                                                                                                           2000                                                                  5
+regime are specified in the corresponding subsections.                                                     1800
+                                                                                                                    Real
+                                                                                                                    A100                  LLMET
+
+                                                                                                           1600                                                                  4
+               Table 2: Memory Access Energy                                                               1400
+                                                                                                                                                                                 3
+
+
+                                                                                                                                                                    Area (mm2)
+                                                                                                           1200
+
+
+                                                                                              Area (mm2)
+                                                                                                                                                            2.65x
+                                                                                                           1000
+              7nm            7nm    7nm            3nm     3nm     3nm        3nm                                                                                                2
+ Memory       40MB           1GB    1GB            128MB   1GB     1GB        4GB                          800
+              SRAM           SRAM   2T-GC          SRAM    SRAM    2T-GC      2T-GC                        600                                                                   1
+                                                                                                           400
+ Access                                                                                                                                                                          0
+                                                                                                           200
+ Energy       0.495          2.78   1.08           0.917   2.42    0.768       0.981
+                                                                                                             0                                                                        Real A100      LLMET
+ (pJ/bit)
+                                                                                                                    80     80    128   256    512    1024    1024
+ Memory               HBM2E                HBM3E                   LPDDR5                                                                                   (M3D)                Systolic Array    Vector Unit
+                                                                                                                                L2 Cache Size (MB)
+ Access                                                                                                                                                                          Register Files    L1 Cache
+ Energy                6.6                  5.74                      6.6                                         Core      L2 Cache         Core Interconnect                   Lane Interconnect
+ (pJ/bit)
+    * HBM access energy obtained from [25]. IO energy included.                             Figure 4: A100 GPU die area breakdown of different cache
+    * HBM2E and 7nm cache are implemented in A100 platform, while HBM3E and 3nm cache are   sizes and corresponding core area breakdown.
+    implemented in B200-like platform.
+    * LPDDR5 access energy is modeled to be the same as HBM2E [32].
+                                                                                            last column. Scaling 2D cache from 40MB to 1GB increases total
+   It should be noted that expanding cache with planar SRAM incurs                          chip area dramatically. In contrast, M3D integration keeps the area
+prohibitive H-tree routing overhead at GB-scale capacities, while                           overhead of a 1GB cache within 23% relative to the 40MB baseline.
+M3D 2T-GC delivers comparable per-bit access energy at a much
+smaller area footprint [38]. Therefore, we adopt M3D 2T gain-cell                           4.2              Server inference (A100, Llama-70B)
+(2T-GC) memory at 128MB per layer as the default ultra-large cache.                         We first examine the impact of cache capacity under different se-
+The 2D SRAM baseline is sized to each reference platform—40MB                               quence lengths. As shown in Figure 5, three observations emerge
+for the A100, 128MB for the B200-like configuration, and 8MB for                            for the sequence length ranging from 2k to 32k. First, increasing on-
+the edge platform. Per-bit access energies for DRAM, planar SRAM,                           chip cache capacity reduces HBM accesses by up to 95% and total
+and 2T-GC at the relevant technology nodes are summarized in                                energy by 44%, enabled by higher data reuse through cache-aware
+Table 2. As shown in Table 2, the advantages of M3D 2T-GC memory                            mapping and operator fusion. Second, these benefits gradually sat-
+over conventional 2D SRAM go beyond the footprint reduction                                 urate as sequence length increases due to less reuse opportunities
+afforded by 3D stacking. It also yields a substantial reduction in                          for longer contexts. The saturation point shifts to larger sequence
+access energy at identical capacities. This positions M3D 2T-GC                             lengths as cache capacity grows. Third, beyond optimal capacity,
+as a compelling candidate for future scaled-up, ultra-large on-chip                         further cache expansion diminishes energy savings when reuse
+memory systems.                                                                             gains and HBM access reductions are limited.
+                                                                                               Next, we evaluate different batch sizes at a fixed 2K sequence
+4.1         Validation                                                                      length. Figure 6 shows that HBM traffic reduction and energy ben-
+The front-end simulator is built upon a widely validated LLM in-                            efits saturate faster with batch size than with sequence length. One
+ference framework [42] calibrated to the NVIDIA A100 GPU. For                               reason is that attention at 2K already achieves high reuse with
+back-end PPA modeling, circuit blocks are derived from ASAP7                                modest cache sizes (e.g., 40MB–128MB), so larger batches provide
+RTL synthesis [10], NS-Cache [37], and NeuroSim [21]. Figure 4                              limited additional memory benefit because attention is processed
+compares LLMET area estimates with reported A100 data from                                  batch-by-batch. In addition, larger batch sizes increase compute
+[27, 42]. The error for both total die area and core area is within                         energy, reducing overall savings from lower memory traffic. We
+7%. Here, all cache capacities are implemented in 2D except the                             additionally observe that HBM traffic fluctuates for batch sizes 2–8.
+LLMET: Enabling Cross-Layer Evaluation of Emerging M3D Memories for Energy-Efficient LLM Serving
+
+
+           Relative HBM Access Reduction under Different                                       Relative Overall Energy Reduction under Different                                                                          Relative HBM Access Reduction under Different                   Relative Overall Energy Reduction under Different
+            Sequence Length with Increased Cache Sizes                                          Sequence Length with Increased Cache Sizes                                                                                 Sequence Length with Increased Cache Sizes                      Sequence Length with Increased Cache Sizes
+
+
+
+
+                                                                                                                                                                                      Relative HBM Access Reduction (%)
+                 100                                                                                               50
+
+
+
+
+                                                                               Relative Energy Reduction (%)                                                                                                                                                              Relative Energy Reduction (%)
+                                                                                                                                                                                                                          100                                                                             25
+                                 Batch Size=1                                                                                              Batch Size=1                                                                          Batch Size=1                                                                       Batch Size=1
+
+
+ Relative HBM Access
+                       80                                                                                          40                                                                                                      80                                                                             20
+
+                       60                                                                                          30                                                                                                      60                                                                             15
+
+
+    Reduction (%)
+                       40                                                                                          20                                                                                                      40                                                                             10
+
+                       20                                                                                          10                                                                                                      20                                                                             5
+
+                            0                                                                                                        0                                                                                      0                                                                             0
+                             2048     4096     8192 16384 24576 32768                                                                2048      4096     8192 16384 24576 32768                                                  2K   4K   8K    16K 24K 32K 64K 128K                                           2K    4K   8K    16K 24K 32K 64K 128K
+                                             Sequence Length                                                                                          Sequence Length
+                                                                                                                                                                                                                                     L2 Cache Size      256MB        512MB                                      1024MB         2048MB    4096MB
+                                              L2 Cache Size    128MB                                           256MB                             512MB          1024MB
+                                                                                                                                                                                                         * Baseline: 128MB L2 cache size, both compute and memory energy included
+       * Baseline: 40MB L2 cache size, both compute and memory energy included
+                                                                                                                                                                                                         ** Llama3.1-405B, Prefill, Batch size 1, 8xB200 GPU
+       ** Llama3.1-70B, Prefill, Batch size 1, 2xA100 GPU
+
+
+Figure 5: A100: Relative HBM access and overall energy re-                                                                                                                          Figure 8: B200-like: relative HBM access and overall energy
+duction under different sequence length and cache sizes.                                                                                                                            reduction under different sequence length and cache sizes.
+
+                  Relative HBM Access Reduction under Different                                                     Relative Overall Energy Reduction under                         4.3                                         Technology Scaling (B200-like, Llama-405B)
+                      Batch Size with Increased Cache Sizes                                                     Different Batch Size with Increased Cache Sizes
+
+                            80
+                                                                                                                                                                                    We extend our evaluation from A100 GPUs to a more advanced
+                                                                                                                                     28
+                                                          Seq Len=2048                                                                                             Seq Len=2048
+                                                                                                                                                                                    B200-like platform to assess the impact of large on-chip caches on
+
+
+
+
+                                                                                                     Relative Energy Reduction (%)
+      Relative HBM Access
+                                                                                                                                     26
+                            70
+                                                                                                                                                                                    HBM access reduction and energy efficiency for Llama 3.1 405B.
+                                                                                                                                     24
+                            60                                                                                                                                                      As illustrated in Figure 8, we observe a maximum HBM access
+                                                                                                                                     22
+
+         Reduction (%)
+                            50                                                                                                                                                      reduction of 95% and peak energy savings of 24% at a 32K input
+                                                                                                                                     20
+                            40
+                                                                                                                                                                                    length. While the scaling trends mirror those of the A100, the peak
+                                                                                                                                     18
+                                                                                                                                                                                    benefit shifts toward longer sequences as the model and hardware
+                            30                                                                                                       16
+                                 1      2        4      8      12      16                                                                 1      2        4       8      12    16   scales up. Notably, excessively large caches introduce access energy
+                                                Batch Size                                                                                                Batch Size
+                                                                                                                                                                                    overhead, which can saturate net energy gains for long sequences,
+                                               L2 Cache Size    128MB
+                 * Baseline: 40MB L2 cache size, both compute and memory energy included
+                                                                                                                              256MB               512MB         1024MB
+                                                                                                                                                                                    large batch sizes, or large models. Our results suggest that for
+                 ** Llama3.1-70B, Prefill, Batch size 1, 2xA100 GPU                                                                                                                 sequence lengths between 16K and 64K, a 2GB to 4GB cache is
+                                                                                                                                                                                    optimal for minimizing prefill energy. Conversely, for sequences
+Figure 6: A100: Relative HBM access and overall energy re-
+                                                                                                                                                                                    shorter than 16K, a 256MB to 512MB cache provides sufficient
+duction under different batch sizes and cache sizes.
+                                                                                                                                                                                    savings, with further scaling yielding diminishing returns.
+    Energy Breakdown of Different Cache Sizes when                                         Energy Breakdown of Different Cache Sizes when                                              The observations in the above two subsections indicate that (1)
+        Batch Size=1, Sequence Length=16384                                                     Batch Size=8, Sequence Length=2048
+                 12                                                                                        6
+                                                                                                                                                                                    for server inference, prefill phase benefits significantly from
+                                                                                                                                                                                    larger on-chip cache; (2) optimal cache capacity for maxi-
+                 10                                                                                        5
+                                                                                                                                                                                    mum energy efficiency shifts across different workloads.
+                       8                                                                                   4
+
+
+    Energy (J)                                                           Energy (J)
+                       6                                                                                   3
+                                                                                                                                                                                    4.4                                         Edge inference (Jetson-like, Llama-3.2 1B)
+                       4                                                                                   2
+
+                       2
+                                                                                                                                                                                    We evaluate edge inference using Llama 3.2 1B quantized to INT4 [13,
+                                                                                                           1
+                                                                                                                                                                                    23] (≈486 MB of weights) on Jetson Orin NX-class accelerators. Four
+                       0                                                                                   0
+                                 40     128      256    512    1024                                                                       40    128    256    512   1024            workloads with input/output lengths from 256/128 to 4096/512 to-
+                                        L2 Cache Size (MB)                                                                                       L2 Cache Size (MB)
+                                                                                                                                                                                    kens are evaluated across L2 capacities from 8 MB to 1 GB. Because
+                   DRAM Read                           DRAM Write               L2 Cache Read                                                                      L2 Cache Write
+                   L1 Cache Read                      L1 Cache Write           Systolic Array                                                                      Vector Unit      edge accelerators are strongly area-constrained, we treat 256 MB
+                   DFF Chain                      Register Files       Bus Core              Bus Lane                                                                      NVLink   as the practical upper range for near-term edge designs, while the
+                                                                                                                                                                                    512 MB–1 GB points are included as an upper-bound sensitivity
+Figure 7: Llama3.1 70B prefill energy breakdown (one layer)
+                                                                                                                                                                                    study to quantify the benefit of full on-chip model residency.
+of different cache sizes under two batch size and sequence
+                                                                                                                                                                                       Figure 9 reports off-chip DRAM access and total-energy reduc-
+length pairs on two A100 GPUs.
+                                                                                                                                                                                    tions relative to the 8 MB baseline. During prefill, increasing L2
+                                                                                                                                                                                    capacity can reduce DRAM accesses, especially for the longest-
+This occurs because some FFN layers under 128MB and 256MB                                                                                                                           context workload (Doc Summary, 4K tokens). However, this reduc-
+caches still rely on heuristic mapping, so the selected tiling may                                                                                                                  tion does not consistently translate into total-energy savings. For
+not always minimize traffic under limited search space.                                                                                                                             short-prompt edge workloads, the larger on-chip memory intro-
+   To better understand this, Figure 7 presents energy breakdowns                                                                                                                   duces higher L2 read/write energy while exposing limited reuse,
+for two representative workloads: batch-1 with 16K input and batch-                                                                                                                 causing the total prefill energy to remain flat or even increase. As
+8 with 2K input. First, larger caches reduce HBM access energy                                                                                                                      a result, prefill benefits are workload-dependent and should not
+much more effectively for the long-context batch-1 case. Second,                                                                                                                    be viewed as the primary motivation for large edge-side caches;
+compute energy dominates total energy for batch-8. Together, these                                                                                                                  only the long-context Doc Summary workload achieves substantial
+effects explain the smaller gains at high batch size.                                                                                                                               positive prefill savings.
+                                                                                                                                                                                                    M.-Y. Lee et al.
+
+
+                                       VoiceCmd           NotifSum              OnDeviceQA                    DocSum                      5   Design Insights and Directions
+                             Rel. HBM Access Reduction (%)                                    Rel. Overall Energy Reduction (%)
+                                                                               60                                                         Our cross-layer analysis yields concrete guidelines for the mem-
+                   80
+                                                                               40                                                         ory systems of future LLM and AI accelerators. Returning to the
+      Prefill
+                   60                                                          20
+                                                                                                                                          motivating question of this work—whether emerging M3D on-chip
+   Reduction (%)
+                   40                                                               0
+                                                                                                                                          memories can enable energy-efficient LLM serving—our answer is a
+                   20                                                          20
+                    0                                                          40                                                         qualified yes: they can, but only within a workload- and technology-
+                  100
+                                                                                                                                          dependent regime that the following insights make explicit.
+                                                                               80
+                   80                                                                                                                     Insight 1: Leverage larger cache for energy savings, up to the
+                                                                               60
+    Decode         60
+                                                                               40
+                                                                                                                                          phase-specific working-set knee. Across the server (Figs. 5, 8)
+ Reduction (%)
+                   40
+                                                                               20
+                                                                                                                                          platform, scaling up the on-chip cache capacity yields significant
+                   20
+                                                                                    0
+                                                                                                                                          energy benefits for the prefill. However, prefill energy reduction
+                    0
+                        8      16    32    64    128 256 512 1024                         8       16     32    64    128 256 512 1024     degrades or saturates once cache capacity exceeds a workload’s
+                                     L2 Cache Size (MB)                                                  L2 Cache Size (MB)               reusable working set. Each workload therefore has an optimal ca-
+                             * Baseline: 8MB L2 cache; ** Llama 3.2 1B (INT4), BS=1, Jetson Orin NX-class.                                pacity: 256MB–1GB covers 16K–64K contexts for Llama 3.1 70B on
+Figure 9: Edge accelerator: relative DRAM access and overall                                                                              A100, while 2–4GB is optimal for Llama 3.1 405B on a B200-like
+energy reduction across L2 cache sizes for four Llama 3.2 1B                                                                              platform and 256–512MB suffices below 16K. Importantly, a larger
+INT4 workloads. Top row: prefill; bottom row: decode.                                                                                     cache not only drives energy savings in phase-aggregated systems,
+                                                                                                                                          but also delivers a more profound energy advantage to today’s
+                            Prefill: Voice/Cmd (in=256, out=128)                              Decode: Voice/Cmd (in=256, out=128)
+                                                                                    4                                                     phase-disaggregated architectures. To maximize prefill energy effi-
+                 0.10
+                                                                                    3
+                                                                                                                                          ciency across different token lengths, platforms should be designed
+                 0.08
+                                                                                                                                          with application- and workload-specific configurability.
+    Energy (J)                                                         Energy (J)
+                 0.06                                                               2
+                 0.04
+                                                                                                                                          Insight 2: The memory technology’s access energy sets the
+                 0.02
+                                                                                    1                                                     break-even point. Large on-chip memories are useful only when
+                 0.00                                                               0                                                     their access energy remains far below HBM energy (≈5.7–6.6 pJ/bit).
+                         8     16    32   64    128 256 512 1024                              8    16    32    64    128 256 512 1024
+                                     L2 Cache Size (MB)                                                  L2 Cache Size (MB)               M3D 2T-GC (≈0.8–1.1 pJ/bit) preserves this margin at GB scale,
+                    DRAM Read        L2 Cache Read        L1 Cache Read                 Systolic Array        DFF Chain        Bus Core   whereas technologies approaching HBM access energy lose the
+                    DRAM Write       L2 Cache Write       L1 Cache Write                Vector Unit           Register Files   Bus Lane   benefit. Area is equally critical: compared to planar SRAM, M3D
+Figure 10: Edge accelerator: per-component energy break-                                                                                  memory offers a highly compact footprint with much smaller rout-
+down (one layer) of the Voice/Cmd Llama 3.2 1B INT4 work-                                                                                 ing access energy penalties when scaled from MB to GB capacity.
+load across L2 cache sizes. Left: prefill; right: decode.                                                                                 Thus, M3D’s key value is making the energy-optimal capacity phys-
+                                                                                                                                          ically affordable on chip.
+                                                                                                                                          Insight 3: For edge, full model residency is beneficial but
+    Decode shows a clearer but more capacity-sensitive trend. Within                                                                      aggressive, and on-chip cache sizing should optimize end-to-
+the practical 256 MB range, larger L2 caches reduce off-chip weight                                                                       end phase composition. Edge serving exposes a cross-phase ten-
+traffic and provide moderate decode-energy savings, but the model                                                                         sion absent in server prefill: as on-chip capacity grows (Figs. 9, 10),
+still cannot be fully resident on chip. Once the L2 capacity exceeds                                                                      prefill energy stays flat or rises slightly for short prompts—the
+the quantized model footprint (≈512 MB), the weights become fully                                                                         added L2 access energy is not amortized by enough reuse—while
+resident, DRAM accesses drop by more than 90%, and decode en-                                                                             decode energy falls steadily as more weights become resident on
+ergy is reduced by 75–80% at 1 GB across all workloads. These                                                                             chip. Fitting the full quantized model on chip (e.g., ≈486MB for
+512 MB–1 GB results therefore represent an aspirational upper                                                                             Llama 3.2 1B INT4) eliminates most decode weight reloads, cut-
+bound rather than a near-term edge-cache target.                                                                                          ting DRAM traffic by over 90% and decode energy by 75–80%, but
+    Figure 10 further decomposes the energy of the representative                                                                         this capacity is aggressive for area-constrained edge silicon and
+Voice/Cmd workload. In decode, DRAM-read energy dominates at                                                                              should be viewed as an upper-bound target; practical capacities up
+small cache capacities and decreases as more model weights are                                                                            to 256MB still help by retaining part of the model on chip. Because
+retained on chip, becoming nearly eliminated only when the cache                                                                          the two phases respond oppositely, the net benefit hinges on a
+reaches the 512 MB–1 GB residency regime. In contrast, during                                                                             workload’s output-to-input ratio, so edge cache sizing should be
+prefill, the increase in L2 access energy can offset or exceed the                                                                        driven by the deployment’s input/output length distribution rather
+reduction in DRAM access energy, explaining why larger caches do                                                                          than by optimizing either phase in isolation.
+not always improve total prefill energy for short edge workloads.
+    In summary, edge inference exposes a different design trade-                                                                          6   Conclusion and Future Work
+off from server-side prefill. Under realistic edge area constraints,                                                                      This work first presents LLMET, a validated cross-layer framework
+moderately larger caches up to 256 MB can reduce off-chip traffic                                                                         for co-designing LLM serving system and memory technologies.
+and improve decode efficiency, but full model residency requires                                                                          We then evaluate such technologies’ impact on LLM inference
+substantially larger capacity and should be interpreted as an upper-                                                                      across platforms and provide concrete system design insights. Our
+bound design point. Therefore, emerging large on-chip memories                                                                            findings position emerging memory as a cross-layer design knob for
+are most promising for edge decode, while their prefill benefit is                                                                        future energy-efficient LLM accelerators and highlight directions
+limited to long-context workloads with sufficient reuse.                                                                                  for embedded memory research in emerging AI workloads.
+LLMET: Enabling Cross-Layer Evaluation of Emerging M3D Memories for Energy-Efficient LLM Serving
+
+
+References                                                                                [27] NVIDIA Corporation. 2020. NVIDIA A100 Tensor Core GPU Architecture. Technical
+ [1] A. Agrawal et al. 2024. Vidur: A Large-Scale Simulation Framework for LLM                 Report. NVIDIA. https://images.nvidia.com/aem-dam/en-zz/Solutions/data-
+     Inference. Proceedings of Machine Learning and Systems 6 (2024), 351–366.                 center/nvidia-ampere-architecture-whitepaper.pdf
+ [2] A. Agrawal, N. Kedia, A. Panwar, J. Mohan, N. Kwatra, B. Gulavani, A. Tumanov,       [28] NVIDIA Corporation. 2025. NVIDIA Blackwell Tuning Guide. NVIDIA Docu-
+     and R. Ramjee. 2024. Taming Throughput-Latency Tradeoff in LLM Inference                  mentation. https://docs.nvidia.com/cuda/blackwell-tuning-guide/index.html
+     with Sarathi-Serve. In 18th USENIX Symposium on Operating Systems Design and         [29] NVIDIA Corporation. 2026. NVIDIA Jetson AGX Orin for Next-Gen Robotics.
+     Implementation (OSDI). 117–134.                                                           NVIDIA. https://www.nvidia.com/en-us/autonomous-machines/embedded-
+ [3] J. Ainslie, J. Lee-Thorp, M. de Jong, Y. Zemlyanskiy, F. Lebrón, and S. Sanghai.          systems/jetson-orin/
+     2023. GQA: Training Generalized Multi-Query Transformer Models from Multi-           [30] A. Parashar, P. Raina, Y. S. Shao, Y.-H. Chen, V. A. Ying, A. Mukkara, R. Venkate-
+     Head Checkpoints. In Proceedings of the 2023 Conference on Empirical Methods in           san, B. Khailany, S. W. Keckler, and J. Emer. 2019. Timeloop: A Systematic
+     Natural Language Processing (EMNLP). 4895–4901.                                           Approach to DNN Accelerator Evaluation. In 2019 IEEE International Symposium
+ [4] A. Bambhaniya et al. 2024. Demystifying AI Platform Design for Distributed                on Performance Analysis of Systems and Software (ISPASS). 304–315.
+     Inference of Next-Generation LLM Models. arXiv preprint arXiv:2406.01698             [31] P. Patel, E. Choukse, C. Zhang, A. Shah, Í. Goiri, S. Maleki, and R. Bianchini.
+     (2024).                                                                                   2024. Splitwise: Efficient Generative LLM Inference Using Phase Splitting. In
+ [5] Ravi Bhargava and Kai Troester. 2024. AMD next-generation “Zen 4” core and                2024 ACM/IEEE 51st Annual International Symposium on Computer Architecture
+     4th gen AMD EPYC server CPUs. IEEE Micro 44, 3 (2024), 8–17.                              (ISCA). 118–132.
+ [6] T. B. Brown, B. Mann, N. Ryder, et al. 2020. Language Models Are Few-Shot            [32] J. Thomas Pawlowski. 2019. Prospects for Memory. MCHPC Keynote Pre-
+     Learners. In Advances in Neural Information Processing Systems (NeurIPS). 1877–           sentation. Micron Technology. https://passlab.github.io/mchpc/mchpc2019/
+     1901.                                                                                     presentations/MCHPC_Pawlowski_keynote.pdf
+ [7] Y.-H. Chen, T. Krishna, J. S. Emer, and V. Sze. 2017. Eyeriss: An Energy-Efficient   [33] R. Pope, S. Douglas, A. Chowdhery, J. Devlin, J. Bradbury, J. Heek, K. Xiao,
+     Reconfigurable Accelerator for Deep Convolutional Neural Networks. IEEE                   S. Agrawal, and J. Dean. 2023. Efficiently Scaling Transformer Inference. In
+     Journal of Solid-State Circuits 52, 1 (2017), 127–138.                                    Proceedings of Machine Learning and Systems (MLSys).
+ [8] K. H. Chiang et al. 2025. Integration of 0.75V VDD Oxide-Semiconductor 1T1C          [34] N. Shazeer. 2019. Fast Transformer Decoding: One Write-Head Is All You Need.
+     Memory with Advanced Logic for An Ultra-Low-Power Low-Latency Cache                       arXiv preprint arXiv:1911.02150 (2019).
+     Solution. In 2025 IEEE Symposium on VLSI Technology and Circuits. Kyoto, Japan.      [35] J. Stojkovic et al. 2025. Dynamollm: Designing LLM Inference Clusters for
+ [9] J. Cho, H. Choi, and J. Park. 2025. LLMServingSim2.0: A Unified Simulator for             Performance and Energy Efficiency. In 2025 IEEE International Symposium on
+     Heterogeneous Hardware and Serving Techniques in LLM Infrastructure. IEEE                 High Performance Computer Architecture (HPCA). IEEE.
+     Computer Architecture Letters 24, 2 (July–Dec. 2025), 361–364.                       [36] A. Vaswani, N. Shazeer, N. Parmar, J. Uszkoreit, L. Jones, A. N. Gomez, L. Kaiser,
+[10] L. T. Clark et al. 2016. ASAP7: A 7-nm FinFET Predictive Process Design Kit.              and I. Polosukhin. 2017. Attention Is All You Need. In Advances in Neural
+     Microelectronics Journal 53 (2016), 105–115.                                              Information Processing Systems (NeurIPS). 5998–6008.
+[11] T. Dao. 2023. FlashAttention-2: Faster Attention with Better Parallelism and         [37] F. Waqar et al. 2026. Optimization and Benchmarking of Monolithically Stackable
+     Work Partitioning. arXiv preprint arXiv:2307.08691 (2023).                                Gain Cell Memory for Last-Level Cache. IEEE Trans. Comput. 75, 3 (March 2026),
+[12] T. Dao, D. Fu, S. Ermon, A. Rudra, and C. Ré. 2022. FlashAttention: Fast and              760–775.
+     Memory-Efficient Exact Attention with IO-Awareness. In Advances in Neural            [38] F. Waqar, M.-Y. Lee, S. Yoon, S. Lim, and S. Yu. 2025. CMOS+X: Stacking Persistent
+     Information Processing Systems (NeurIPS). 16344–16359.                                    Embedded Memories Based on Oxide Transistors upon GPGPU Platforms. In
+[13] E. Frantar, S. Ashkboos, T. Hoefler, and D. Alistarh. 2023. GPTQ: Accurate Post-          Proceedings of the International Symposium on Memory Systems. 64–77.
+     Training Quantization for Generative Pre-Trained Transformers. In International      [39] G. Xiao, Y. Tian, B. Chen, S. Han, and M. Lewis. 2024. Efficient Streaming
+     Conference on Learning Representations (ICLR).                                            Language Models with Attention Sinks. In International Conference on Learning
+[14] A. Gholami, Z. Yao, S. Kim, C. Hooper, M. W. Mahoney, and K. Keutzer. 2024. AI            Representations (ICLR).
+     and Memory Wall. IEEE Micro 44, 3 (2024), 33–39.                                     [40] J.-E. Yang et al. 2024. A-IGZO FETs with High Current and Remarkable Stability
+[15] A. Grattafiori, A. Dubey, et al. 2024. The Llama 3 Herd of Models. arXiv preprint         for Vertical Channel Transistor (VCT) / 3D DRAM Applications. In 2024 IEEE
+     arXiv:2407.21783 (2024).                                                                  Symposium on VLSI Technology and Circuits. Honolulu, HI, USA, 1–2.
+[16] M. Horowitz. 2014. 1.1 Computing’s Energy Problem (and What We Can Do                [41] G.-I. Yu, J. S. Jeong, G.-W. Kim, S. Kim, and B.-G. Chun. 2022. Orca: A Distributed
+     About It). In 2014 IEEE International Solid-State Circuits Conference (ISSCC). 10–        Serving System for Transformer-Based Generative Models. In 16th USENIX Sym-
+     14.                                                                                       posium on Operating Systems Design and Implementation (OSDI). 521–538.
+[17] IEEE. 2024. International Roadmap for Devices and Systems: 2024 Edition. IEEE        [42] H. Zhang, A. Ning, R. B. Prabhakar, and D. Wentzlaff. 2024. LLMCompass:
+     International Roadmap for Devices and Systems. https://irds.ieee.org/editions/            Enabling Efficient Hardware Design for Large Language Model Inference. In
+     irds2024/                                                                                 2024 ACM/IEEE 51st Annual International Symposium on Computer Architecture
+[18] M. Isaev, N. McDonald, L. Dennison, and R. Vuduc. 2023. Calculon: A Methodol-             (ISCA). IEEE, 1080–1096.
+     ogy and Tool for High-Level Co-Design of Systems and Large Language Models.          [43] Z. Zhang, Y. Sheng, T. Zhou, T. Chen, L. Zheng, R. Cai, Z. Song, Y. Tian, C.
+     In Proceedings of the International Conference for High Performance Computing,            Ré, C. Barrett, Z. Wang, and B. Chen. 2023. H2O: Heavy-Hitter Oracle for
+     Networking, Storage and Analysis (SC). Denver, CO, USA, Article 71, 14 pages.             Efficient Generative Inference of Large Language Models. In Advances in Neural
+[19] N. P. Jouppi, C. Young, N. Patil, et al. 2017. In-Datacenter Performance Analysis         Information Processing Systems (NeurIPS). 34661–34710.
+     of a Tensor Processing Unit. In Proceedings of the 44th Annual International         [44] Y. Zhong, S. Liu, J. Chen, J. Hu, Y. Zhu, X. Liu, X. Jin, and H. Zhang. 2024.
+     Symposium on Computer Architecture (ISCA). 1–12.                                          DistServe: Disaggregating Prefill and Decoding for Goodput-Optimized Large
+[20] W. Kwon, Z. Li, S. Zhuang, Y. Sheng, L. Zheng, C. H. Yu, J. E. Gonzalez, H. Zhang,        Language Model Serving. In 18th USENIX Symposium on Operating Systems
+     and I. Stoica. 2023. Efficient Memory Management for Large Language Model                 Design and Implementation (OSDI). 193–210.
+     Serving with PagedAttention. In Proceedings of the 29th Symposium on Operating
+     Systems Principles (SOSP). 611–626.
+[21] J. Lee et al. 2024. NeuroSim v1.4: Extending Technology Support for Digital
+     Compute-in-Memory Toward 1nm Node. IEEE Transactions on Circuits and
+     Systems I: Regular Papers 71, 4 (2024), 1733–1744.
+[22] M.-Y. Lee et al. 2026. Architecting Long-Context LLM Acceleration with Packing-
+     Prefetch Scheduler and Ultra-Large Capacity On-Chip Memories. IEEE Micro
+     (2026).
+[23] J. Lin, J. Tang, H. Tang, S. Yang, W.-M. Chen, W.-C. Wang, G. Xiao, X. Dang, C.
+     Gan, and S. Han. 2024. AWQ: Activation-Aware Weight Quantization for On-
+     Device LLM Compression and Acceleration. In Proceedings of Machine Learning
+     and Systems (MLSys).
+[24] G. H. Loh. 2008. 3D-Stacked Memory Architectures for Multi-Core Processors.
+     In 2008 International Symposium on Computer Architecture (ISCA). 453–464.
+[25] K.-I. Moon, H.-Y. Son, and K. Lee. 2023. Advanced Packaging Technologies in
+     Memory Applications for Future Generative AI Era. In 2023 International Electron
+     Devices Meeting (IEDM). IEEE.
+[26] NVIDIA Corp. 2024. NVIDIA DGX B200 Datasheet. NVIDIA. https://resources.
+     nvidia.com/en-us-dgx-systems/dgx-b200-datasheet?ncid=no-ncid
+

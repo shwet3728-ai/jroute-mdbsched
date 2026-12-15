@@ -1,0 +1,69 @@
+% -------------------------------------------------
+% Section: Related Work
+% -------------------------------------------------
+\section{Related Work}
+
+This section reviews the actual literature cited in the source materials, organized into logical categories relevant to J-ROUTE and MDB-Sched. For each work, we explain its actual objective, its approach, its relationship to this research, and its identified distinctions.
+
+\subsection{LLM Model Routing}
+
+\paragraph{FrugalGPT} routes queries along a cost--accuracy Pareto frontier, selecting the cheapest model that meets a target accuracy. Its objective is cost-accuracy tradeoff, not energy-per-correct-answer minimization. It does not enforce a quality constraint $\tau$ expressed as $P(C(x,a)=1 \mid x) \geq \tau$, and its cost metric is a proxy (API price), not physical energy per correct answer [10].
+
+\paragraph{RouteLLM} employs a binary strong--weak router trained on preference data. Its objective is accurate model selection, not energy minimization. It produces a routing decision without an explicit quality constraint or end-to-end energy accounting [11].
+
+\paragraph{Unified Routing/Cascading} selects models along a Pareto frontier of accuracy versus cost. The criteria are typically proxy metrics (embedding distance, API price) rather than physical energy per correct answer. It does not jointly enforce a quality threshold and energy optimization [12].
+
+\subsection{Cascaded and Multi-Stage Inference}
+
+\paragraph{GUIDE} uses a gradient-based unified decision engine for routing. Its objective is smooth routing between models, not energy-per-correct-answer optimization with a calibrated quality constraint [12].
+
+\paragraph{Cost-Aware Model Orchestration (CAMO)} focuses on cost-aware model selection for LLM-based systems. Its objective is cost minimization, and it addresses the same research domain but from a cost-optimization rather than energy-per-correct-answer perspective. CAMO does not formulate a quality constraint $\tau$ or a memory-distance-first scheduling objective. It addresses a related but distinct optimization target [48].
+
+\subsection{Energy-Aware Serving}
+
+\paragraph{GreenLLM} leverages offline profiling to dynamically adjust frequencies for prefill batches and employs a feedback-driven mechanism to adjust decode frequencies. It targets SLO-aware dynamic frequency scaling in PD-disaggregated setups. GreenLLM does not support spatial multiplexing (multiple models per GPU), does not provide frequency-aware request dispatching, and does not jointly consider SM partitioning and frequency control under shared-GPU multiplexing [25].
+
+\paragraph{VoltanaLLM} provides feedback-driven frequency control and state-space routing for energy-efficient LLM serving. It independently adjusts frequency for prefill and decode nodes based on workloads, aiming to minimize energy while satisfying SLO constraints. Like GreenLLM, VoltanaLLM relies on PD-disaggregated serving with static prefill/decode partitions and does not provide auto-scaling or multi-tenant spatial multiplexing [57].
+
+\paragraph{DynamoLLM} designs LLM inference clusters for performance and energy efficiency. It classifies requests into groups based on input and estimated output lengths and assigns a static, energy-optimal frequency to each group. DynamoLLM assumes a dedicated GPU per model or one model per pool, which conflicts with dynamic serverless colocation. It does not provide shared-frequency conflict resolution, joint SM/frequency adaptation, or frequency-aware dispatching in a multi-tenant spatial multiplexing setting [41].
+
+\paragraph{Aegaeon} is the state-of-the-art system for prefill--decode disaggregated serverless serving. It decouples prefill and decode phases onto separate nodes, using fine-grained KV cache management and MPS-based sharing. Aegaeon does not employ frequency-aware request dispatching or model placement, and it lacks joint SM/frequency adaptation. It targets phase separation rather than co-located optimization [52].
+
+\paragraph{MuxServe} is a static multiplexing system that optimizes SM partitioning and model placement offline. It supports co-locating more than two models per GPU and adds a keep-alive mechanism to offload idle models to host memory. MuxServe does not employ frequency-aware dispatching, does not jointly optimize SM partitioning and frequency, and targets offline static partitioning rather than runtime phase-aware adaptation [7].
+
+\paragraph{Dilu} enables GPU resourcing-on-demand for serverless DL serving via introspective elasticity. It employs on-the-fly SM re-partitioning to minimize latency for co-located workloads. Dilu employs a First-Come-First-Served (FCFS) policy that exacerbates head-of-line (HOL) blocking, particularly for short decode tasks stuck behind long prefills. It does not incorporate frequency-aware routing or energy minimization with quality constraints [27].
+
+\paragraph{ServerlessLLM} is a specialized serverless framework designed for fast auto-scaling. It minimizes cold-start latency through rapid checkpoint loading and implements efficient live migration mechanisms. ServerlessLLM utilizes a temporal sharing manner where each LLM occupies the entire GPU in turn, which under-utilizes GPUs and prolongs the waiting time of co-located LLMs, leading to significant SLO violation under high request-per-second loads [8].
+
+\subsection{KV-Cache and Memory Management}
+
+\paragraph{CacheWeaver} optimizes cache-aware evidence ordering for LLM inference. It reduces bytes moved through evidence reordering but does not formulate a unified memory-distance-first energy objective or enforce quality constraints [16].
+
+\paragraph{PEEK} provides predictive queue-informed KV cache management. It improves cache hit rates but does not minimize energy per correct answer or incorporate quality constraints [17].
+
+\paragraph{HAServe} provides hybrid attention scheduling. It schedules attention computation across multiple GPUs but does not minimize end-to-end energy per correct answer or enforce quality constraints [18].
+
+\subsection{Scheduling and Locality}
+
+\paragraph{TokenJoule} uses token-level energy estimates for routing decisions. Its reward signal is a proxy cost metric, not a calibrated end-to-end energy per correct answer. It does not enforce a quality constraint $\tau$ [20].
+
+\subsection{Energy Measurement and Profiling}
+
+The literature on energy measurement and profiling for DNN inference includes studies on U-shaped energy-frequency tradeoffs [3], [4], GPU DVFS characterization [1], and the Landauer limit as a physics floor [2]. These works establish the theoretical and empirical foundations for understanding how frequency, utilization, and data movement affect energy. However, most assume a dedicated GPU per model and do not address the shared-GPU multiplexing regime that J-ROUTE and MDB-Sched target.
+
+\section{Summary of Distinctions}
+
+The preceding review demonstrates that existing work operates in several distinct optimization domains:
+
+\begin{itemize}
+  \item \textbf{Accuracy-based routing:} FrugalGPT, RouteLLM — optimize correctness or cost-accuracy tradeoff, not energy-per-correct-answer with quality constraint.
+  \item \textbf{Pareto heuristics:} Unified Routing/Cascading, GUIDE — optimize along proxy cost--accuracy frontiers.
+  \item \textbf{Latency/throughput optimizers:} SGLang, RadixAttention, vLLM — optimize throughput and latency, not energy efficiency.
+  \item \textbf{KV-cache local optimizers:} CacheWeaver, PEEK, HAServe — reduce bytes moved but do not formulate a unified energy objective or enforce quality constraints.
+  \item \textbf{DVFS-based optimizers:} GreenLLM, VoltanaLLM, DynamoLLM — optimize frequency in dedicated or static settings; do not address shared-GPU multiplexing, frequency-aware dispatching, or joint SM/frequency adaptation.
+  \item \textbf{Bandit routers:} GreenServ, TokenJoule — use proxy reward signals, not calibrated energy-per-correct-answer with quality constraint.
+\end{itemize}
+
+No prior system combines frequency-aware dispatching, phase-aware SM partitioning, quality-constrained routing (J-ROUTE), and memory-distance-first scheduling (MDB-Sched) under strict TTFT/TBT SLOs in a shared-GPU serverless regime. This is the research gap that this paper fills.
+
+\clearpage

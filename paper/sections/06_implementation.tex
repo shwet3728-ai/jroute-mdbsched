@@ -1,0 +1,102 @@
+% -------------------------------------------------
+% Section: Implementation
+% -------------------------------------------------
+\section{Implementation}
+
+% --- 6.1 Implementation environment ---
+\subsection{Implementation Environment}
+
+\begin{description}
+  \item [Programming language:] Python 3.x with asyncio for high-concurrency instance orchestration.
+  
+  \item [Backend:] vLLM (for state-of-the-art optimizations such as FlashAttention and PagedAttention).
+  
+  \item [GPU frequency control:] pyNVML (nvidia-ml-py bindings, reading same device counters as nvidia-smi). Note: On Device-A MacBook Air M3 8GB, NVML/DCGM/Nsight/HBM counters are not available (Apple M3 architecture). Proxy energy model used: $E_{\text{proxy}} = P_{\text{idle}} \cdot \text{latency} + \text{token terms}$.
+  
+  \item [Scheduling library:] Python's asyncio library for the two-tier control plane.
+  
+  \item [Look-up table construction:] Comprehensive grid search across GPU clock frequency, SM allocation, and input sequence length.
+  
+  \item [Hardware:] MacBook Air M3 8GB, Apple M3 (8 CPU cores, 10 GPU cores, 8 GB unified memory). No NVIDIA/CUDA/NVML/DCGM/HBM counters.
+  
+  \item [Software versions:] 
+  \begin{itemize}
+    \item Python 3.11+
+    \item vLLM 0.6.x
+    \item pyNVML (for NVIDIA GPUs only; not available on M3)
+    \item Ollama for local model serving
+    \item NumPy, SciPy for profiling and regression
+  \end{itemize}
+\end{description}
+
+% --- 6.2 Implementation architecture ---
+\subsection{Implementation Architecture}
+
+The implementation is built upon vLLM to benefit from state-of-the-art optimizations such as FlashAttention and PagedAttention. The scheduler is built using Python's asyncio library to enable high-concurrency instance orchestration. The two-tier control plane structure is:
+
+\begin{description}
+  \item [Global tier:] Implemented as a Python asyncio task that periodically evaluates cluster-wide load and makes placement decisions. Queries the LUT for per-GPU state summaries (T_available, SM_free) and energy estimates. Dispatch latency $< 1$ ms even for 10,000 GPUs (simulated).
+  
+  \item [Local tier:] Deployed on each GPU, monitors live batch mix and jointly decides which prefill/decode tasks to run, how to partition SMs, and which operating point to use. Batch selection latency $< 0.1$ ms. Frequency sweep over discrete GPU clock levels.
+  
+  \item [LUT storage:] Pickled Python dictionary or HDF5 file mapping (Frequency, SM\%, Input_Length) $\rightarrow$ (TTFT, TBT, Power). One-time construction; reusable across runs.
+  
+  \item [Consolidation module:] Periodic evaluation of cluster-wide load for scale-in opportunities using EWR metric. Migration cost estimation and SLO-aware reconfiguration.
+\end{description}
+
+% --- 6.3 Data handling ---
+\subsection{Data Handling}
+
+\begin{description}
+  \item [Input format:] Query context with question and metadata. Structure: $\{$question, category, domain, difficulty, input\_length, estimated\_output\_length$\}$.
+  
+  \item [Data preprocessing:] Output token length prediction with 5\% safety margin (from \S 3.2.2). Derivation of memory demand $\text{Req}_{\text{mem}}$ from padded length. Filtering of queries exceeding 8192 tokens.
+  
+  \item [Look-up table:] Precomputed metrics (TTFT, TBT, power) for (Frequency, SM\%, Input_Length) tuples. Constructed via grid search; polynomial regression for interpolation. Stored as pickle/HDF5; reusable.
+  
+  \item [Data transformations:] Polynomial regression for interpolating ungrid input lengths. Calibration of correctness probability $p_{\text{cal}}(C=1 \mid x,a)$ from benchmark evaluator scores.
+  
+  \item [Output format:] Selected GPU index, SM partitioning, GPU frequency, energy estimate $\mathbb{E}[J_{\text{total}}(x,a) \mid x]$, calibrated quality $p_{\text{cal}}(C=1 \mid x,a)$, SLO feasibility boolean.
+\end{description}
+
+% --- 6.4 Execution procedure ---
+\subsection{Execution Procedure}
+
+The system is initialized and executed as follows:
+
+\begin{enumerate}
+  \item Initialize: Construct or load the offline look-up table (LUT). If profiling from scratch, run the full grid search (795--1635 MHz, stride 90 MHz; SM\% from 10\% to 100\%, stride 10\%; input lengths 256--8192). Profiling completes in $< 40$ minutes on NVIDIA H100. On M3 laptop, profiling is simulated/proxy-based.
+  
+  \item Load: Load candidate LLM pool $\mathcal{A} = \{m_1, \dots, m_K\}$ from local Ollama server. Load benchmark evaluators for correctness assessment.
+  
+  \item For each incoming query $x$:
+  \begin{enumerate}
+    \item Predict output token length; add 5\% safety margin.
+    \item Derive memory demand $\text{Req}_{\text{mem}}$ from padded length.
+    \item Global scheduler: Poll local schedulers for per-GPU state ($\text{T}_{\text{available}}$, $\text{SM}_{\text{free}}$). Perform SLO feasibility check. Select GPU $k^*$ minimizing $\mathbb{E}[J_{\text{total}}(x,a) \mid x]$ subject to $P(C=1 \mid x,a) \geq \tau$ and SLO constraints.
+    \item Dispatch request to selected GPU $k^*$.
+    \item Local scheduler: Monitor live batch mix. Compute Unified Priority Score ($\text{Score}_{\text{task}}$) for each task. Construct next batch in descending $\text{Score}_{\text{task}}$ order subject to memory capacity and SM partition. Jointly choose GPU clock frequency and SM partitioning to minimize energy while meeting SLO constraints. Execute batch.
+    \item If OOM error: Assign highest priority to mispredicted request. If memory insufficient, evict running request with minimum recomputation overhead.
+  \end{enumerate}
+  
+  \item Periodic consolidation: Evaluate cluster-wide load. Compute EWR for current placement. If EWR exceeds threshold and capacity planning (with safety margin $\delta = 5\%$) shows workload can be served with fewer GPUs, trigger SLO-aware migration with Energy Waste Ratio-driven swapping. Otherwise, maintain current placement.
+  
+  \item Terminate: When no more queries remain, report aggregate energy, SLO attainment, and routing/scheduling statistics.
+\end{enumerate}
+
+% --- 6.5 Reproducibility ---
+\subsection{Reproducibility}
+
+\begin{description}
+  \item [Full profiling procedure:] Completes in under 40 minutes on NVIDIA H100. Constructs LUT with $\mathcal{O}(F \times \text{SM\%} \times \text{Input\_Length})$ entries. Frequency grid: 795, 885, 975, \dots, 1635 MHz (10 levels). SM allocation: 10\%, 20\%, \dots, 100\% (10 levels). Input length: 256, 512, \dots, 8192 (30 levels). Total LUT entries: $10 \times 10 \times 30 = 3,000$ per model.
+  
+  \item [Profiling is hardware- and model-specific:] Required only once per GPU type and model. Serverless providers typically offer a small, fixed set of GPU SKUs and model types; total distinct profiles in practice is limited.
+  
+  \item [All experimental parameters, configurations, and random seeds documented:] Including quality threshold $\tau$, safety margin (5\%), frequency grid, SM allocation grid, SLO constraints from DynamoLLM Table 2.
+  
+  \item [Reproducibility note:] Proxy energy model ($E_{\text{proxy}} = P_{\text{idle}} \cdot \text{latency} + \text{token terms}$) on M3 laptop without NVML/DCGM. Hardware-validated measurements require NVIDIA GPU server with DCGM/HBM counters. Big Pickle real inference: 500 questions, 1,000 real LLM calls using opencode/big-pickle; proxy energy only.
+  
+  \item [Code availability:] Implementation built on vLLM and pyNVML, both open-source. Source code and experimental scripts available at the Device-A research environment.
+\end{description}
+
+\clearpage

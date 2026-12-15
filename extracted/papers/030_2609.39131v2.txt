@@ -1,0 +1,718 @@
+                                                  Characterizing High Bandwidth Flash for LLM Serving
+                                                     Zack Yu                         Chloe Wong                       Coleman Hooper                         Minjae Lee
+                                             zack.yu@berkeley.edu             chloe.wong@berkeley.edu               chooper@berkeley.edu                minjae.lee@furiosa.ai
+                                             University of California,         University of California,            University of California,                FuriosaAI
+                                                    Berkeley                          Berkeley                             Berkeley                      Seoul, South Korea
+                                            Berkeley, California, USA         Berkeley, California, USA            Berkeley, California, USA
+
+                                                 Wonjun Kang                        Youngjin Cho                   Michael W. Mahoney                  Yakun Sophia Shao
+                                             kangwj1995@furiosa.ai             youngjin.cho@furiosa.ai             mahoneymw@stat.berkeley.edu ysshao@berkeley.edu
+                                                   FuriosaAI                          FuriosaAI                     University of California,  University of California,
+                                               Seoul, South Korea                Seoul, South Korea                  Berkeley; ICSI; LBNL             Berkeley
+                                                                                                                   Berkeley, California, USA  Berkeley, California, USA
+
+
+
+
+arXiv:2609.39131v2 [cs.LG] 5 Oct 2026
+                                                                                    Kurt Keutzer                       Amir Gholami✉
+                                                                                 keutzer@berkeley.edu                amirgh@berkeley.edu
+                                                                                University of California,           University of California,
+                                                                                       Berkeley                         Berkeley; ICSI
+                                                                               Berkeley, California, USA           Berkeley, California, USA
+
+                                        Abstract                                                                    compute throughput has historically grown faster than memory
+                                        Large language model (LLM) serving requires substantial mem-                bandwidth, widening the gap between how quickly data can be
+                                        ory to store model weights and KV caches. As models grow larger             processed and how quickly it can be supplied [7]. Larger batches
+                                        and contexts become longer, memory capacity and bandwidth in-               can improve weight reuse and kernel utilization, but require more
+                                        creasingly become bottlenecks for serving performance. Agentic              memory for active KV state [13, 28]. Retaining cached prefixes adds
+                                        workloads compound this pressure through repeated interactions              another demand on capacity, yet can avoid computation when later
+                                        over growing contexts, making it increasingly important to retain           requests reuse them [40]. A serving system must balance these uses
+                                        KV state for reuse. High-bandwidth flash (HBF) offers a way to ex-          of memory to sustain efficient execution.
+                                        pand accelerator memory capacity for large language model (LLM)                Agentic serving makes this balance particularly important. Re-
+                                        serving, but its access costs and limited write endurance complicate        peated model calls can extend a shared context with new instruc-
+                                        its use. We evaluate HBF for high-throughput agentic serving across         tions, intermediate results, and tool outputs [12, 21]. The KV state
+                                        system design and scheduling choices to understand when addi-               of a completed request may therefore remain useful for a later call.
+                                        tional capacity improves serving performance and energy efficiency.         Admitting more requests can displace this state before it is reused,
+                                        We introduce an HBM–HBF–host hierarchical storage system and                requiring host reloads or repeated prefill [16]. Long contexts in-
+                                        buffered cache-aware scheduling, and use trace-driven simulations           crease both the space needed to retain reusable prefixes and the
+                                        to analyze their effects on performance, energy consumption, and            cost of recovering them. Agentic workloads thus motivate study-
+                                        HBF write lifetime. Across the evaluated workloads, the fastest             ing memory capacity together with cache retention, rather than
+                                        HBF-augmented systems reduce completion time by 36.1–87.7%                  treating capacity only as a way to increase batch size.
+                                        relative to HBM-only systems. Modeled energy savings reach 59.1%,              High-bandwidth flash (HBF) offers a way to expand device mem-
+                                        with benefits depending on the workload and weight placement.               ory and reduce dependence on host storage [9, 27]. Its capacity can
+                                        Buffered cache-aware scheduling extends estimated HBF write life-           accommodate model weights, larger active KV caches, and more
+                                        time from 1.21 to 14.82 years in the evaluated configuration. These         reusable prefixes. However, HBF has different costs from HBM.
+                                        results demonstrate the importance of coordinating data placement           In the configuration studied here, HBF reads consume more en-
+                                        and scheduling to improve serving efficiency while sustaining a             ergy than HBM reads, writes are much slower, and repeated writes
+                                        practical HBF write lifetime.                                               consume finite program/erase endurance [9, 22]. Simply adding
+                                                                                                                    capacity does not ensure that a serving policy uses it efficiently.
+                                        Keywords                                                                    Effective use of HBF requires deciding which data belongs in each
+                                                                                                                    tier and when admitting more work is worth the resulting cache
+                                        High-bandwidth flash, LLM serving, LLM inference, KV cache man-
+                                                                                                                    pressure.
+                                        agement, Hierarchical KV cache, AI infrastructure, LLM serving
+                                                                                                                       We compare Sandisk’s shared-site architecture, where HBM and
+                                        simulation
+                                                                                                                    HBF share a limited number of sites around the accelerator, with the
+                                        1   Introduction                                                            H3 architecture, where HBM occupies all sites and HBF is chained
+                                                                                                                    behind HBM [9, 27].
+                                        LLM serving places competing demands on accelerator memory.
+                                        Model weights occupy substantial capacity, while KV state grows
+                                        with context length and the number of active requests. Accelerator
+                                                                                                               1
+                                                                                                                                           Yu et al.
+
+
+   We introduce an HBM–HBF–host hierarchical storage system                   cached-context reuse [19, 37]. Our focus is coordinating these stor-
+that manages weight placement, KV residency, and cache move-                  age and scheduling decisions under HBF’s asymmetric access costs
+ment across HBM, HBF, host DRAM, and SSD. New KV state and                    and finite write endurance.
+reloaded prefixes enter HBM, while less recently used cache can
+                                                                                 HBF and flash-based inference. The Sandisk HBF roadmap and
+move to lower tiers as capacity becomes scarce. We complement
+                                                                              H3 architecture motivate flash capacity near accelerators [9, 27].
+this hierarchical storage system with buffered cache-aware sched-
+                                                                              Existing flash-based designs cover weight offloading, SSD-based
+uling, which uses an admission buffer to leave room for decode
+                                                                              KV swapping, computation in flash, and vector search [2, 10, 11, 39].
+growth and reduces pressure to evict reusable caches.
+                                                                              Concurrent HBF serving studies highlight the challenges of storing
+   We target high-throughput serving settings like synthetic-data
+                                                                              KV caches in HBF, adopting SSD-style KV backing or restricting
+generation, asynchronous agent workflows, and reinforcement
+                                                                              HBF to static expert weights, while others identify endurance as
+learning rollouts, where many independent sessions can be pro-
+                                                                              a major barrier [17, 25, 30]. We address these challenges through
+cessed concurrently. Our focus is on settings that prioritize overall
+                                                                              hierarchical placement and buffered cache-aware scheduling to
+workload completion time and energy efficiency and can toler-
+                                                                              reduce cache churn and repeated writes.
+ate increased per-request latency. In this setting, additional capac-
+ity translates directly into larger batches and more retained KV                 Simulation-based evaluation. LLMServingSim 2.0 models het-
+state. We evaluate the hierarchy and scheduling policy using a                erogeneous and disaggregated serving infrastructure [4]; ASTRA-
+request-level simulator with kernel latency models fitted to GPU              sim2.0 models distributed training systems [33]; and MemExplorer
+measurements. The simulator tracks scheduling, cache residency,               explores heterogeneous memory designs for agentic-inference NPUs [34].
+data movement, and parallel execution while replaying multi-turn              Our request-level simulation examines how placement and admis-
+workloads for dense and sparse-MoE models. Our evaluation covers              sion decisions affect completion time, energy, and writes across an
+both the original traces and synthetically extended conversations,            HBM–HBF–host hierarchy.
+comparing completion time, modeled energy, cache reuse, and esti-
+mated write lifetime. Energy and completion-time decompositions               3 Methodology
+explain how weight reuse, repeated prefill, KV accesses, and data
+transfers contribute to the observed benefits and costs. This paper
+                                                                              3.1 Goal of Study
+makes three contributions:                                                    Our goal is to characterize how adding HBF improves LLM serv-
+                                                                              ing efficiency and what algorithms are necessary to obtain that
+     • An HBM–HBF–host hierarchical storage system for LLM                    improvement. We evaluate high-throughput serving through fixed-
+       serving, with placement and data-movement policies that                workload completion time and modeled energy, without imposing
+       account for each tier’s capacity and access costs. On the 1×           a per-request latency target. We also report cache-hit fractions,
+       traces for Llama-3.1-405B [8] and GLM-5.2, hybrid systems              KV writes, and an endurance-based lifetime estimate. Comparisons
+       retaining weights in HBM reduce completion time by 46.0–               hold the request workload and accelerator count fixed within each
+       60.0% and modeled energy by 21.1–24.1% relative to HBM-                experiment. Completion time is the elapsed simulated time required
+       only baselines.                                                        to finish all requests, including arrivals, inter-turn gaps, compu-
+     • Buffered cache-aware scheduling that preserves reusable                tation, communication, and cache management. We report mean
+       KV state through admission control. Relative to FCFS, buffered         time per output token (TPOT) to expose the accompanying latency
+       cache-aware scheduling with 10% admission headroom re-                 tradeoffs.
+       duces completion time by 23.1% and extends estimated HBF
+       write lifetime from 1.21 to 14.82 years under the modeled              3.2    Simulation Method
+       endurance assumptions.
+                                                                                 Request execution and cache state. The simulator tracks request
+     • A trace-driven analysis of how workload characteristics,
+                                                                              arrivals and simulates execution asynchronously across model repli-
+       weight and expert placement, and parallelism affect HBF’s
+                                                                              cas. Each step selects eligible work, performs required cache prepa-
+       value for serving. The analysis identifies the different sources
+                                                                              ration, executes a forward pass, advances requests, and accounts
+       of savings in dense and sparse serving and shows how
+                                                                              for subsequent cache movement. Mixed batches can contain both
+       longer conversations change the performance and energy
+                                                                              prefill and decode work. Chunked prefill splits prompt processing
+       tradeoffs.
+                                                                              across steps under a shared prefill-token budget, allowing prefill
+                                                                              chunks to execute alongside decode requests with reasonable la-
+2   Related Work                                                              tency [1]. Decode tokens do not consume this budget. Requests in
+   LLM serving and KV-cache management. Orca, vLLM, and SGLang                a session execute in order, and the next turn becomes eligible after
+improve batching, KV-memory management, and prefix reuse [13,                 the preceding turn completes and its recorded gap elapses. The
+38, 40], while FlexGen coordinates GPU, CPU, and disk resources               simulator tracks residency separately in HBM, HBF, host DRAM,
+for throughput-oriented inference [28]. Autellix and ThunderAgent             and SSD. Prefixes already on the device avoid host reload, prefixes
+schedule agent programs across model and tool calls [12, 21]; Con-            on the host incur transfer service, and unavailable prefixes are
+tinuum uses KV-cache time-to-live to balance retention against                computed again. KV state continues to grow during decoding, so
+admission pressure [16]. HiCache, LMCache, and Mooncake sup-                  active requests can exhaust HBM even without new admissions.
+port hierarchical or distributed KV storage and reuse [18, 26, 35],           We model this decode overflow and the resulting cache eviction
+with CacheGen and CacheBlend addressing KV compression and                    and offload costs, including any reloads needed before subsequent
+                                                                          2
+Characterizing High Bandwidth Flash for LLM Serving
+
+
+execution. The simulator operates at the request level, tracking the                                                          H100 · Llama 3.1 8B
+                                                                                                                           Simulator vs. Profiled vLLM
+number of tokens stored in each memory tier rather than individual
+token positions. We assume that token placement within each tier                                            Prompt 4,096 / Output 128                        Prompt 4,096 / Output 512
+
+
+
+
+                                                                             Throughput (ktokens/s)
+follows the specified policy.                                                                                                                          18
+                                                                                                      30
+
+    Kernel Modeling. We calibrate kernel latency models using GPU                                     20                                               12
+measurements on NVIDIA H100 and B200. GEMM-style kernels
+use a roofline model combining launch overhead with compute and                                       10                       Simulator               6                        Simulator
+memory service time; grouped GEMM accounts for routed tokens                                                                   Profiled vLLM                                    Profiled vLLM
+                                                                                                      0                                                0
+and active-expert weights. HBM and HBF service times are added
+for H3 and combined by their maximum for shared-site GEMM and
+                                                                                                           32   64    8
+                                                                                                                     12
+                                                                                                                           6
+                                                                                                                          25
+                                                                                                                                2
+                                                                                                                               51    24   48      96        32   64    8
+                                                                                                                                                                      12
+                                                                                                                                                                            6
+                                                                                                                                                                           25
+                                                                                                                                                                                 2
+                                                                                                                                                                                51    24   48   96
+                                                                                                                                    10   20   40                                     10   20   40
+
+decode attention.                                                                                                Number of requests                               Number of requests
+
+    Attention is modeled separately for prefill and decode. Prefill
+attention latency depends on the number of query–key pairs evalu-            Figure 1: Simulator versus profiled vLLM on H100: total input-
+ated and the attention kernel implementation, while decode uses a            plus-output token throughput. Simulated request lengths
+fitted memory-bandwidth utilization model. Sparse MLA extrap-                follow lognormal distributions with 𝜎 = 0.5; host KV offload
+olates from dense MLA profiles by limiting attention work to the             is disabled.
+selected keys. The indexer accounts separately for projections, scor-
+ing, top-𝑘 selection, and index writes, with scoring and selection
+latency fitted to query count and context length. Indexer scoring               Communication Modeling. Independent PCIe links can transfer
+uses an FP8 timing proxy while storage and memory-energy ac-                 data concurrently, while transfers sharing host DRAM or SSD com-
+counting remain 16-bit; top-𝑘 energy is not calibrated. Mixed-batch          pete for bandwidth. After startup, let 𝑟𝑖 be the fraction of transfer 𝑖
+and HBF performance are modeled extrapolations from the mea-                 completed per second. Let 𝑠𝑖,𝐿 , 𝑠𝑖,𝐷 , and 𝑠𝑖,𝑆 be its standalone band-
+sured kernels.                                                               width service times for the local PCIe/device-memory path, host
+                                                                             DRAM, and SSD. The local time is the maximum of link and device-
+   Energy Modeling. Energy is accumulated from arithmetic opera-
+                                                                             memory service times; host times include reads and writes required
+tions, modeled memory accesses, and communication:
+                                                                             for staging. For the active transfers in a scheduling call, rates satisfy
+                            8(𝑅𝑚 𝑒𝑚                          (1)
+              ∑︁        ∑︁
+                 𝑁𝑗𝑒𝑗 +             + 𝑊𝑚 𝑒𝑚  ) + 𝐸 comm,                                                                       0 ≤ 𝑟𝑖 ,           𝑟𝑖 𝑠𝑖,𝐿 ≤ 1,
+                                  𝑟        𝑤
+          𝐸=
+                  𝑗           𝑚                                                                                                           ∑︁
+                                                                                                                                                  𝑟𝑖 𝑠𝑖,𝐷 ≤ 𝐴𝐷 (𝑡),
+where 𝑗 indexes the arithmetic operations in Table 2, 𝑁 𝑗 is the                                                                              𝑖                                                     (3)
+operation count, and 𝑒 𝑗 is the corresponding energy per operation.                                                                       ∑︁
+                                                                                                                                                  𝑟𝑖 𝑠𝑖,𝑆 ≤ 𝐴𝑆 (𝑡),
+For memory tier 𝑚, 𝑅𝑚 and 𝑊𝑚 are bytes read and written, and
+ 𝑟 and 𝑒 𝑤 are read and write energy per bit. 𝐸
+                                                comm is the energy
+                                                                                                                                              𝑖
+𝑒𝑚
+                                                                             where 𝐴𝐷 (𝑡), 𝐴𝑆 (𝑡) ∈ [0, 1] are the remaining available fractions
+          𝑚
+consumed by data transfers over communication links. We estimate
+energy from operation counts and memory and communication                    of host DRAM and SSD bandwidth after earlier reservations. The
+traffic, without adding static power consumption. Faster kernels             simulator allocates transfer rates subject to these constraints and
+alone therefore do not reduce modeled energy; savings come from              updates them as transfers start or finish or available bandwidth
+fewer operations, less data movement, or accesses to lower-energy            changes. Dependent transfers execute sequentially, and forward
+memory tiers.                                                                execution waits for the required cache data. GPU collectives include
+                                                                             startup overhead plus the maximum of network transfer time and
+   Parallelism Modeling. We model TP [29], EP [15], and data-parallel        HBM buffer access time.
+attention (DPA) [6]. With DPA enabled, each attention DP rank
+handles its own requests and KV state, including full MLA QKVO                  Comparison with vLLM. We compare our HBM-only simulator
+projections and indexer work. FFN/MoE execution uses the com-                with profiled vLLM measurements [13] for Llama-3.1-8B on one
+bined rank batches and the configured TP/EP layout, with expert              NVIDIA H100 GPU. Figure 1 sweeps 32–4,096 single-turn requests,
+assignment balanced using LPLB [5]. The shared FFN phase waits               with a mean input length of 4,096 tokens and mean output lengths
+for the slowest attention rank. For models using IndexCache [3], we          of 128 or 512 tokens in the simulator. Across all 16 points in Figure 1,
+separately model full layers, which execute the indexer, and shared          the simulator achieves a mean absolute percentage error of 9.14%
+layers, which reuse an earlier full layer’s sparse-token selection.          in throughput relative to profiled vLLM.
+For each layer category 𝑔, let 𝐿𝑔 denote the number of layers in that
+category. The forward latency is approximated as follows:                    3.3                           Simulation Trace
+                                    attn
+                                                                             The workload is derived from LMCache multi-turn agentic ses-
+                                         + 𝑇𝑔FFN + 𝑇𝑔comm .
+                      ∑︁                                
+           𝑇forward =     𝐿𝑔 max 𝑇𝑔,𝑟                              (2)       sions [20], containing 24,880 turns in 767 sessions. Input lengths
+                                  𝑟
+                                                                             are computed using each model’s tokenizer, while output lengths
+                         𝑔
+
+Energy sums activity across ranks. Independent replicas maintain             and inter-turn gaps are taken from the dataset. We scale the work-
+separate clocks and share modeled host resources. Total completion           load by replicating conversations as independent sessions, yielding
+time is the latest replica completion.                                       771 sessions for the 25k-turn experiments and 3,080 sessions for
+                                                                         3
+                                                                                                                                           Yu et al.
+
+
+                                                                                Let 𝐷 𝐻 and 𝐷 𝐹 be fixed amounts of data read from HBM and
+                                                                             HBF, and let 𝐵 be their equal per-stack read bandwidth. Suppose
+                                                                             the shared-site design allocates 𝑚 of its eight positions to HBM and
+                                                                             the remaining 8 − 𝑚 to HBF, where 0 < 𝑚 < 8. With concurrent
+                                                                             reads from the two tiers, its service time is
+                                                                                                                              
+                                                                                               𝑇shared = max                                   (5)
+                                                                                                                𝐷𝐻      𝐷𝐹
+                                                                                                                   ,             .
+                                                                                                                𝑚𝐵 (8 − 𝑚)𝐵
+                                                                             Even if HBM and HBF reads are serialized in the H3 design, its read
+                                                                             time is no greater than that of the shared-site design.
+                                                                                                      𝐷𝐻 𝐷 𝐹
+  (a) Sandisk: 4 HBM + 4 HBF              (b) H3 : 8 HBM + 8 HBF
+                                                                                              𝑇8+8 =      +
+                                                                                                      8𝐵       8𝐵
+                                                                                                      𝑚 𝐷𝐻 8 − 𝑚         𝐷𝐹                   (6)
+Figure 2: Two memory architectures we considered in this                                           =           +
+                                                                                                      8 𝑚𝐵        8 (8 − 𝑚)𝐵
+study. The sites refer to the space where HBM/HBF stacks                                           ≤ 𝑇shared .
+can connect to the accelerator. HBM and HBF compete for
+shared sites in the first architecture, whereas HBM and HBF                  For GEMM and decode attention, we model HBM and HBF service
+are connected sequentially in the second architecture. We                    sequentially for H3 and concurrently for the shared-site design. Data
+simulate both architectures.                                                 movement is pipelined across successive memory tiers, assuming
+                                                                             overlap in transfer time. However, a chip that uses the H3 design
+                                                                             will be more expensive than a chip that uses the shared-site design
+the 100k-turn experiments. The final session is truncated to reach           because it uses more HBM/HBF stacks. Therefore, we evaluate both
+the target turn count.                                                       architectures in our simulation studies.
+   We also construct a 5× trace by concatenating five copies of
+each session. Each appended copy’s input lengths are offset by               4.2    Hierarchical Storage System
+the preceding copy’s final input plus output length. This yields             Figure 3 shows the storage hierarchy. HBM contains frequently
+500k turns across the same 3,080 sessions and increases mean input           accessed weights and active data, while HBF expands the on-device
+length from 22,558 to 89,125 tokens.                                         working set. Host DRAM and SSD hold state that cannot remain
+   Sparse-attention lookup. We estimate selected-token placement             on the accelerator. New KV state and reloaded prefixes are staged
+from offline GLM sparse-selection profiles. At a fixed reference             in HBM. As space becomes scarce, older KV state moves toward
+context of 32,768 tokens, we measure the expected number 𝑓 (𝑘) of            HBF and then the host.
+selected tokens in the most recent 𝑘 positions and use piecewise-               Weights and activations. Weight placement is fixed for each eval-
+linear interpolation between sampled window sizes. There are at              uated configuration. Single-tier experiments place all weights in
+most 𝑠 = 2, 048 selected tokens per query. For runtime context 𝑥             HBM or HBF; the split MoE configuration places frequently used
+and 𝑘 HBM-resident KV tokens, let 𝑠𝑥 = min(𝑥, 𝑠). The model uses             experts in HBM and the remainder in HBF. Activations are written
+      ℎ(𝑥, 𝑘) = clip(𝑓 (𝑘), max(0, 𝑠𝑥 − (𝑥 − 𝑘)), min(𝑘, 𝑠𝑥 )) ,             to HBM since repeatedly writing short-lived activations to flash
+                                                                   (4)       would consume endurance rapidly.
+      ℎ HBF (𝑥, 𝑘) = 𝑠𝑥 − ℎ(𝑥, 𝑘).
+This preserves the available token counts in both tiers.                        Cache eviction and offload. We use request-level least-recently-
+                                                                             used (LRU) ordering to select eligible cache entries when a memory
+   Expert lookup. We profiled GLM-5.2’s expert routing on two                tier runs out of space. HBM data is demoted to HBF or offloaded to
+sessions from the LMCache trace. One serves as the training set              host DRAM. DRAM data spills to SSD, and SSD data is discarded
+that determines expert-copy allocation and HBM placement, while              when necessary. Assuming LRU requests are less likely to be ac-
+the other serves as the test set to estimate how many expert copies          cessed than recently used requests, this retains hotter cache on
+are accessed in each batch.                                                  HBM and moves colder cache to the cold memory tiers. Completed-
+                                                                             session caches remain available for reuse until evicted. Reference
+4 System Overview                                                            locks exclude active requests from ordinary LRU eviction, although
+4.1 H3 versus Sandisk’s Shared-Site Design                                   their state can move from HBM to HBF when device capacity per-
+                                                                             mits. Future turns reload offloaded prefixes and recompute missing
+We consider two architectures shown in Figure 2. The Sandisk
+                                                                             ones.
+shared-site design places HBM and HBF around the accelerator’s
+limited space that can attach HBM/HBF stacks. The illustrated                   Index-first placement. Sparse attention accesses only a selected
+configuration divides eight positions into four HBM and four HBF             subset of KV tokens, but the indexer accesses all index data across
+stacks. The H3 design instead connects HBF behind HBM, retaining             the context. We therefore treat index data as hotter data and sepa-
+eight HBM stacks while adding eight HBF stacks. We assume HBM                rate the residency of indices and attention KV for more fine-grained
+buffering can stage data arriving from HBF to fully hide latency. In         data movement. Under HBM pressure, eligible KV is demoted before
+this case, the H3 architecture can provide larger capacity and better        indices. On reload, indices preferentially return to HBM, displac-
+bandwidth than the shared-site design.                                       ing eligible KV when necessary. Under HBF pressure, indices are
+                                                                         4
+Characterizing High Bandwidth Flash for LLM Serving
+
+
+
+
+                                                                           Figure 4: Vanilla cache-aware scheduling can lose a future
+                                                                           cache hit. At time step 1, the scheduler selects the cache hit
+                                                                           from session 𝑖, then admits session 1 in queue order, evicting
+                                                                           session 𝑘’s cached prefix. When session 𝑘 returns at time step
+                                                                           2, its prefix is no longer resident.
+
+
+
+
+Figure 3: Hierarchical placement of weights, activations, and
+KV state. Host reload returns to HBM, and colder device state
+can move through HBF to the host. The buffer drawn on
+the HBF read path is the latency hiding buffer of the H3                   Figure 5: Buffered cache-aware scheduling can preserve a
+architecture.                                                              future cache hit. Delaying session 1 leaves session 𝑘’s cached
+                                                                           prefix resident for reuse at time step 2. Dotted lines illustrate
+                                                                           admission headroom. Session 𝑘 is retained at time step 1, and
+offloaded to the host before attention KV, so that indices can be          session 𝑗 completes and remains cached at time step 2.
+placed in HBM on reload. These priorities aim to place the fre-
+quently accessed indices on HBM while placing more sparse KV in
+HBF.
+                                                                           active lock. Completed-session cache is evictable and is excluded
+                                                                           from 𝐿 until re-admitted.
+4.3     Buffered Cache-aware Scheduling
+                                                                              The threshold is checked at admission, not enforced as a fixed
+Cache-aware scheduling prioritizes waiting requests with more              physical partition after every decode token. Active contexts can
+device-resident prefix tokens and uses queue order to resolve ties.        grow, and completed sessions can release locks while leaving cached
+This avoids unnecessary reload or prefill work when a reusable             data resident. The buffer preserves reusable KV state by limiting
+prefix is available. However, ordering alone does not control the          admission pressure, allowing subsequent requests to reuse cached
+amount of active state. If too many requests are admitted, their           prefixes. Although the buffer limits the active batch size, improved
+growing contexts can displace a completed session’s KV cache               cache reuse can increase throughput. By retaining reusable KV state,
+before the next turn reuses it.                                            buffered scheduling reduces repeated writes to HBF and extends
+   We add an admission fraction 𝑏 ∈ [0, 1]. Let 𝐶 be usable device         its estimated write lifetime. As Table 4 shows, the buffer extends
+KV/index capacity after resident weights, 𝐿 the currently locked           estimated HBF write lifetime to over a decade in both evaluated
+footprint, and 𝐴𝑖 the footprint newly locked by admitting request 𝑖.       hybrid configurations. The admission fraction 𝑏 also provides a way
+Admission requires                                                         to adapt scheduling to device endurance and lifetime requirements.
+                            𝐿 + 𝐴𝑖 ≤ 𝑏𝐶.                        (7)        For devices with lower P/E endurance or deployments targeting
+A 10% buffer uses 𝑏 = 0.9, while no buffer uses 𝑏 = 1. In the              a longer service life, a smaller 𝑏 leaves more headroom for cache
+implementation, 𝐴𝑖 accounts for the incoming request’s full context        retention and can reduce HBF writes, at the cost of a smaller active
+footprint, including any cached prefix newly brought under an              batch.
+                                                                       5
+                                                                                                                                       Yu et al.
+
+
+Table 1: Per-stack memory assumptions. GB and TB use deci-                Table 3: Workload and parallelism configuration. TP/EP de-
+mal units. HBF read energy is set to twice HBM's following                notes tensor/expert parallelism with the stated group size;
+MemExplorer [34], however H3 reports up to four times the                 DPA denotes data-parallel attention. 2×TP8/EP8 uses two
+power consumption [9]. Given limited published HBF write                  eight-GPU replicas. The 1× and 5× traces contain 100k and
+specifications, we use typical SSD write parameters and as-               500k turns. Qwen uses a separate 25k-turn workload.
+sume SLC endurance of 100,000 P/E cycles. Since activation
+writes remain in HBM, HBF sees marginal write traffic com-                        Model            GPUs    Turns   Parallelism
+pared with read traffic, modeled energy is therefore not very
+sensitive to the exact HBF write cost assumption.                                 Qwen3-32B            1     25k   TP1
+                                                                                  Llama-3.1-405B       8    100k   TP8
+                                                                                  GLM-5.2             16    100k   TP16/EP16 + DPA
+          Parameter                     HBM              HBF                      GLM-5.2             16    100k   2×TP8/EP8 + DPA
+          Capacity (GB)               24 [23]         375 [9]                     GLM-5.2             16    500k   TP16/EP16 + DPA
+          Read bandwidth (GB/s)    1,000 [14]       1,000 [9]                     GLM-5.2             16    500k   2×TP8/EP8 + DPA
+          Write bandwidth (GB/s)   1,000 [14]                8
+          Read startup (𝜇s)           0.1 [22]          20 [9]
+          Write startup (𝜇s)          0.1 [22]             250               The 1× trace contains 100k turns with the original conversation
+          Read energy (pJ/bit)        3.4 [24]        6.8 [34]            lengths. Table 3 summarizes model sizes, workload lengths, and
+          Write energy (pJ/bit)       3.4 [24]             100            parallelism. The Qwen [36] study varies scheduling with weights
+          Assumed P/E cycles                —    100,000 [30]             in HBM. The large-model studies use cache-aware scheduling with
+                                                                          a 10% buffer, mixed batches, session-sticky routing, and KV offload.
+Table 2: Arithmetic energy parameters at 4 nm, scaled from                For Llama, we shard KV heads across TP ranks without DPA. For
+7 nm by 0.546 [31, 32, 39].                                               GLM, we use DPA to avoid replicating the MLA latent KV cache
+                                                                          across TP ranks, with either one TP16/EP16 replica or two TP8/EP8
+                                                                          replicas. All GLM configurations use index-first placement and the
+            Operation type 𝑗            Energy 𝑒 𝑗 (pJ/op)                sparse-attention lookup described in the simulation methodology.
+            FP16 multiply–accumulate                   0.38               All runs use a chunked-prefill budget of 2,048 tokens per scheduling
+            FP32 addition                              0.22               engine per step, shared across prefill requests. For GLM DPA, each
+            FP32 multiplication                        0.71               attention rank has its own scheduling engine. Each 1× or 5× work-
+            FP32 exponentiation                         7.4               load is shared across replicas, not repeated independently on each
+            FP32 division                               5.6               replica. Based on offline replay experiments with profiled routing
+            FP32 square root                           11.1
+                                                                          distributions, we use 32 redundant expert copies and assume ideal
+                                                                          EP token-load balance under LPLB.
+                                                                             Device and host token hit rates use total input tokens as a com-
+   Figures 4 and 5 contrast unbuffered and buffered cache-aware
+                                                                          mon denominator. Device includes HBM and HBF while host in-
+admission. Preserving headroom can prevent useful cache from
+                                                                          cludes DRAM and SSD. These fractions are measured when requests
+being displaced shortly before reuse. This may reduce instantaneous
+                                                                          are admitted for prefill. The remaining input tokens require com-
+concurrency, yet improve workload completion time by avoiding
+                                                                          putation because they are new or uncached.
+later reloads, demotions, and repeated prefill.
+                                                                             All sessions submit their first request at simulation time zero.
+                                                                          Subsequent turns arrive after the preceding turn completes and the
+5 Results                                                                 recorded inter-turn gap elapses. We measure the time and energy
+5.1 Experimental Setups                                                   required to complete this fixed workload, without imposing an
+All experiments use the simulator’s B200 compute model and 16-bit         external request arrival rate.
+weight/cache storage assumptions. Indexer latency uses an FP8                In the result tables, 𝑋 + 𝑌 denotes HBM+HBF stack counts per
+scoring proxy, as described in the kernel model. HBM-only devices         GPU. TPOT is the mean per-request time per output token after
+contain eight 24-GB HBM stacks. Hybrid devices combine 24-GB              the first. Lower completion time, energy, and TPOT are better.
+HBM stacks with 375-GB HBF stacks. The H3 -style configuration            Bold entries in the Llama and GLM configuration tables mark the
+uses eight stacks of each type, while shared-site configurations          minimum in each metric column. All configurations in those two
+divide eight stack sites between HBM and HBF. Stack allocations           tables use a 10% scheduling buffer.
+are specified for each experiment. Table 1 lists the device-memory
+parameters used in the study.                                             5.2    Scheduling and Write Endurance
+   The host model provides 16 independent DDR5-7200 channels              Table 4 compares FCFS, cache-aware scheduling, and buffered cache-
+at 57.6 GB/s and 64 GB each, plus 32 SSDs at 8 GB/s and 1 TB each.        aware scheduling on Qwen. Reserving admission headroom pre-
+GPU–host transfers use PCIe Gen5 x16 with approximately 63 GB/s           serves reusable KV state. On HBM alone, the buffer raises device
+per direction after line coding; GPU collectives use a 900-GB/s           hits from 6.61% to 56.79% and more than halves HBM KV writes
+modeled NVLink endpoint bandwidth. Shared host bandwidth is               relative to unbuffered cache-aware scheduling. The hybrid configu-
+aggregated rather than multiplied by the number of simultaneous           rations retain most reusable prefixes on the device with the buffer
+GPU transfers.                                                            enabled.
+                                                                      6
+Characterizing High Bandwidth Flash for LLM Serving
+
+
+Table 4: Qwen3-32B scheduling on one GPU, 25k turns, and HBM-resident weights. Shared-site 4 HBM + 4 HBF divides eight
+stack sites. H3 adds eight HBF stacks alongside eight HBM stacks. FCFS means first-come, first-served. Cache aware, 10% reserves
+10% admission headroom (bold hybrid rows). Clock is workload completion time. Device and host hit rates are the fractions of
+admitted input tokens served from device memory (HBM or HBF) and host storage (DRAM or SSD), respectively. Life estimates
+HBF write endurance via Equation 8. A dash indicates that HBF lifetime is not applicable to HBM-only configurations, as HBM
+is not subject to flash program/erase-cycle limits.
+
+                                                                                   HBM KV        HBF KV       Device     Host         Life
+               Memory               Scheduling          Clock (s)   Energy (MJ)   writes (TB)   writes (TB)   hit (%)   hit (%)     (years)
+               8 HBM                FCFS               19,033.77          2.323       158.54           0.00     0.16     96.36              —
+               8 HBM                Cache aware        18,479.17          2.274       148.41           0.00     6.61     89.92              —
+               8 HBM                Cache aware, 10%   16,313.41          2.245        69.35           0.00    56.79     39.73              —
+               4 HBM + 4 HBF        FCFS                23,228.20         2.983         8.23        147.15      7.30     89.23        0.75
+               4 HBM + 4 HBF        Cache aware         20,821.73         2.849         7.91         93.00     41.72     54.80        1.06
+               4 HBM + 4 HBF        Cache aware, 10%   16,614.28          2.703         6.89          7.48     96.06      0.47       10.57
+               8 HBM + 8 HBF        FCFS                13,552.76         2.758         9.16        106.79     32.84     63.69        1.21
+               8 HBM + 8 HBF        Cache aware         10,930.78         2.659         7.32         21.81     86.87      9.66        4.77
+               8 HBM + 8 HBF        Cache aware, 10%   10,419.17          2.640         6.88          6.69     96.46      0.06       14.82
+
+
+    On H3 , adding the buffer reduces HBF KV writes by 69.33%, while          Table 5: Llama-3.1-405B weight placement on 8 GPUs with
+completion time falls by 4.68%. On shared-site 4+4, writes fall by            eight-way tensor parallelism (TP8), the 1× trace (100k turns),
+91.96% and completion time by 20.21%. Thus, the buffer’s main                 and a 10% scheduling buffer. 𝑋 +𝑌 denotes 𝑋 HBM and 𝑌 HBF
+benefit is reduced cache churn and write traffic. Shared-site 4+4             stacks per GPU. 8+0 is HBM-only and H3 adds HBF stacks
+still finishes 1.84% later than buffered HBM-only serving, showing            alongside HBM. Time is workload completion time. TPOT
+that greater cache retention does not always yield faster execution.          is mean per-request time per output token after the first.
+    For HBF capacity 𝐶 𝐹 , endurance 𝑃, modeled write volume 𝑊𝐹 ,             Arrows indicate lower is better. Bold marks each column
+and workload duration 𝑇 , we estimate                                         minimum.
+
+                                                                                                                                   Time Energy TPOT
+                                                                    (8)
+                                        𝑃𝐶 𝐹
+                             𝐿write =         .                               Configuration                                        (s) ↓ (MJ) ↓ (ms) ↓
+                                        𝑊𝐹 /𝑇
+                                                                              8+0, HBM weights                                     39,666       53.60 90.85
+Assuming uniform wear, unit write amplification, and 100k P/E                 H3 8+8, HBM weights                                  21,439       40.70 438.61
+cycles, the reduced write rate raises estimated lifetime from 1.21 to         H3 8+8, HBF weights                                 21,423        42.06 438.27
+14.82 years for H3 and from 0.75 to 10.57 years for shared-site 4+4
+relative to FCFS. These are extrapolations of the modeled average
+write rate. If commercial HBF endurance is lower, increasing ad-                 Weight placement and parallelism. For Llama, moving weights to
+mission headroom may reduce evictions and writes at the cost of a             HBF changes completion time little but increases energy by 3.33%.
+smaller active batch. Ultimately, the appropriate buffer depends on           For GLM TP16, it similarly offers little completion-time benefit
+workload and device endurance.                                                while increasing energy by 32.78% relative to H3 with HBM weights,
+                                                                              taking it above the HBM-only baseline. Sparse attention reduces
+5.3     Memory Architecture and Weight                                        KV-read traffic, making weight placement more consequential for
+        Placement                                                             GLM’s energy budget.
+                                                                                 The H3 split-TP8 configuration retains 160 logical experts plus
+   Architecture. Tables 5 and 6 compare the dense Llama and sparse-
+                                                                              32 redundant copies in HBM per replica, with 96 experts in HBF
+MoE GLM workloads. On the 1× trace, H3 with weights in HBM
+                                                                              and other weights in HBM. This leaves approximately 23.90 GB
+reduces completion time by 45.95% for Llama and 59.99% for GLM
+                                                                              HBM per GPU for KV/index state. On the 1× trace, split placement
+relative to HBM-only serving. Appropriately configured shared-
+                                                                              reduces energy by 24.50% relative to all-HBF TP8 weights, at a 5.44%
+site designs also provide substantial benefits with eight total stack
+                                                                              completion-time cost. Relative to TP16 with HBM weights, split
+sites. For example, GLM 6+2 reduces completion time by 56.13%
+                                                                              TP8 is 2.42% faster but consumes 8.35% more energy. On the 5×
+and energy by 15.58%. H3 TP16 with HBM weights nevertheless
+                                                                              trace, TP8 with all weights in HBF finishes fastest, 4.97% sooner
+completes sooner, uses less energy, and has lower mean TPOT than
+                                                                              than split TP8 but using 27.31% more energy, while TP16 with HBM
+this shared-site point.
+                                                                              weights uses the least energy.
+   Figure 6 visualizes completion time and modeled energy for
+six representative configurations from Table 6. The table retains               Workload and shared-site allocation. The shared-site 2+6, 4+4,
+the complete comparison, including all shared-site allocations and            and 6+2 configurations retain 15+1, 100+32, and 144+32 logical
+TPOT.                                                                         experts plus redundant copies in HBM, respectively. Experts are
+                                                                          7
+                                                                                                                                                                                                Yu et al.
+
+
+Table 6: GLM-5.2 architecture, placement, and parallelism on 16 GPUs with a 10% scheduling buffer. 𝑋 + 𝑌 denotes 𝑋 HBM
+and 𝑌 HBF stacks per GPU. H3 adds HBF alongside HBM, while shared-site designs divide eight stack sites between them.
+TP16 uses one 16-GPU replica with TP16/EP16, while 2×TP8 uses two 8-GPU replicas with TP8/EP8. Both use data-parallel
+attention. HBM/HBF denotes all weights in that tier. Split places selected experts in HBM, remaining experts in HBF, and
+other weights in HBM, using offline expert lookup and ideal expert balance. The 1×/5× traces contain 100k/500k turns with
+original/extended contexts. Time is workload completion time, and TPOT is mean per-request time per output token after the
+first. On the 5× trace, among the tested shared-site allocations, 4+4 minimizes completion time and 6+2 minimizes energy. Bold
+marks each column minimum across all configurations. Figure 6 visualizes the completion-time and energy tradeoffs for six of
+these configurations.
+
+                                                                                                        1× trace                                               5× trace
+                              Architecture      Stacks     Parallelism    Weights   Time (s)      Energy (MJ)                     TPOT (ms)       Time (s)   Energy (MJ)       TPOT (ms)
+                              HBM-only          8+0        TP16           HBM           11,354                             9.11       218.72       198,411            91.99       191.93
+                              H3                8+8        TP16           HBM           4,543                              7.19        279.15       28,279            37.62       355.63
+                              H3                8+8        TP16           HBF           4,538                              9.54        278.01       27,036            48.17       333.66
+                              H3                8+8        2×TP8          HBF           4,204                             10.31        230.67      24,385             52.06       280.43
+                              H3                8+8        2×TP8          Split         4,433                              7.79        252.61       25,661            40.89       307.66
+                              Shared-site       2+6        TP16           Split          6,073                             8.51        342.12       35,809            44.81       406.36
+                              Shared-site       4+4        TP16           Split          5,264                             7.99        322.72       33,459            41.97       423.71
+                              Shared-site       6+2        TP16           Split          4,981                             7.69        302.87       39,019            40.28       410.47
+
+
+                      11                                                                                                   100
+
+                               8+8, 2×TP8
+                                                                                                                            90                                                      8+0, TP16
+                      10
+                                                                                                                            80
+
+
+
+
+Modeled energy (MJ)                                                                                 Modeled energy (MJ)
+                                   8+8, TP16
+                                                                                                                            70
+                      9                                                     8+0, TP16
+                                                                                                                            60
+                            8+8, 2×TP8                                                                                               8+8, 2×TP8
+                      8                                                                                                     50        8+8, TP16
+                                     6+2, TP16                                                                                       8+8, 2×TP8
+                                                                                                                            40            6+2, TP16
+                      7            8+8, TP16                                                                                          8+8, TP16
+                                                                                                                            30
+                           4 000            6 000          8 000          10 000         12 000                                   25 000           75 000            125 000        175 000
+                                                    Completion time (s)                                                                                Completion time (s)
+
+                                                    (a) 1× trace                                                                                      (b) 5× trace
+                                                       HBM-only, weights on HBM           H3 , weights on HBM                                   H3 , weights on HBF
+                                                       H3 , weights on both               Shared-site, weights on both
+
+Figure 6: Completion-time and modeled-energy tradeoffs for six GLM-5.2 configurations on (a) the 1× and (b) the 5× traces
+(100k/500k turns). 𝑋 + 𝑌 denotes HBM+HBF stacks per GPU; TP16 is one 16-GPU replica and 2×TP8 denotes two 8-GPU replicas.
+Lower is better on both axes. Table 6 gives placement details.
+
+
+prioritized for HBM placement by their access frequency in the                                                            requirements, but expert placement also determines how much
+training profile, with the remaining experts and redundant copies                                                         HBM remains available to KV. With 144+32 HBM experts, 6+2
+placed in HBF.                                                                                                            achieves 98.11% device hits on the extended trace. The preferred
+   On the 1× trace, 6+2 provides the lowest completion time, energy,                                                      allocation therefore depends on workload and whether completion
+and mean TPOT among the tested shared-site allocations. On the 5×                                                         time or energy is the objective. H3 retains the strongest completion-
+trace, 4+4 completes 14.25% sooner than 6+2, while 6+2 consumes                                                           time results in these comparisons.
+4.01% less energy than 4+4. Longer contexts increase KV-space
+
+                                                                                                   8
+Characterizing High Bandwidth Flash for LLM Serving
+
+
+Table 7: Energy-savings contributions relative to same-model,                HBF performance and large batches are extrapolations beyond the
+same-workload HBM-only energy. Llama denotes Llama-3.1-                      profiled hardware. We only model autoregressive decoding without
+405B and GLM denotes GLM-5.2. 𝑋 + 𝑌 gives HBM+HBF stack                      speculative decoding.
+counts per GPU; 1×/5× denotes the original/extended trace
+with 100k/500k turns. The 8+8 columns use H3 with HBM
+weights. The 6+2 and 4+4 configurations use shared-site ex-
+                                                                             6    Conclusion
+pert placement. Entries are percentage points: positive val-                 For high-throughput LLM serving, high-bandwidth flash can turn
+ues save energy and negative values add cost. Avoided prefill                added capacity into faster, more energy-efficient execution, but only
+counts computation only, other savings are the residual, and                 when data placement and scheduling account for its costs. Combin-
+bold totals may differ due to rounding.                                      ing an HBM–HBF–host hierarchy with buffered cache-aware sched-
+                                                                             uling, HBF-augmented systems with weights in HBM reduce work-
+                                Llama      GLM        GLM   GLM   GLM
+                                                                             load completion time by 46–60% and modeled energy by 21–24%
+                                 8+8       6+2        8+8   4+4   8+8        relative to HBM-only serving on the 1× traces for Llama-3.1-405B
+Contribution                     1×         1×         1×    5×    5×        and GLM-5.2. On the GLM-5.2 5× trace, the HBM-weight config-
+Reduced weight reads           +15.22 +14.06 +19.50 +51.28 +55.14            uration achieves a 7.0× speedup and 59% energy savings. These
+Increased KV/index reads       −13.16 −0.69 −0.63 −1.39 −0.61                gains come mainly from retaining reusable KV state on the device
+Avoided repeated prefill       +20.25   0.00   0.00   0.00   0.00            and amortizing weight reads over larger batches. Write endurance,
+Other net savings               +1.74 +2.21 +2.21 +4.49 +4.58                often cited as the key obstacle to placing KV cache in flash, becomes
+Net energy savings             24.06% 15.58% 21.09% 54.37% 59.10%            manageable once admission is controlled. Reserving 10% headroom
+                                                                             and prioritizing cache hits reduce HBF KV writes by 94% and ex-
+                                                                             tend estimated write lifetime from 1.2 to 14.8 years. HBF should
+   Larger batches also introduce a latency tradeoff: mean TPOT               therefore be co-designed with the scheduler rather than treated as
+rises from 90.85 to 438.61 ms for Llama and from 218.72 to 279.15 ms         passive overflow capacity.
+for GLM H3 with HBM weights on the 1× trace. On the 5× trace,
+every evaluated hybrid configuration has higher mean TPOT than               Acknowledgements
+HBM-only serving.
+                                                                             We acknowledge gracious support from the Furiosa AI, Apple,
+5.4     Sources of Energy Savings                                            NVIDIA, Macronix, Citadel, Meta, and Panasonic. Furthermore,
+                                                                             we appreciate support from Google Cloud, the Google TRC team,
+Table 7 separates energy savings from weight reuse, KV/index                 and specifically Jonathan Caton, Divvy Thakkar, and Prof. David
+reads, and avoided prefill computation. On the 1× trace, H3 with             Patterson. Prof. Keutzer’s lab is also sponsored by funding through
+HBM weights saves 24.06% of baseline energy for Llama and 21.09%             BDD, BAIR, and Humanoid robotics. We also acknowledge support
+for GLM. Dense serving achieves greater percentage savings here              by the Director, Office of Science, Office of Advanced Scientific
+despite its larger HBF KV-read cost. Prefix reuse avoids 53.33 million       Computing Research, of the U.S. Department of Energy under Con-
+query-token computations, contributing 20.25 percentage points               tract No. DE-AC02-05CH11231. Amir Gholaminejad acknowledges
+of baseline energy savings. The compared GLM runs perform the                DOE SciGPT grant and UCOP. Michael W. Mahoney acknowledges
+same prefill work without recomputation.                                     DARPA, NSF, the DOE Competitive Portfolios grant, and the DOE
+   Batching amortizes weight loads and reduces kernel launches.              SciGPT grant. Our conclusions do not necessarily reflect the po-
+Llama’s weight-read energy falls by 77.8%, compared with 30.7%               sition or the policy of our sponsors, and no official endorsement
+for GLM shared-site 6+2 and 42.6% for GLM H3 8+8. Weight reuse               should be inferred.
+and reduced recomputation lower modeled energy, whereas kernel
+saturation reduces latency. Rank-local DPA batches and aggregate
+MoE batches differ in their opportunities for weight reuse.                  References
+                                                                              [1] Amey Agrawal, Nitin Kedia, Ashish Panwar, Jayashree Mohan, Nipun Kwatra,
+   For H3 GLM with HBM weights, repricing HBF reads from twice                    Bhargav Gulavani, Alexey Tumanov, and Ramachandran Ramjee. 2024. Taming
+to four times HBM read energy at fixed traffic retains 19.72% energy              Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve. In 18th
+savings, compared with 21.09%. Most read energy in this configu-                  USENIX Symposium on Operating Systems Design and Implementation (OSDI
+                                                                                  24). USENIX Association, Santa Clara, CA, 117–134. https://www.usenix.org/
+ration comes from HBM-resident weights, limiting sensitivity to                   conference/osdi24/presentation/agrawal
+HBF read energy. Shared-site 6+2 additionally incurs HBF reads for            [2] Keivan Alizadeh, Seyed Iman Mirzadeh, Dmitry Belenko, S. Khatamifard, Minsik
+expert weights.                                                                   Cho, Carlo C Del Mundo, Mohammad Rastegari, and Mehrdad Farajtabar. 2024.
+                                                                                  LLM in a flash: Efficient Large Language Model Inference with Limited Memory.
+                                                                                  In Proceedings of the 62nd Annual Meeting of the Association for Computational
+5.5     Scope and Limitations                                                     Linguistics (Volume 1: Long Papers). Association for Computational Linguistics,
+                                                                                  12562–12584. doi:10.18653/v1/2024.acl-long.678
+We focus on high-throughput serving, where added memory capac-                [3] Yushi Bai, Qian Dong, Ting Jiang, Xin Lv, Zhengxiao Du, Aohan Zeng, Jie Tang,
+ity supports larger batches and greater KV cache reuse. Latency-                  and Juanzi Li. 2026. IndexCache: Accelerating Sparse Attention via Cross-Layer
+                                                                                  Index Reuse. arXiv:2603.12201 doi:10.48550/arXiv.2603.12201
+constrained serving, where small batches limit the benefit of added           [4] Jaehong Cho, Hyunmin Choi, Guseul Heo, and Jongse Park. 2026. LLMServ-
+capacity, is outside the scope of this study. We do not model a pro-              ingSim 2.0: A Unified Simulator for Heterogeneous and Disaggregated LLM Serv-
+duction HBF controller, complete package power, wear leveling,                    ing Infrastructure. In 2026 IEEE International Symposium on Performance Analysis
+                                                                                  of Systems and Software (ISPASS). IEEE, 1–14. doi:10.1109/ispass69572.2026.00012
+or every activation and staging write. Kernel latency models are              [5] DeepSeek-AI. 2025. LPLB: Linear-Programming-Based Load Balancer for Mixture-
+calibrated on measurements from NVIDIA H100 and B200 GPUs.                        of-Experts Models. https://github.com/deepseek-ai/LPLB.
+                                                                         9
+                                                                                                                                                                            Yu et al.
+
+
+ [6] DeepSeek-AI et al. 2024. DeepSeek-V3 Technical Report. arXiv:2412.19437                         Workshop co-located with ISCA 2026, June 28, 2026.
+     doi:10.48550/arXiv.2412.19437                                                              [26] Ruoyu Qin, Zheming Li, Weiran He, Jialei Cui, Feng Ren, Mingxing Zhang,
+ [7] Amir Gholami, Zhewei Yao, Sehoon Kim, Coleman Hooper, Michael W. Mahoney,                       Yongwei Wu, Weimin Zheng, and Xinran Xu. 2025. Mooncake: Trading More
+     and Kurt Keutzer. 2024. AI and Memory Wall. IEEE Micro 44, 3 (2024), 33–39.                     Storage for Less Computation — A KVCache-centric Architecture for Serving
+     doi:10.1109/mm.2024.3373763                                                                     LLM Chatbot. In 23rd USENIX Conference on File and Storage Technologies (FAST
+ [8] Aaron Grattafiori, Abhimanyu Dubey, Abhinav Jauhri, et al. 2024. The Llama 3                    25). USENIX Association, 155–170. https://www.usenix.org/conference/fast25/
+     Herd of Models. arXiv:2407.21783 doi:10.48550/arXiv.2407.21783                                  presentation/qin
+ [9] Minho Ha, Euiseok Kim, and Hoshik Kim. 2026. H3 : Hybrid Architecture Using                [27] Sandisk. 2025. Sandisk Unveils the Future of Memory Architecture for AI:
+     High Bandwidth Memory and High Bandwidth Flash for Cost-Efficient LLM                           Introducing High Bandwidth Flash. HBF Fact Sheet / Tech Brief. San-
+     Inference. IEEE Computer Architecture Letters 25, 1 (2026), 49–52. doi:10.1109/lca.             disk. https://documents.sandisk.com/content/dam/asset-library/en_us/assets/
+     2026.3660969                                                                                    public/sandisk/collateral/company/Sandisk-HBF-Fact-Sheet.pdf
+[10] Po-Kai Hsu, Weihong Xu, Qunyou Liu, Tajana Rosing, and Shimeng Yu.                         [28] Ying Sheng, Lianmin Zheng, Binhang Yuan, Zhuohan Li, Max Ryabinin, Beidi
+     2026. HAVEN: High-Bandwidth Flash Augmented Vector Engine for Large-                            Chen, Percy Liang, Christopher Re, Ion Stoica, and Ce Zhang. 2023. FlexGen:
+     Scale Approximate Nearest-Neighbor Search Acceleration. arXiv preprint.                         High-Throughput Generative Inference of Large Language Models with a Single
+     arXiv:2603.01175 https://arxiv.org/abs/2603.01175v1 Version 1, revised 2026-03-                 GPU. In Proceedings of the 40th International Conference on Machine Learning
+     01.                                                                                             (Proceedings of Machine Learning Research, Vol. 202). PMLR, 31094–31116. https:
+[11] Inho Jeong, Sunghyeon Woo, Sol Namkung, and Dongsuk Jeon. 2025. HiFC:                           //proceedings.mlr.press/v202/sheng23a.html
+     High-efficiency Flash-based KV Cache Swapping for Scaling LLM Inference. In                [29] Mohammad Shoeybi, Mostofa Patwary, Raul Puri, Patrick LeGresley, Jared Casper,
+     Advances in Neural Information Processing Systems, Vol. 38, Main Conference.                    and Bryan Catanzaro. 2019. Megatron-LM: Training Multi-Billion Parameter
+     Curran Associates, Inc., 47561–47590. doi:10.52202/085713-1587                                  Language Models Using Model Parallelism. arXiv:1909.08053 doi:10.48550/arXiv.
+[12] Hao Kang, Ziyang Li, Weili Xu, Xinyu Yang, Yinfang Chen, Junxiong Wang, Beidi                   1909.08053
+     Chen, Tushar Krishna, Chenfeng Xu, and Simran Arora. 2026. ThunderAgent:                   [30] Dowon Son, Yonggon Park, Hyunuk Cho, Hyungkyu Ham, Onur Mutlu, Sungjin
+     A Simple, Fast and Program-Aware Agentic Inference System. arXiv preprint.                      Lee, Gwangsun Kim, and Jisung Park. 2026. Exploring High-Bandwidth Flash
+     arXiv:2602.13692 https://arxiv.org/abs/2602.13692v3 Version 3, revised 2026-06-                 for Modern LLM Inference: Opportunities and Challenges. IEEE Computer Archi-
+     30.                                                                                             tecture Letters 25, 2 (2026), 251–254. doi:10.1109/LCA.2026.3705817
+[13] Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng,                         [31] TSMC. 2020. TSMC Showcases Leading Technologies at Online Technology
+     Cody Hao Yu, Joseph Gonzalez, Hao Zhang, and Ion Stoica. 2023. Efficient                        Symposium and OIP Ecosystem Forum. https://pr.tsmc.com/english/news/2729
+     Memory Management for Large Language Model Serving with PagedAttention.                    [32] TSMC. 2021. TSMC Expands Advanced Technology Leadership with N4P Process.
+     In Proceedings of the 29th Symposium on Operating Systems Principles. ACM,                      https://pr.tsmc.com/english/news/2874
+     611–626. doi:10.1145/3600006.3613165                                                       [33] William Won, Taekyung Heo, Saeed Rashidi, Srinivas Sridharan, Sudarshan
+[14] Lenovo. [n. d.]. ThinkSystem NVIDIA HGX B200 180GB 1000W GPU Product                            Srinivasan, and Tushar Krishna. 2023. ASTRA-sim2.0: Modeling Hierarchical
+     Guide. Lenovo Press. https://lenovopress.lenovo.com/lp2226-thinksystem-                         Networks and Disaggregated Systems for Large-model Training at Scale. In 2023
+     nvidia-b200-180gb-1000w-gpu                                                                     IEEE International Symposium on Performance Analysis of Systems and Software
+[15] Dmitry Lepikhin, HyoukJoong Lee, Yuanzhong Xu, Dehao Chen, Orhan Firat,                         (ISPASS). IEEE, 283–294. doi:10.1109/ISPASS57527.2023.00035
+     Yanping Huang, Maxim Krikun, Noam Shazeer, and Zhifeng Chen. 2021. GShard:                 [34] Haoran Wu, Zeyu Cao, Yao Lai, Binglei Lou, Jiayi Nie, Can Xiao, Timi Adeniran,
+     Scaling Giant Models with Conditional Computation and Automatic Sharding.                       Przemyslaw Forys, Kauser Johar, Catriona Wright, Junyi Liu, Kai Shi, Nicholas D.
+     In International Conference on Learning Representations. https://openreview.net/                Lane, Rika Antonova, Jianyi Cheng, Timothy Jones, Aaron Zhao, and Robert
+     forum?id=qrwe7XHTmYb                                                                            Mullins. 2026. MemExplorer: Navigating the Heterogeneous Memory Design
+[16] Hanchen Li, Runyuan He, Qiuyang Mang, Qizheng Zhang, Huanzhi Mao, Xi-                           Space for Agentic Inference NPUs. arXiv preprint. arXiv:2604.16007 https:
+     aokun Chen, Hangrui Zhou, Huanchen Zhang, Alvin Cheung, Joseph Gonzalez,                        //arxiv.org/abs/2604.16007v1 Version 1, revised 2026-04-17.
+     and Ion Stoica. 2025. Continuum: Efficient and Robust Multi-Turn LLM Agent                 [35] Zhiqiang Xie. 2025. SGLang HiCache: Fast Hierarchical KV Caching with Your
+     Scheduling with KV Cache Time-to-Live. arXiv preprint. arXiv:2511.02230                         Favorite Storage Backends. LMSYS Org blog. https://www.lmsys.org/blog/2025-
+     https://arxiv.org/abs/2511.02230v7 Version 7, revised 2026-09-08.                               09-10-sglang-hicache/ Published September 10, 2025. Accessed September 11,
+[17] Zhuoran Li, Zhuohang Bian, Xin Huang, Yibo Zhao, Guangyu Sun, and Youwei                        2026.
+     Zhuo. 2026. HBF Sucks? A Full-Stack Characterization of High-Bandwidth                     [36] An Yang, Anfeng Li, Baosong Yang, et al. 2025. Qwen3 Technical Report.
+     Flash for KV-Centric LLM Serving. arXiv preprint. arXiv:2608.11668 https:                       arXiv:2505.09388 doi:10.48550/arXiv.2505.09388
+     //arxiv.org/abs/2608.11668v3 Version 3, revised 2026-08-25.                                [37] Jiayi Yao, Hanchen Li, Yuhan Liu, Siddhant Ray, Yihua Cheng, Qizheng Zhang,
+[18] Yuhan Liu, Yihua Cheng, Jiayi Yao, Yuwei An, Xiaokun Chen, Shaoting Feng,                       Kuntai Du, Shan Lu, and Junchen Jiang. 2025. CacheBlend: Fast Large Language
+     Yuyang Huang, Samuel Shen, Rui Zhang, Kuntai Du, and Junchen Jiang. 2025.                       Model Serving for RAG with Cached Knowledge Fusion. In Proceedings of the
+     LMCache: An Efficient KV Cache Layer for Enterprise-Scale LLM Inference.                        Twentieth European Conference on Computer Systems. ACM, 94–109. doi:10.1145/
+     arXiv preprint. arXiv:2510.09665 https://arxiv.org/abs/2510.09665v2 Version 2,                  3689031.3696098
+     revised 2025-12-05.                                                                        [38] Gyeong-In Yu, Joo Seong Jeong, Geon-Woo Kim, Soojeong Kim, and Byung-
+[19] Yuhan Liu, Hanchen Li, Yihua Cheng, Siddhant Ray, Yuyang Huang, Qizheng                         Gon Chun. 2022. Orca: A Distributed Serving System for Transformer-Based
+     Zhang, Kuntai Du, Jiayi Yao, Shan Lu, Ganesh Ananthanarayanan, Michael                          Generative Models. In 16th USENIX Symposium on Operating Systems Design and
+     Maire, Henry Hoffmann, Ari Holtzman, and Junchen Jiang. 2024. CacheGen: KV                      Implementation (OSDI 22). USENIX Association, 521–538. https://www.usenix.
+     Cache Compression and Streaming for Fast Large Language Model Serving. In                       org/conference/osdi22/presentation/yu
+     Proceedings of the ACM SIGCOMM 2024 Conference. ACM, 38–56. doi:10.1145/                   [39] Sebastian Zhao, Minseo Kim, Coleman Richard Charles Hooper, Luca Manolache,
+     3651890.3672274                                                                                 Michael W. Mahoney, Sophia Shao, Kurt Keutzer, and Amir Gholami. 2026. LLM
+[20] LMCache. 2026. LMCache Agentic Dataset: Multi-Turn LLM Agent Sessions for                       Inference in a Flash!. In Machine Learning for Computer Architecture and Systems
+     KV Cache Benchmarking. https://huggingface.co/datasets/sammshen/lmcache-                        2026. https://openreview.net/forum?id=gSphYexssc ISCA 2026 workshop, oral
+     agentic-traces                                                                                  presentation.
+[21] Michael Luo, Xiaoxiang Shi, Colin Cai, Tianjun Zhang, Justin Wong, Yichuan                 [40] Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue Sun, Jeff Huang,
+     Wang, Chi Wang, Yanping Huang, Zhifeng Chen, Joseph E. Gonzalez, and Ion                        Cody Hao Yu, Shiyi Cao, Christos Kozyrakis, Ion Stoica, Joseph E. Gonzalez,
+     Stoica. 2025. Autellix: An Efficient Serving Engine for LLM Agents as General                   Clark Barrett, and Ying Sheng. 2024. SGLang: Efficient Execution of Structured
+     Programs. arXiv preprint. arXiv:2502.13965 https://arxiv.org/abs/2502.13965v1                   Language Model Programs. In Advances in Neural Information Processing Systems,
+     Version 1, revised 2025-02-19.                                                                  Vol. 37. Curran Associates, Inc., 62557–62583. doi:10.52202/079017-2000
+[22] Xiaoyu Ma and David Patterson. 2026. Challenges and Research Directions
+     for Large Language Model Inference Hardware. Computer 59, 5 (2026), 55–64.
+     doi:10.1109/mc.2026.3652916
+[23] Micron Technology. [n. d.]. HBM3E. https://www.micron.com/products/
+     memory/hbm/hbm3e
+[24] Ki-Ill Moon, Ho-Young Son, and Kangwook Lee. 2023. Advanced Packaging
+     Technologies in Memory Applications for Future Generative AI Era. In 2023
+     International Electron Devices Meeting (IEDM). IEEE, 1–4. doi:10.1109/IEDM45741.
+     2023.10413890
+[25] Vinicius Petrucci, Felippe Zacarias, and Vishal Tanna. 2026. Is High-Bandwidth
+     Flash All You Need?. In 3rd Workshop on Hot Topics in System Infrastructure (HotIn-
+     fra). Raleigh, NC, USA. https://hotinfra.org/2026/papers/hotinfra26-final83.pdf
+                                                                                           10
+

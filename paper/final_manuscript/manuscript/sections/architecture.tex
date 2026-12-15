@@ -1,0 +1,89 @@
+\section{Proposed System Architecture}
+
+\subsection{Overview}
+
+The proposed architecture combines two decision layers around an LLM inference runtime. J-ROUTE decides \emph{which inference action} should answer a request under a quality constraint. MDB-Sched decides \emph{where and when} the selected work should execute under memory-locality and latency constraints. Runtime telemetry records outcomes and resource signals for future calibration. Figure~\ref{fig:combined} shows the combined control flow.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.96\columnwidth]{figures/fig6\_combined\_architecture.png}
+\caption{Combined J-ROUTE and MDB-Sched architecture. Routing selects the inference action; scheduling selects a feasible placement/order; telemetry feeds back estimates. The feedback loop is proposed; no end-to-end deployed joint runtime was validated in this project.}
+\label{fig:combined}
+\end{figure}
+
+The architecture is intentionally modular. The routing layer can reject an action that is energy-cheap but quality-risky. The scheduling layer can reject a placement that is local in one dimension but violates TTFT/TBT or memory capacity. This separation prevents a single proxy metric from dominating the decision.
+
+\subsection{Component Descriptions}
+
+\textbf{1. Request ingress and metadata extraction.} The system receives request $x$ with prompt, task type, expected output bound, quality target $\tau$, SLOs, tenant/policy metadata, and cache identifiers. The metadata extractor normalizes this into a decision record. Implemented in project evidence: request records were generated/loaded by scripts for simulations and local runs. Not implemented: production ingress service.
+
+\textbf{2. Quality estimator.} For each candidate action $a\in A(x)$, the estimator outputs $p_{\mathrm{cal}}(C=1\mid x,a)$, a calibrated probability that the action will satisfy the acceptance criterion. Inputs may include task features, prompt difficulty features, historical pass rates, verifier confidence, and model-specific calibration tables. Implemented: only simplified proxy assumptions in simulations and fixed predicted probabilities in local scripts. Not implemented: trained/calibrated estimator.
+
+\textbf{3. J-ROUTE decision engine.} J-ROUTE filters actions by quality feasibility and selects the minimum expected-energy action (Eq.~\eqref{eq:jroute}). It also applies fallback when no action is feasible. Implemented: mathematical/proxy decision logic in simulation scripts and Big Pickle/Ollama routing scripts. Not implemented: production service with live energy meters.
+
+\textbf{4. Model/path execution backends.} Backends execute the selected action: small model, large model, cascade, retrieval-assisted path, or tool path. The backend returns output, latency, token counts, and verification outcome. Implemented: local single-model prompt-mode calls (Ollama and Big Pickle) as proxies. Not implemented: multi-model heterogeneous backend.
+
+\textbf{5. MDB-Sched scheduler.} MDB-Sched receives executable requests and candidate placements $g\in G(x,a)$. It estimates bytes-movement cost, checks TTFT/TBT and memory feasibility, and selects the placement minimizing high-cost bytes moved. Implemented: proxy simulation and score computation. Not implemented: runtime scheduler integrated with GPU cluster.
+
+\textbf{6. Memory-locality and KV-cache manager.} This component tracks KV residency, prefix-cache ownership, model-weight residency, and memory pressure. It supplies locality features such as $B_{\mathrm{KV\_hot}}$, $B_{\mathrm{weights\_resident}}$, and spill risk. Implemented: modeled variables in simulation. Not implemented: real cache-manager instrumentation.
+
+\textbf{7. Inference execution runtime.} The runtime performs prefill/decode, allocates KV blocks, loads weights, and emits tokens. It enforces execution boundaries used by TTFT/TBT measurement. Implemented: local model execution through Ollama/OpenCode CLI calls. Not implemented: instrumented serving runtime with NVML/DCGM/HBM counters.
+
+\textbf{8. Telemetry and accounting.} Telemetry records latency, token counts, selected action, selected placement, quality outcome, and energy/bytes proxies or measurements. It must preserve measurement provenance (measured vs proxy). Implemented: JSONL logs and summary JSON files. Not implemented: hardware counter collection.
+
+\textbf{9. Feedback/calibration loop.} Telemetry updates $p_{\mathrm{cal}}$ and $\hat J$ models and can recalibrate routing/scheduling thresholds. This is a proposed control loop. The current project does not train online models from telemetry.
+
+\subsection{Data and Control Flow}
+
+The control flow is:
+\begin{enumerate}[leftmargin=*,nosep]
+    \item Request arrives; metadata is extracted.
+    \item J-ROUTE computes feasible actions and selects $a^*$ (or fallback).
+    \item MDB-Sched computes feasible placements for $a^*$ and selects $\pi^*$ (or least-violating fallback).
+    \item Runtime executes $(a^*,\pi^*)$, producing output and telemetry.
+    \item Telemetry stores observed latency/tokens/outcome and updates offline analysis.
+\end{enumerate}
+
+This is a hierarchical decision process. J-ROUTE first constrains quality and expected energy at the action level; MDB-Sched then constrains data movement and SLOs at the placement level. A fully joint optimization would solve Eq.~\eqref{eq:combined} over action and schedule simultaneously; this project proposes the decomposition and evaluates components separately.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.96\columnwidth]{figures/fig3\_jroute\_architecture.png}
+\caption{J-ROUTE decision flow. Candidate actions are filtered by calibrated quality and then selected by minimum expected energy.}
+\label{fig:jroute-arch}
+\end{figure}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.96\columnwidth]{figures/fig5\_mdbsched\_workflow.png}
+\caption{MDB-Sched workflow. Placement candidates are scored by bytes-movement proxy and filtered by TTFT/TBT feasibility.}
+\label{fig:mdb-arch}
+\end{figure}
+
+\subsection{Implemented vs. Proposed Components}
+
+\begin{table}[!htbp]
+\centering
+\caption{Component status in the current project evidence.}
+\label{tab:status}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\renewcommand{\arraystretch}{1.15}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{|>{\raggedright\arraybackslash}p{1.75cm}|>{\centering\arraybackslash}p{0.85cm}|>{\raggedright\arraybackslash}p{2.5cm}|}
+\hline
+\textbf{Component} & \textbf{Status} & \textbf{Evidence} \\
+\hline
+J-ROUTE sim. & Impl. & Step 1; 0 violations. \\
+MDB-Sched sim. & Impl. & 768+27, 0 violations. \\
+Real inference & Ltd. & 20Q/40 calls; 500Q/1000 calls. \\
+Proxy logs & Impl. & JSONL + summary. \\
+Calib. $p_{\mathrm{cal}}$ & Prop. & No calibrator. \\
+Multi-model & No & One local model. \\
+KV/HBM counters & No & No NVML/DCGM. \\
+Joint runtime & Prop. & step3/4 empty. \\
+Online calib. & Prop. & No loop. \\
+\hline
+\end{tabular}%
+}
+\end{table}

@@ -1,0 +1,9 @@
+dimension,FrugalGPT,RouteLLM,CAMO,vLLM,SGLang,CacheGen,This project (evidence)
+Primary objective,Cost/quality LLM selection,Quality/cost routing,Cost-aware orchestration,Throughput/memory-efficient serving,Efficient structured LM execution,KV transfer/compression,Quality-constrained energy routing + memory-locality scheduling
+Quality constraint P(C=1|x)>=tau,Not explicit,Not explicit,Not explicit,No,No,No,Yes (formulated)
+End-to-end energy objective,Not explicit (cost proxy),Not explicit,Partial/cost-energy context,No,No,No,Yes (proxy in experiments; formulation for energy)
+Memory-distance/bytes-moved scheduling objective,No,No,No,Partial (memory mgmt),Partial (reuse),Partial (KV transfer),Yes (MDB-Sched formulated)
+TTFT/TBT SLO constraints in objective,No,No,No,Serving latency focus,Serving efficiency focus,No,Yes (formulated)
+Real hardware energy measured in this project,No,No,No,No,No,No,No (proxy only)
+Real bytes/HBM counters measured in this project,No,No,No,No,No,No,No
+This project's evidence status,Literature context only,Literature context only,Local PDF verified + literature context,Literature context only,Literature context only,Literature context only,Simulation+proxy logs+real local inference (negative J-ROUTE result reported)

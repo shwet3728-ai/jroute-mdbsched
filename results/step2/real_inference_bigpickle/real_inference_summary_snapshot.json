@@ -1,0 +1,46 @@
+{
+  "generated_at": "2026-12-06T11:56:35.784737",
+  "snapshot": true,
+  "model": "opencode/big-pickle",
+  "questions_completed": 30,
+  "real_llm_calls": 60,
+  "routing_direction_summary": {
+    "always_small": {
+      "n": 30,
+      "correct_n": 7,
+      "incorrect_n": 14,
+      "unknown_n": 9,
+      "accuracy_on_known": 0.3333,
+      "avg_E_proxy_j": 57.84174,
+      "avg_latency_s": 7.206863
+    },
+    "always_large": {
+      "n": 30,
+      "correct_n": 2,
+      "incorrect_n": 19,
+      "unknown_n": 9,
+      "accuracy_on_known": 0.0952,
+      "avg_E_proxy_j": 69.172473,
+      "avg_latency_s": 8.558163
+    },
+    "heuristic_cascade": {
+      "n": 30,
+      "correct_n": 7,
+      "incorrect_n": 14,
+      "unknown_n": 9,
+      "accuracy_on_known": 0.3333,
+      "avg_E_proxy_j": 110.64472,
+      "avg_latency_s": 13.750673
+    },
+    "jroute_proxy": {
+      "n": 30,
+      "correct_n": 2,
+      "incorrect_n": 19,
+      "unknown_n": 9,
+      "accuracy_on_known": 0.0952,
+      "avg_E_proxy_j": 69.172473,
+      "avg_latency_s": 8.558163
+    }
+  },
+  "note": "Snapshot while run may still be in progress. Energy is proxy only."
+}

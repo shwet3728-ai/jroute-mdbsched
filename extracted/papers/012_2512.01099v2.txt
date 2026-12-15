@@ -1,0 +1,635 @@
+                                                 Cost-Aware Model Orchestration for LLM-based
+                                                                   Systems
+                                                       Daria Smirnova                                    Hamid Nasiri                           Marta Adamska
+                                                 d.smirnova1@lancaster.ac.uk                        h.nasiri@lancaster.ac.uk               m.adamska@lancaster.ac.uk
+                                                     Lancaster University                             Lancaster University                    Lancaster University
+                                                        Lancaster, UK                                    Lancaster, UK                           Lancaster, UK
+
+                                                                                 Zhengxin Yu                               Peter Garraghan
+                                                                             z.yu8@lancaster.ac.uk                     p.garraghan@lancaster.ac.uk
+                                                                              Lancaster University                         Lancaster University
+                                                                                 Lancaster, UK                                Lancaster, UK
+
+
+
+
+arXiv:2512.01099v2 [cs.AI] 17 Apr 2026
+                                         Abstract                                                                  Uk. ACM, New York, NY, USA, 9 pages. https://doi.org/10.1145/
+                                         As modern artificial intelligence (AI) systems become more                3805621.3807624
+                                         advanced and capable, they can leverage a wide range of
+                                         tools and models to perform complex tasks. The task of or-
+                                         chestrating these models is increasingly performed by Large
+                                                                                                                   1    Introduction
+                                         Language Models (LLMs) that rely on qualitative descriptions              AI systems can facilitate many complex tasks by making use
+                                         of models for decision-making. However, the descriptions                  of external tools and models that expand system capability.
+                                         provided to existing LLM-based orchestrators frequently do                The key component of such AI systems is the orchestrator,
+                                         not reflect true model capabilities and performance charac-               responsible for planning, tool selection, and workflow exe-
+                                         teristics, leading to suboptimal model selection, reduced task            cution to complete tasks [11]. With the widespread adoption
+                                         accuracy, and increased cost. In this paper, we conduct an em-            and rapid scaling of such systems, there is an urgent need to
+                                         pirical analysis of LLM-based orchestration limitations and               design AI system orchestrators that operate at high speed,
+                                         propose a cost-aware model selection method that accounts                 accuracy, and low cost.
+                                         for performance–cost trade-offs by incorporating quanti-                     In response to this demand, researchers have identified
+                                         tative model performance characteristics within decision-                 that due to their reasoning capabilities, LLMs can be in-
+                                         making. Initial experimental results demonstrate that our                 structed to operate as system orchestrators. These LLM-based
+                                         proposed method increases accuracy by 0.90%–11.92% across                 orchestrators use foundational models to reason, make deci-
+                                         various evaluated tasks, achieves up to a 54% energy effi-                sions, and act to invoke specific tools and models [19–21].
+                                         ciency improvement, and reduces orchestrator model selec-                    Despite the aforementioned advantages, existing LLM-
+                                         tion latency from 4.51 s to 7.2 ms.                                       based orchestrators encounter a variety of challenges with
+                                                                                                                   respect to their performance and efficiency:
+                                         CCS Concepts: • Computing methodologies → Intelli-                           (i) Orchestrator decision making for model selection
+                                         gent agents; • Software and its engineering → Software                    is limited to qualitative data of a model’s capability,
+                                         performance; • Hardware → Power and energy.                               specifically model cards and textual descriptions such as rec-
+                                                                                                                   ommended tasks, examples of usage, or number of user likes
+                                         Keywords: LLM agents, Model orchestration, Model selec-
+                                                                                                                   on HuggingFace [12]. Such information does not capture
+                                         tion, Cost-aware computing, Performance-energy trade-offs
+                                                                                                                   task-level performance of these models (i.e. accuracy, cost).
+                                         ACM Reference Format:                                                     Sole reliance on qualitative data results in suboptimal model
+                                         Daria Smirnova, Hamid Nasiri, Marta Adamska, Zhengxin Yu, and Pe-         choices, which undermines the cost-performance trade-offs
+                                         ter Garraghan. 2026. Cost-Aware Model Orchestration for LLM-              necessary for system efficiency [8].
+                                         based Systems. In Sixth European Workshop on Machine Learning                (ii) LLM-based orchestration requires extensive com-
+                                         and Systems (EuroMLSys ’26), April 27–30, 2026, Edinburgh, Scotland       munication with an LLM to operate — textual descrip-
+                                                                                                                   tions of models, such as API descriptions and usage examples
+                                                                                                                   of each tool, must be sent to the LLM to provide context
+                                                                                                                   [18]. This incurs heavy token usage and latency, which in-
+                                         This work is licensed under a Creative Commons Attribution 4.0 Interna-   creases cost such as energy consumption, and reduces system
+                                         tional License.
+                                         EuroMLSys ’26, Edinburgh, Scotland Uk
+                                                                                                                   throughput. Moreover, the LLM’s context window limits the
+                                         © 2026 Copyright held by the owner/author(s).                             number of tools the orchestrator is able to consider [4].
+                                         ACM ISBN 979-8-4007-2605-7/2026/04                                           To address these limitations, we postulate that incorpo-
+                                         https://doi.org/10.1145/3805621.3807624                                   rating quantitative metrics, such as accuracy and cost, into
+EuroMLSys ’26, April 27–30, 2026, Edinburgh, Scotland Uk   Daria Smirnova, Hamid Nasiri, Marta Adamska, Zhengxin Yu, and Peter Garraghan
+
+
+         Table 1. Task types used in our evaluation.                  Each prompt was sent via an HTTP request to the JARVIS
+                                                                    server, set up locally on an Ubuntu machine, and equipped
+             Abbrev.     Task Type                                  with an NVIDIA RTX 6000 Ada GPU. This machine hosted
+                                                                    26 ML models for these four task types (Appendix B). The
+             ICapt       Image Captioning
+                                                                    data collected in this experiment includes details on the task
+             VQA         Visual Question Answering
+                                                                    types identified for each prompt, the selected models, the
+             OD          Object Detection
+                                                                    corresponding latency, CPU and GPU energy consumption.
+             IGen        Image Generation
+                                                                    For CPU and GPU energy data collection, we used Turbostat
+                                                                    and Zeus Python libraries, respectively.
+orchestrator decisions can yield more effective model se-
+lection and enable the LLM-orchestrated system to balance           2.2   Analysis Results
+accuracy and cost-efficiency. In this work, we define cost as
+the energy consumed per request, reported in Joules (J). We         Upon the analysis of the results, two main issues with LLM-
+adopt an energy-based cost definition because it is directly        orchestrated decision making were discovered:
+measurable and is increasingly important given the growing             LLMs often selects the wrong task type or decide that
+concerns of AI sustainability and data center growth [2].           more than one task is required. For example, in 99.2%
+   In this work, we present an empirical analysis of state-         of VQA prompts, the LLM built a workflow with at least 2
+of-the-art LLM-based model orchestration methods,                   tasks (Table 2). Whenever an LLM identifies a VQA prompt
+demonstrating current performance limitations. Through              correctly as a VQA task, the average GPU energy consump-
+conducting in-depth experimentation of LLM-orchestration            tion is only 65 J (corresponding to 0.3% of all VQA prompts),
+across an assortment of different task types, we identify           whereas the most popular combination ICapt, VQA (70% of
+that existing LLM orchestrators often invoke more models            prompts) has a mean energy of 224 J. Similarly, correctly
+than necessary and systematically make suboptimal model             identifying an OD prompt can use approximately two times
+choices, leading to higher cost and lower accuracy, while in-       less energy than the predominant OD, VQA combination
+curring substantial overhead. From these findings, this work        (18.2 J compared to 37.5 J).
+then explores the feasibility of a quantitative-driven                 Accuracy follows the same pattern: it is the highest (92.3%)
+Cost-Aware Model Orchestration framework (CAMO).                    for VQA prompts that are identified correctly as a VQA task,
+Our proposed approach leverages an online system-state              and in the OD experiment, the predominant OD, VQA combi-
+monitoring (energy tracking) that selects models using Pareto       nation achieves 20.1%, compared to 68.2% for the correct OD
+optimization to balance performance under an available cost         combination. This means that using multiple models to an-
+budget (J). Our initial experiments indicate capturing both         swer a user’s prompt can paradoxically lead to lower-quality
+qualitative and quantitative model information enables more         responses, while increasing energy cost. This likely happens
+effective orchestration: CAMO achieves higher accuracy and          because the LLM loses some information as it consolidates
+improved energy efficiency while significantly reducing over-       model outputs into a single coherent response for the user.
+head of LLM-based selectors from 4.51 s to 7.2 ms.                  This exposes a resource-efficiency issue in LLM-orchestrated
+                                                                    systems that must be addressed to improve their efficiency.
+2     Empirical analysis of current LLM-based                          Even with correct task identification, LLM orches-
+                                                                    trators still systematically choose suboptimal models.
+      orchestrators
+                                                                    We observed two main issues with LLM-based model selec-
+2.1   Evaluation Objective                                          tion: (1) a strong bias towards more popular models when
+Our objective is to empirically analyse existing LLM-based          model metadata contains popularity metrics, such as Hug-
+orchestrators, specifically how they perform model selection,       gingFace model card likes, and (2) overreliance on the LLM’s
+to what extent they consider performance and cost, and what         internalized knowledge about models when such metadata
+overhead can arise from the current approach.                       is missing from model descriptions. We substantiate these
+   We leverage JARVIS (Hugging GPT), a popular framework            findings below via selection-frequency distributions across
+that connects an LLM with a multitude of models hosted on           four datasets (Figure 1, Appendix D) and accuracy/energy
+HuggingFace via APIs [19], as our selected case study. We           profiling of all candidates (Appendix B).
+evaluated four tasks commonly used in LLM-based systems:               Popularity-Based Selection Bias. Our analysis shows
+ICapt, VQA, OD and IGen (Table 1). For VQA and OD we used           that, in most cases, the LLM favors the model with the great-
+5,000 samples each from lmms-lab/OK-VQA and COCO2017                est recognition on HuggingFace (by the number of likes).
+datasets on HuggingFace, respectively. For ICapt and IGen              As an example, 100% of prompts from the ICapt dataset
+we used 1,000 samples each from the jpawan33/fkr30k and             sent to JARVIS resulted in the LLM choosing the ViT-GPT2
+Falah/SDXL datasets, respectively (we used less samples for         model out of five candidate ICapt models available on our
+ICapt and IGen due to lower selection variability).                 server. After profiling all candidate models on items from the
+Cost-Aware Model Orchestration for LLM-based Systems                             EuroMLSys ’26, April 27–30, 2026, Edinburgh, Scotland Uk
+
+
+Table 2. Prompt-level task combinations with associated            Task Type:
+energy usage and accuracy.
+                                                                   DocVQA         LayoutLM-DQA                                             100.00%
+
+                                                                                          BEiT-B16                                 78.85%
+                                                                   IClass
+                                                                                         DETR-R-50                21.15%
+        Task             Proportion     Avg.
+        Combination      of Prompts   Energy (J)   Accuracy                             BLIP-Capt-L                                       96.66%
+                                                                   ICapt                BLIP2-6.7B        2.75%
+                          VQA Dataset                                                    TrOCR-B-P        0.59%
+
+        ICapt, VQA            70%           224        62.5%                            DETR-R-101                                        95.37%
+        ICapt, VQA, OD      17.5%           581        65.0%       OD                     YOLOv8-S        3.02%
+                                                                                         DETR-R-50        1.61%
+        ICapt, DocVQA        8.3%           576        22.0%
+        VQA, IClass          2.3%           129        76.8%       VQA              ViLT-B32-VQA                                           100.00%
+        ICapt                0.5%           167        55.6%
+        VQA                  0.3%            65        92.3%                                          0          25     50    75      100
+        ICapt, OD            0.2%           435        50.0%                                                          Chosen (%)
+        VQA, OD              0.1%           334        85.7%
+
+                           OD Dataset                             Figure 1. Model selections done by Name-Only on the VQA
+        OD, VQA               99.2%        37.5        20.1%      dataset. DocVQA is Document Visual Question Answering,
+        OD                     0.7%        18.2        68.2%      IClass is Image Classification.
+        VQA                    0.1%        19.4         1.7%
+
+
+                                                                   System Orchestrator           Model Selector              Cost Budget Tracker
+same dataset (Appendix B), we found that ViT-GPT2 (accu-
+                                                                                                 Selected Model                GPU
+racy: 0.284, energy: 12.7) is neither the most energy-efficient                Execution                                      Energy
+                                                                                                                             Monitoring      Cost
+model nor the most accurate among the five candidates. The          Model        Task             Pareto Filter                           Forecast (J)
+                                                                    Output       Type           Cost Budget Filter
+model with the highest accuracy for the ICapt task is BLIP2-                                     Task Type Filter
+                                                                                                                               Cost
+                                                                                                                             Budget (J)
+6.7B (accuracy: 0.320, energy: 110.8), while the best trade-off                 User                                                        Cost
+                                                                   Response    Prompt                         Model                        Cap (J)
+between accuracy and cost is achieved by BLIP-Capt-B (ac-                                                    Database
+curacy: 0.315, energy: 12.5). Despite that, BLIP-Capt-B was
+never selected due to its low number of likes (i.e., 44).                                                 User
+   A similar issue is observed in the VQA dataset experiment.
+The LLM selected ViLT-B32-VQA (accuracy: 0.414, energy:           Figure 2. Overview of the cost-aware data-driven model
+6.5) for 100% of all VQA tasks. If the LLM instead selected       selection framework. Cost is measured as energy usage (J).
+BLIP-VQA-B (accuracy: 0.531, energy: 6.9), accuracy could
+have increased by 28.3%, adding only 6.2% in energy cost.
+   These results indicate that the number of likes and down-
+loads is not a reliable metric for model quality or efficiency.   the OD experiment, and in 95.37% of cases during the VQA ex-
+Therefore, qualitative descriptions should not drive model se-    periment (Figure 1), stating in the reasoning that this model
+lection; they should only provide context for understanding       has higher performance capabilities than DETR-R-50 (Ap-
+model use cases.                                                  pendix E). However, this information was not included in
+   Opaque model selection in the absence of popular-              the provided model description; therefore, this leads us to
+ity metrics. Removing the popularity data from the model          the assumption that the LLM relies mostly on LLM’s prior
+metadata did not solve these issues—the LLM still made            internal knowledge about the performance of these models.
+suboptimal choices. Without the popularity data, the LLM          Hence, relying on LLMs’ judgment calls is highly unreliable,
+exhibited a strong preference for certain models, driven by       as they do not reflect the model’s true capabilities and can
+its internal knowledge, which can be too general to reflect       exhibit biases due to the data they were trained on.
+models’ actual performance.                                          As shown in Figure 1, for ICapt tasks, BLIP-Capt-L (ac-
+   To investigate this further, we conducted an additional        curacy: 0.531, energy: 7.3) is consistently chosen. However,
+set of experiments using the same setup, but excluded the         our model profiling shows that BLIP-Capt-B (accuracy: 0.531,
+number of likes and downloads from the model descriptions.        energy: 6.9) is just as accurate but consumes less energy, yet
+For clarity, from this point onward, we call the default LLM-     it was never selected.
+based model selection “JARVIS”, and the variant without              These results suggest that LLMs possess a biased inter-
+popularity information as “Name-Only”. Full results of Name-      nal understanding of ML models, often failing to capture
+Only experiments are presented in Appendix D.                     their objective capabilities. Therefore, when model selection
+   On the OD task, Name-Only showed a strong preference           is driven by popularity or LLM’s internal knowledge, the
+towards DETR-R-101, selecting it in 99.82% of cases during        resulting performance is consistently suboptimal.
+EuroMLSys ’26, April 27–30, 2026, Edinburgh, Scotland Uk    Daria Smirnova, Hamid Nasiri, Marta Adamska, Zhengxin Yu, and Peter Garraghan
+
+
+3    Cost-aware Data-driven Model Selection                           Algorithm 1: Model Selector
+Based on the analysis findings surfaced in Section 2, we               Input: Model set M = {(𝑚, 𝜏 (𝑚), 𝐸 avg (𝑚), 𝐴𝑐𝑐 (𝑚))};
+propose that model selection in LLM-orchestrated systems               usable energy budget 𝐸 usable ; task type 𝜏; Δ𝑡 retry
+should rely on explicit quantitative performance and cost              Output: Selected model 𝑚 ∗
+metrics, such as accuracy and energy consumption. To test            1 repeat
+the hypothesis, we developed CAMO, a data-driven model               2     M𝜏 ← { 𝑚 ∈ M | 𝜏 (𝑚) = 𝜏 };
+selection method, and incorporated it into JARVIS. This al-          3     𝐸 usable ← Tracker.pull()
+lowed for a detailed evaluation of the effects of the proposed               Mbudget ← { 𝑚 ∈ M𝜏 | 𝐸 avg (𝑚) ≤ 𝐸 usable };
+model selection framework on the efficiency and perfor-              4     if |Mbudget | = 0 then
+mance of LLM-orchestrated systems.                                              // Wait Δ𝑡 retry seconds
+   Figure 2 shows the end-to-end pipeline, which consists
+                                                                     5          if Δ𝑡 retry > 0 then sleep(Δ𝑡 retry );
+of three main components: (i) the System Orchestrator, (ii)
+                                                                     6     end
+the Model Selector, and (iii) the Cost Budget Tracker. We use
+                                                                     7 until |M budget | > 0;
+JARVIS (HuggingGPT) as the off-the-shelf system orchestra-                                          ′                     ′
+                                                                     8 P ← { 𝑚 ∈ M budget |  𝑚 ∈ M budget : 𝐸 avg (𝑚 ) <
+tor and do not count it as part of our contribution. In our
+                                                                                             ′
+                                                                        𝐸 avg (𝑚) ∧ 𝐴𝑐𝑐 (𝑚 ) > 𝐴𝑐𝑐 (𝑚) };
+pipeline, JARVIS (a) performs task identification from the
+                                                                         ∗
+                                                                     9 𝑚 ← arg max𝑚∈ P 𝐴𝑐𝑐 (𝑚);
+user prompt (e.g., ICapt, VQA, OD, IGen), (b) executes the
+model(s) selected for that task, and (c) produces the final
+response to the user. Our contribution is the two remaining
+components: the cost budget tracker and the model selector,          4     Performance Evaluation
+which help ensure the selected models are high-performing            4.1   Experiment Setup
+and cost-efficient.                                                  We evaluate our proposed cost-aware model selection frame-
+   Designed for cost-aware orchestration, CAMO constrains            work by evaluating its effectiveness in comparison to existing
+model selection using a user-defined energy (cost) cap 𝐶 in          prominent model selection methods.
+Joules per time slot. Since we define cost as the GPU energy            Hardware. All experiments ran on Ubuntu 20.04.6 LTS
+per request, we implement an energy monitor to continu-              using a single NVIDIA RTX 6000 Ada GPU (50 GB VRAM),
+ously measure GPU energy usage and use an exponentially              with NVIDIA driver 535.247.01 (CUDA 12.2), on an Intel
+weighted moving average (EWMA) to estimate the remain-               Xeon Gold 5418Y host.
+ing energy budget for the current time slot.                            Software. We perform the evaluation within the JARVIS
+                                                                     framework. The model selector and the cost budget tracker
+                                                                     are implemented in Python. The cost budget tracker is a sep-
+                                                                     arate, parallel-running process, while the model selector that
+  Cost budget tracker. The cost budget tracker runs in               communicates with the tracker makes per-request model
+the background and computes the usable energy budget                 choices. Inference is executed by the framework’s built-in
+for the current time slot using GPU energy measurements              execution engine.
+(Appendix C). Given time slot duration 𝑆, user-defined cap              Model Selection Methods. We compare three model
+𝐶 (J), polling interval Δ𝑡, and EWMA weight 𝛼 ∈ (0, 1),              selection policies within the identical JARVIS pipeline:
+the tracker forecasts the energy that will be consumed in                • JARVIS: The framework’s default method that priori-
+the current time slot and calculates the remaining per-slot                 tizes models with the highest number of likes.
+energy available for additional work, such as inference.                 • Name-Only: The knowledge-based method that makes
+                                                                            decisions based on textual model descriptions.
+                                                                         • CAMO: Our proposed method with four user-defined
+                                                                            cost targets (100 J, 150 J, 400 J, and 600 J). System names
+   Model selector. The Model Selector first filters the model               use a suffix to denote the cost cap (e.g., CAMO-100 =
+set M by task type 𝜏 (Algorithm 1). Then, using the usable en-              cost cap of 100 J).
+ergy budget 𝐸 usable , retrieved from the tracker, it finds only        Models. We use the 26 models described in Section 2 anal-
+the models that fit within this energy budget (𝐸 avg (𝑚) ≤           ysis (Appendix B). The default built-in execution engine of
+𝐸 usable ). The Selector then performs Pareto-Efficient filter-      JARVIS loads and unloads a model for every request; there-
+ing to obtain a subset of models on the Pareto Frontier of           fore, we changed this logic to keep models in memory for
+(𝐴𝑐𝑐, 𝐸 avg ). From this subset, it selects the model with the       the whole experiment to reflect real-world system dynamics.
+highest accuracy on the given task. This process balances            JARVIS and Name-Only use GPT-4o-mini as the model or-
+accuracy and energy consumption while adhering to the                chestrator, chosen for its high performance and affordable
+user-defined cap.                                                    cost.
+Cost-Aware Model Orchestration for LLM-based Systems                                                                                                EuroMLSys ’26, April 27–30, 2026, Edinburgh, Scotland Uk
+
+
+                                                                                                           Table 3. Systems comparison by task, aggregated over re-
+
+
+
+
+Accuracy per Joule (%/J)
+                                                          10.639.90 9.29 9.94                              quests from four datasets. Sorted by Acc/J.
+                           10                                                      7.40 7.40
+                                                                                               6.25 6.25
+                           5    2.51
+                                       1.46 1.63 1.50                                                                              Task             System                 Acc (%)                       Energy (J)         Acc/J (%/J)
+                           0                                                                                                                        CAMO-100                 31.50                               12.54               2.51
+                                       ICapt                       OD                   VQA                                                         Jarvis                   28.60                               17.58               1.63
+                                                                                                                                   ICapt
+                                                                                                                                                    Name-Only                28.67                               19.07               1.50
+                                CAMO-100                CAMO-150          JARVIS          Name-Only
+                                                                                                                                                    CAMO-150                 31.55                               21.68               1.46
+                                                                                                                                                    CAMO-100                 70.03                                6.59              10.63
+Figure 3. Accuracy per Joule, calculated on weighted re-                                                                                            Name-Only                71.11                                7.15               9.94
+                                                                                                                                   OD
+sults (ICapt, VQA and OD task types). Our proposed method                                                                                           CAMO-150                 71.26                                7.20               9.90
+CAMO (with two cost caps of 100 J and 150 J) and two base-                                                                                          Jarvis                   65.00                                7.00               9.29
+lines. Error bars represent 95% CI.                                                                                                                 CAMO-150                 52.54                                7.10               7.40
+                                                                                                                                                    CAMO-100                 52.50                                7.09               7.40
+                                                                                                                                   VQA
+                                                                                                                                                    Jarvis                   40.62                                6.50               6.25
+   Datasets. We evaluate all three policies using 100-prompt                                                                                        Name-Only                40.62                                6.50               6.25
+subsets from the datasets specified in Section 2. For each pol-                                                                                     CAMO-400                 34.20                             193.33                0.18
+icy and dataset, we execute one end-to-end run per prompt                                                                                           Jarvis                   34.20                             193.33                0.18
+and report aggregate statistics across prompts. Note that                                                                          IGen
+                                                                                                                                                    Name-Only                34.19                             193.40                0.18
+each prompt may result in multiple tasks and, therefore,                                                                                            CAMO-600                 35.10                             431.64                0.08
+multiple model executions.
+   Evaluation metrics. ROUGE-L score is used to assess the
+                                                                                                                                                       CAMO-100                                                          CAMO-150
+
+
+
+
+                                                                                                           Model selection (%)                                                    Model selection (%)
+quality of models’ performance on VQA and ICapt tasks. To                                                                              Acc. 31.5%      Acc. 52.6%   Acc. 67.8%                                Acc. 31.5% Acc. 52.6% Acc. 70.6%
+                                                                                                                                         12.5 J           7.1 J        4.9 J                                    20.2 J      7.1 J      7.2 J
+evaluate the performance of OD models, we use the standard                                                                       100                                                                    100
+mAP@0.5 metric. To report the response quality of IGen
+models, we use CLIP (openai/clip-vit-base-patch32). For en-                                                                       0                                                                      0
+                                                                                                                                       ICapt             VQA            OD                                     ICapt        VQA           OD
+ergy usage, we use the standard unit of Joules (J). We also
+                                                                                                                                                                           Models (CAMO)
+report Accuracy per Joule (Acc/J) as an energy-efficiency                                                                                      Blip-Capt-B              DETR-R-101       Blip2-6.7B                               DETR-R-50
+                                                                                                                                               Blip-VQA-B               YOLOv8-S
+metric that captures the accuracy achieved per unit of en-
+ergy consumed which allows for a fair comparison of model                                                                                               JARVIS                                                           Name-Only
+
+
+
+
+                                                                                                           Model selection (%)                                                    Model selection (%)
+selections across different policies [13, 23].                                                                                                          Acc. 40.6% Acc. 65.0%                                 Acc. 28.7% Acc. 40.6% Acc. 70.8%
+                                                                                                                                             Acc. 28.7%    6.5 J      7.0 J                                     20.1 J      6.5 J      7.1 J
+                                                                                                                                 100           20.3 J                                                   100
+4.2                        Experiment Results and Analysis
+                                                                                                                                  0                                                                      0
+Relying on qualitative descriptions in model selection                                                                                         ICapt         VQA           OD                                 ICapt        VQA          OD
+degrades system accuracy and cost efficiency. Table 3                                                                                                                       Models (JARVIS)
+                                                                                                                                             Blip-Capt-L              Blip2-6.7B        ViLT-B32-VQA                              DETR-R-101
+shows that model selection based on quantitative data im-                                                                                    Blip2-2.7B               ViT-GPT2          DETR-R-50                                 YOLOv8-S
+proves accuracy across all four tasks (absolute gains from
+0.90% to 11.92%). The accuracy of our proposed method is                                                   Figure 4. Model selection performance on the VQA dataset.
+higher than the baselines on ICapt and VQA tasks. Moreover,
+for the ICapt, VQA, and OD tasks, it achieves better accuracy-
+energy trade-offs (Figure 3). CAMO-100 demonstrates the                                                    of all model selections, there existed at least one other model
+largest efficiency gains, improving Accuracy-per-Joule by                                                  that was better in both accuracy and energy consumption.
+54%, 14.4%, and 18.4% over JARVIS on ICapt, OD, and VQA,                                                   Our model selection approach avoids making such choices,
+respectively. It also outperforms Name-Only system on this                                                 ensuring a more efficient use of available resources.
+metric by 67% on ICapt, 6.9% on OD, and 18.4% on VQA. The                                                     CAMO operates at a fraction of the overhead, com-
+accuracy improvement in IGen can be attributed to a more                                                   pared to the LLM-based model selectors. CAMO intro-
+relaxed energy level of 600 J, allowing for larger models.                                                 duces a mean latency of 7.2 ms per request and consumes
+   Data-driven model selection enables Pareto-efficient                                                    on average 21.9 mJ on the CPU per decision (from 10,000
+selections, leading to a better balance between perfor-                                                    requests). The NVML-based energy tracker contributes on
+mance and cost. Our method selects 100% of models on                                                       average 1 mJ of CPU energy per selection and, due to con-
+the Pareto frontier of (accuracy, energy). In contrast, JARVIS                                             stant polling of GPU readings (NVML queries) at 100 ms
+and Name-Only systems selected Pareto-efficient models in                                                  intervals, adds 0.316 W overhead to GPU power consump-
+72.3% and 72.7% of cases, respectively. Hence, in at least 28%                                             tion (about 18.96 J per minute). For the LLM-based selectors
+EuroMLSys ’26, April 27–30, 2026, Edinburgh, Scotland Uk                                          Daria Smirnova, Hamid Nasiri, Marta Adamska, Zhengxin Yu, and Peter Garraghan
+
+
+                                   CAMO-100                 ICapt         CAMO-150                         5    Related Work
+
+
+
+Energy per slot (J)
+                                                                                                           Inefficient use of LLMs and the costs they incur have been
+                      400                                    400
+                                                                                                           extensively studied across many domains. For example, mod-
+                      200                                    200                                           ern LLM-serving systems can switch between model variants
+                                                                                                           based on query complexity, utilizing larger LLMs only when
+                        0                                      0
+                            100   200         300     400           0   100         200         300        necessary, minimizing costs [3, 5, 14]. Beyond model selec-
+                                                                                                           tion, specialized LLM-serving scheduling techniques have
+                                   CAMO-100                 VQA           CAMO-150                         been proposed to ensure system efficiency [6, 7, 10]. However,
+
+
+
+Energy per slot (J)
+                                                                                                           these approaches focus on LLM serving, not orchestration
+                      400                                    400
+                                                                                                           policies that select among many tools and heterogeneous
+                      200                                    200                                           ML models using external signals.
+                                                                                                              As for cost-aware operation, prior work has explored
+                        0                                      0
+                             0     200          400                 0   100     200       300              energy- and cost-aware scheduling in large-scale systems.
+                                                                                                           For example, data centers commonly schedule workloads
+                                   CAMO-100                  OD           CAMO-150                         under energy constraints [9], while energy-aware schedul-
+
+
+
+Energy per slot (J)
+                                                                                                           ing is commonly used in model-serving systems [15, 16].
+                      200                                    200
+                                                                                                           Within LLM pipelines, cost-aware tool selection has also
+                      100                                    100                                           been previously explored [22], and related resource-aware
+                                                                                                           adaptation appears in IoT and other constrained settings
+                        0                                      0
+                             0     200          400                 0         200           400            [1, 17]. Yet, none of those systems use real-time energy data
+                                                                                                           with quantitative model performance metrics when selecting
+                    energy usage.IGen
+                 CAMO-400
+Figure 5. Per-slot                            CAMO-600
+                                  The dotted red  line indicates                                           among heterogeneous models in LLM-orchestrated systems.
+
+
+
+Energy per slot (J)
+the cost cap; blue bars — realized energy usage. Includes GPU                                              The proposed method closes this gap by making cost-aware
+base500
+     draw of 40-50 J/s. The x-axis500denotes time slots.                                                   data-driven selections in the orchestration layer.
+                      250                                    250
+
+                        0                                      0
+                             0          200           400           0   250         500     750
+(based on 10,000 selections using JARVIS), the selection step
+uses on average 2,081 tokens per request (input: 1,977, out-                                               6    Limitations and Future Work
+put: 104) and incurs a mean selection time of 4.51 s. For each                                             Our results show clear advantages of cost-aware data-driven
+decision, JARVIS provides in-context examples and a list of                                                selection policies over black-box, LLM-based decision-making,
+candidate models, resulting in a large number of tokens and,                                               as they achieve better cost-performance trade-offs while sig-
+consequently, high latency, leading to impaired quality of                                                 nificantly reducing overhead.
+service (QoS).                                                                                                We evaluated four vision tasks on a single hardware setup
+   Overall, CAMO achieves 6.4 × 102 lower latency (4.51 s                                                  and define cost as GPU energy per request. While hetero-
+vs. 7.2 ms) and negligible energy overhead, in comparison to                                               geneous hardware will not affect the accuracy of the given
+the LLM-based methods.                                                                                     model, it will however alter its energy use, and thus extend-
+   The proposed method adheres closely to user-defined                                                     ing this to broader deployment settings and cost definitions
+cost caps, especially at caps ≥ 150 J (Figure 5). Some over-                                               (e.g., memory usage) is an important next step. Moreover,
+shoots occur at the 100 J cap because the target is close to                                               our current implementation uses a fixed set of models with
+baseline energy variability, reducing the prediction stability.                                            offline profiling. In future work, we will move to online per-
+   In the absence of popularity signals, an LLM-based                                                      model profiling so cost and performance data stay up to date
+model selector outperforms a popularity-driven base-                                                       as models, hardware and workloads change. We will also
+line on OD tasks. While on the VQA task the two baselines                                                  extend our method to learn from past data to continuously
+perform comparably, the OD data indicate a clear advan-                                                    update its estimates and penalize under-performing mod-
+tage for Name-Only (Figure 3). Compared with JARVIS, it                                                    els. Moreover, current implementation of CAMO relies on
+achieves 6.11% higher accuracy with only 0.15 J higher en-                                                 metrics of accuracy and energy that are not conditioned on
+ergy cost (Table 3) and higher Accuracy-per-Joule (+0.65%/J).                                              input size or prompt difficulty. In future work, we will strat-
+The differences are insignificant across the other three tasks.                                            ify these metrics to estimate cost and performance profiles
+This confirms that popularity metadata in model descriptions                                               conditioned on request characteristics (e.g., image resolution,
+can degrade system performance.                                                                            prompt length).
+   CAMO replaces LLM-driven selection with a local,                                                           Finally, we plan to support more comprehensive user-
+data-driven policy that boosts accuracy, cuts costs, and                                                   defined QoS constraints, such as minimum accuracy or max-
+avoids both token usage and high latency.                                                                  imum latency, in addition to the cost budget.
+Cost-Aware Model Orchestration for LLM-based Systems                                           EuroMLSys ’26, April 27–30, 2026, Edinburgh, Scotland Uk
+
+
+7    Conclusion                                                                 [10] Qunyou Liu, Darong Huang, Marina Zapater, and David Atienza.
+                                                                                     2025. GreenLLM: SLO-Aware Dynamic Frequency Scaling for Energy-
+In this work, we have analyzed LLM-based model selec-                                Efficient LLM Serving. arXiv:2508.16449 [cs.PF] https://arxiv.org/abs/
+tion methods and their limitations. Our results show that                            2508.16449
+these methods often invoke more models than necessary,                          [11] Shilong Liu, Hao Cheng, Haotian Liu, Hao Zhang, Feng Li, Tianhe Ren,
+misclassify tasks, and make suboptimal model choices. To                             Xueyan Zou, Jianwei Yang, Hang Su, Jun Zhu, Lei Zhang, Jianfeng
+address these shortcomings, we propose a cost-aware data-                            Gao, and Chunyuan Li. 2023. LLaVA-Plus: Learning to Use Tools
+                                                                                     for Creating Multimodal Agents. arXiv:2311.05437 [cs.CV] https:
+driven model selection method, CAMO, that considers real-
+                                                                                     //arxiv.org/abs/2311.05437
+time energy levels and accuracy metrics and uses Pareto                         [12] Xiangyan Liu, Rongxue Li, Wei Ji, and Tao Lin. 2024. Towards Robust
+optimization to enable explicit performance-cost trade-offs.                         Multi-Modal Reasoning via Model Selection. arXiv:2310.08446 [cs.LG]
+Our method achieves significant accuracy improvements on                             https://arxiv.org/abs/2310.08446
+four vision tasks (with absolute gains ranging from 0.90% to                    [13] Vanessa Mehlin, Sigurd Schacht, and Carsten Lanquillon. 2023.
+                                                                                     Towards energy-efficient Deep Learning: An overview of
+11.92%) and up to 54% in Accuracy-per-Joule on three tasks,
+                                                                                     energy-efficient approaches along the Deep Learning Lifecycle.
+while operating at 7.2 ms latency per request (vs 4.51 s for                         arXiv:2303.01980 [cs.LG] https://arxiv.org/abs/2303.01980
+LLM-based methods). These results show that cost-aware                          [14] Isaac Ong, Amjad Almahairi, Vincent Wu, Wei-Lin Chiang, Tian-
+data-driven model selection improves both accuracy and                               hao Wu, Joseph E. Gonzalez, M Waleed Kadous, and Ion Stoica.
+cost-efficiency while reducing overhead, making it a promis-                         2025. RouteLLM: Learning to Route LLMs with Preference Data.
+                                                                                     arXiv:2406.18665 [cs.LG] https://arxiv.org/abs/2406.18665
+ing direction for sustainable and efficient system operation.                   [15] Haoran Qiu, Weichao Mao, Archit Patke, Shengkun Cui, Saurabh
+                                                                                     Jha, Chen Wang, Hubertus Franke, Zbigniew T. Kalbarczyk, Tamer
+                                                                                     Başar, and Ravishankar K. Iyer. 2024. Power-aware deep learning
+8    Acknowledgments                                                                 model serving with µ-serve. In Proceedings of the 2024 USENIX Annual
+This work was supported by the Engineering and Physical                              Technical Conference (USENIX ATC 2024) (Santa Clara, CA, USA). Santa
+Sciences Research Council (Fellowship number EP/V007092/1).                          Clara, USA, Article 5, 19 pages.
+                                                                                [16] Francisco Romero, Qian Li, Neeraja J. Yadwadkar, and Christos
+                                                                                     Kozyrakis. 2021. INFaaS: Automated Model-less Inference Serving. In
+References                                                                           Proceedings of the 2021 USENIX Annual Technical Conference (USENIX
+                                                                                     ATC 2021). 397–411.
+ [1] Marcello Bullo, Seifallah Jardak, Pietro Carnelli, and Deniz               [17] Adnan Sabovic, Jaron Fontaine, Eli De Poorter, and Jeroen Famaey.
+     Gündüz. 2024.          Energy-Aware Dynamic Neural Inference.                   2025. Energy-aware tinyML model selection on zero energy devices.
+     arXiv:2411.02471 [cs.LG] https://arxiv.org/abs/2411.02471                       Internet of Things 30 (2025), 101488. doi:10.1016/j.iot.2025.101488
+ [2] Alex De Vries. 2023. The growing energy footprint of artificial intelli-   [18] Timo Schick, Jane Dwivedi-Yu, Roberto Dessì, Roberta Raileanu, Maria
+     gence. Joule 7, 10 (2023), 2191–2194. doi:10.1016/j.joule.2023.09.004           Lomeli, Luke Zettlemoyer, Nicola Cancedda, and Thomas Scialom.
+ [3] Dujian Ding, Ankur Mallick, Chi Wang, Robert Sim, Subhabrata                    2023. Toolformer: Language Models Can Teach Themselves to Use
+     Mukherjee, Victor Ruhle, Laks V. S. Lakshmanan, and Ahmed Hassan                Tools. arXiv:2302.04761 [cs.CL] https://arxiv.org/abs/2302.04761
+     Awadallah. 2024. Hybrid LLM: Cost-Efficient and Quality-Aware Query        [19] Yongliang Shen, Kaitao Song, Xu Tan, Dongsheng Li, Weiming Lu, and
+     Routing. arXiv:2404.14618 [cs.LG] https://arxiv.org/abs/2404.14618              Yueting Zhuang. 2023. HuggingGPT: Solving AI Tasks with ChatGPT
+ [4] Shibo Hao, Tianyang Liu, Zhen Wang, and Zhiting Hu. 2024.                       and its Friends in Hugging Face. arXiv:2303.17580 [cs.CL] https:
+     ToolkenGPT: Augmenting Frozen Language Models with Massive                      //arxiv.org/abs/2303.17580
+     Tools via Tool Embeddings. arXiv:2305.11554 [cs.CL] https://arxiv.         [20] Dídac Surís, Sachit Menon, and Carl Vondrick. 2023. ViperGPT:
+     org/abs/2305.11554
+                                                                                     Visual Inference via Python Execution for Reasoning.
+ [5] Surya Narayanan Hari and Matt Thomson. 2023. Tryage: Real-                      arXiv:2303.08128 [cs.CV] https://arxiv.org/abs/2303.08128
+     time, intelligent Routing of User Prompts to Large Language Models.        [21] Chenfei Wu, Shengming Yin, Weizhen Qi, Xiaodong Wang, Zecheng
+     arXiv:2308.11601 [cs.LG] https://arxiv.org/abs/2308.11601                       Tang, and Nan Duan. 2023. Visual ChatGPT: Talking, Drawing and
+ [6] Youhe Jiang, Fangcheng Fu, Xiaozhe Yao, Guoliang He, Xupeng Miao,               Editing with Visual Foundation Models. arXiv:2303.04671 [cs.CV]
+     Ana Klimovic, Bin Cui, Binhang Yuan, and Eiko Yoneki. 2025. De-                 https://arxiv.org/abs/2303.04671
+     mystifying Cost-Efficiency in LLM Serving over Heterogeneous GPUs.         [22] Duo Wu, Jinghe Wang, Yuan Meng, Yanning Zhang, Le Sun, and Zhi
+     arXiv:2502.00722 [cs.DC] https://arxiv.org/abs/2502.00722                       Wang. 2025. CATP-LLM: Empowering Large Language Models for
+ [7] Youhe Jiang, Fangcheng Fu, Xiaozhe Yao, Taiyi Wang, Bin Cui,                    Cost-Aware Tool Planning. arXiv:2411.16313 [cs.AI] https://arxiv.org/
+     Ana Klimovic, and Eiko Yoneki. 2025.           ThunderServe: High-              abs/2411.16313
+     performance and Cost-efficient LLM Serving in Cloud Environments.          [23] Zeyu Yang and Wesley Armour. 2025. The Hidden Joules: Evaluat-
+     arXiv:2502.09334 [cs.DC] https://arxiv.org/abs/2502.09334                       ing the Energy Consumption of Vision Backbones for Progress To-
+ [8] Pritam Kadasi, Sriman Reddy Kondam, Srivathsa Vamsi Chaturvedula,               wards More Efficient Model Inference. In Forty-second International
+     Rudranshu Sen, Agnish Saha, Soumavo Sikdar, Sayani Sarkar, Suhani               Conference on Machine Learning. https://openreview.net/forum?id=
+     Mittal, Rohit Jindal, and Mayank Singh. 2025. Model Hubs and Be-                Va5jZARDcx
+     yond: Analyzing Model Popularity, Performance, and Documentation.
+     arXiv:2503.15222 [cs.CL] https://arxiv.org/abs/2503.15222
+ [9] Adam Lechowicz, Rohan Shenoy, Noman Bashir, Mohammad Hajies-
+     maili, Adam Wierman, and Christina Delimitrou. 2025. Carbon- and
+     Precedence-Aware Scheduling for Data Processing Clusters. In Proceed-
+     ings of the ACM SIGCOMM 2025 Conference (São Francisco Convent,
+     Coimbra, Portugal). New York, USA, 1241–1244. doi:10.1145/3718958.
+     3750478
+EuroMLSys ’26, April 27–30, 2026, Edinburgh, Scotland Uk            Daria Smirnova, Hamid Nasiri, Marta Adamska, Zhengxin Yu, and Peter Garraghan
+
+
+A     Weighted performance of systems by
+      task (sorted by Acc/J)
+
+ Task      System         Accuracy (%)        Acc 95% CI (%)    Energy (J)   Energy 95% CI (J)     Acc/J (%/J)     Acc/J 95% CI
+           CAMO-100                31.50      [28.95, 34.05]         12.54   [11.94, 13.14]                2.51    [2.28, 2.75]
+           Jarvis                  28.60      [26.82, 30.38]         17.58   [15.15, 20.01]                1.63    [1.38, 1.87]
+ ICapt
+           Name-Only               28.67      [26.96, 30.38]         19.07   [17.18, 20.96]                1.50    [1.33, 1.68]
+           CAMO-150                31.55      [30.02, 33.07]         21.68   [18.22, 25.14]                1.46    [1.21, 1.70]
+
+           CAMO-150                52.54      [45.75, 59.32]          7.10   [7.00, 7.19]                  7.40    [6.44, 8.37]
+           CAMO-100                52.50      [45.69, 59.30]          7.09   [7.00, 7.19]                  7.40    [6.44, 8.36]
+ VQA
+           Jarvis                  40.62      [33.91, 47.33]          6.50   [6.46, 6.54]                  6.25    [5.22, 7.28]
+           Name-Only               40.62      [33.82, 47.42]          6.50   [6.46, 6.54]                  6.25    [5.20, 7.30]
+
+           CAMO-100                70.03      [69.37, 70.69]          6.59   [6.26, 6.92]                 10.63    [10.09, 11.17]
+           Name-Only               71.11      [70.67, 71.54]          7.15   [7.02, 7.29]                  9.94    [9.74, 10.14]
+ OD
+           CAMO-150                71.26      [70.84, 71.68]          7.20   [7.08, 7.32]                  9.90    [9.73, 10.07]
+           Jarvis                  65.00      [64.65, 65.35]          7.00   [6.91, 7.09]                  9.29    [9.15, 9.42]
+
+           CAMO-400                34.20      [33.47, 34.93]       193.33    [190.87, 195.79]              0.18    [0.17, 0.18]
+           Jarvis                  34.20      [33.47, 34.93]       193.33    [190.89, 195.77]              0.18    [0.17, 0.18]
+ IGen
+           Name-Only               34.19      [33.46, 34.92]       193.40    [190.96, 195.84]              0.18    [0.17, 0.18]
+           CAMO-600                35.10      [34.43, 35.77]       431.64    [429.50, 433.78]              0.08    [0.08, 0.08]
+
+
+
+B     Model Profiling for Forward Pass and
+      Full Inference Lifecycle
+E - Energy, P - Power, T - Time
+
+ Task      Model ID                                   Acc Metric   Acc       E_fwd    E_life     T_fwd    T_life     P_fwd        P_life     GFLOPs
+           nlpconnect/vit-gpt2-image-captioning       ROUGE-L      0.284     12.66    25.30      0.070    0.302      180.8571     83.7748    20.07
+           Salesforce/blip-image-captioning-base      ROUGE-L      0.315     12.54    27.00      0.090    0.351      139.3333     76.9231    64.38
+ ICapt     Salesforce/blip-image-captioning-large     ROUGE-L      0.286     17.23    53.50      0.100    0.600      172.3000     89.1667    202.77
+           Salesforce/blip2-opt-2.7b                  ROUGE-L      0.301     43.17    319.20     0.190    3.407      227.2105     93.6895    362.21
+           Salesforce/blip2-opt-6.7b                  ROUGE-L      0.320     110.84   701.20     0.410    7.472      270.3415     93.8437    506.37
+           dandelin/vilt-b32-finetuned-vqa            ROUGE-L      0.4062    6.50     9.00       0.0141   0.1525     460.9929     59.0164    13.79
+           Salesforce/blip-vqa-base                   ROUGE-L      0.5262    7.10     30.40      0.0319   0.4465     222.5705     68.0851    55.54
+           Salesforce/blip-vqa-capfilt-large          ROUGE-L      0.5262    7.40     30.50      0.0416   0.4436     177.8846     68.7556    55.54
+           microsoft/git-large-vqav2                  ROUGE-L      0.0561    9.50     35.30      0.0461   0.4309     206.0738     81.9216    394.86
+ VQA       ivelin/donut-refexp-combined-v1            ROUGE-L      0.0406    12.60    31.90      0.0774   0.3349     162.7907     95.2523    335.09
+           microsoft/git-base-textvqa                 ROUGE-L      0.0565    8.30     14.40      0.0343   0.2169     241.9825     66.3900    177.16
+           microsoft/git-base-vqav2                   ROUGE-L      0.0727    7.40     14.20      0.0325   0.2157     227.6923     65.8322    177.16
+           microsoft/git-large-textvqa                ROUGE-L      0.0527    8.30     34.20      0.0396   0.4519     209.5960     75.6805    394.86
+           tufa15nik/vilt-finetuned-vqasi             ROUGE-L      0.4062    6.60     7.50       0.0143   0.1415     461.5385     53.0035    13.79
+           facebook/detr-resnet-101                   mAP@0.5      0.713     7.20     15.60      0.0360   0.2021     220.1258     76.8453    107.53
+           facebook/detr-resnet-50                    mAP@0.5      0.650     7.00     14.00      0.0293   0.1582     280.9917     94.2998    60.18
+           hustvl/yolos-tiny                          mAP@0.5      0.5578    3.80     3.80       0.0123   0.0532     308.9431     71.4286    6.17
+ OD
+           hustvl/yolos-small                         mAP@0.5      0.6415    7.70     15.40      0.0500   0.1564     154.0000     98.4655    56.15
+           google/owlvit-base-patch32                 mAP@0.5      0.5478    7.10     21.60      0.0353   0.2852     201.1331     75.7363    58.69
+           ultralyticsplus/yolov8s                    mAP@0.5      0.6199    1.20     1.20       0.0115   0.0179     104.3478     67.0391    14.30
+           CompVis/stable-diffusion-v1-4              CLIP         0.338     186.72   495.59     0.670    2.5688     278.6866     192.9248   339.01
+           runwayml/stable-diffusion-v1-5             CLIP         0.342     193.33   510.51     0.680    2.5645     284.3088     199.0689   339.01
+           prompthero/openjourney                     CLIP         0.331     200.70   511.74     0.690    2.5648     290.8696     199.5236   339.01
+ IGen
+           hakurei/waifu-diffusion                    CLIP         0.273     193.53   504.37     0.670    2.6586     288.8507     189.7123   339.51
+           stabilityai/stable-diffusion-2-1           CLIP         0.351     431.64   928.08     1.470    3.7685     293.6327     246.2736   339.51
+           stabilityai/stable-diffusion-2             CLIP         0.348     439.27   938.69     1.490    3.8068     294.8121     246.5820   339.51
+Cost-Aware Model Orchestration for LLM-based Systems                            EuroMLSys ’26, April 27–30, 2026, Edinburgh, Scotland Uk
+
+
+C        Cost Budget Tracker                                       Table 5. Percentage of model selections per task category
+                                                                   using Name-Only model selection method.
+
+  Algorithm 2: Cost Budget Tracker
+                                                                    Task Type                      Model                       Chosen
+   Input: Slot duration 𝑆, energy level 𝐶, polling
+              interval Δ𝑡, EWMA weight 𝛼                                                      VQA Dataset
+   Output: 𝐸 usable                                                DocVQA                     LayoutLM-DQA                        100%
+ 1 𝐸 used ← 0;
+                                                                                              BEiT-B16                          78.85%
+ 2 𝑃 EWMA ← 0;                                                     IClass
+                                                                                              DETR-R-50                         21.15%
+ 3 for 𝑘 ← 1 to ⌊𝑆/Δ𝑡⌋ do                                                                     BLIP-Capt-L                       96.66%
+ 4      𝐸𝑘 ← energy(Δ𝑡);                                           ICapt                      BLIP2-6.7B                         2.75%
+ 5      𝑃𝑘 ← 𝐸𝑘 /Δ𝑡;        // instantaneous power (W)                                        TrOCR-B-P                          0.59%
+ 6      𝑃 EWMA ← 𝛼𝑃𝑘 + (1 − 𝛼)𝑃 EWMA ;                                                        DETR-R-101                        95.37%
+                                                                   OD                         YOLOv8-S                           3.02%
+ 7      𝐸 used ← 𝐸 used + 𝐸𝑘 ;                                                                DETR-R-50                          1.61%
+ 8      𝑡 rem ← 𝑆 − 𝑘Δ𝑡;                                           VQA                        ViLT-B32-VQA                        100%
+           pred
+ 9      𝐸 rem ← 𝑃EWMA × 𝑡 rem ;
+           pred             pred                                                              OD Dataset
+10      𝐸 tot ← 𝐸 used + 𝐸 rem ;
+                                 pred                                                        DETR-R-101                        99.82%
+11      𝐸 usable ← max 0, 𝐶 − 𝐸 tot ;                              OD
+                                                                                              DETR-R-50                          0.18%
+12 end                                                             VQA                        BLIP-Capt-L                         100%
+
+                                                                                             ICapt Dataset
+                                                                                              BLIP-Capt-L                       96.79%
+                                                                   ICapt
+                                                                                              ViT-GPT2                           3.21%
+D        Model Selections
+                                                                                             IGen Dataset
+
+Table 4. Percentage of model selections per task category                                     SD-1.5                            99.62%
+                                                                   IGen                       OpenJourney                        0.36%
+using JARVIS default model selection method.                                                  SD-2.1                             0.02%
+
+
+                                             Number     Mentions   E       Reasoning of Name-Only - OD task
+ Task Type         Model           Chosen    of likes    likes
+                                                                   {"id": "facebook/detr-resnet-101", "reason": "The facebook/detr-
+                            VQA Dataset                            resnet-101 model is a robust end-to-end object detection
+DocVQA        LayoutLM-DQA           100%        174      98.07%   model that utilizes a ResNet-101 backbone, which generally
+IClass        ViT-B16                100%        169      83.19%   provides better performance and accuracy compared to its
+              ViT-GPT2             78.98%        219      53.70%
+                                                                   ResNet-50 counterpart. It is well-suited for detecting a wide
+              BLIP-Capt-L          13.89%         52      38.24%   variety of objects in images, making it ideal for the task of ob-
+ICapt         BLIP2-6.7B            4.49%         24          0%   ject detection. Additionally, it has a local inference endpoint,
+              BLIP2-2.7B            2.09%         25          0%   ensuring faster processing and stability."}
+              TrOCR-B-P             0.55%         56          0%
+OD            DETR-R-50              100%        129      96.05%   F       Reasoning of Name-Only - VQA task
+VQA           ViLT-B32-VQA           100%         86      99.00%   {"id": "dandelin/vilt-b32-finetuned-vqa", "reason": "The ’dan-
+                             OD Dataset                            delin/ vilt-b32-finetuned-vqa’ model is specifically fine-tuned
+                                                                   for visual question answering tasks, making it highly suitable
+OD            DETR-R-50              100%        129      99.98%
+                                                                   for identifying objects in images. It is based on the Vision-
+VQA           ViLT-B32-VQA           100%         86      99.86%
+                                                                   and-Language Transformer (ViLT) architecture, which effec-
+                            ICapt Dataset                          tively integrates visual and textual information. Additionally,
+ICapt         ViT-GPT2               100%        219      87.21%   it has a local inference endpoint, ensuring faster response
+                                                                   times and greater stability for processing the user’s request."}
+                            IGen Dataset
+IGen          SD-1.5                 100%       6367      99.83%
+

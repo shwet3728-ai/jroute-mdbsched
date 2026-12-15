@@ -1,0 +1,921 @@
+                                                 MCF: A Memory- and Communication-Aware
+                                                Co-Designed Framework for Long-Context LLM
+                                                                 Inference
+                                                      Huaizhi Zhang                                Jiacheng Zhu                                 Xuqi Zhu
+                                                     University of Essex                         University of Essex                        University of Essex
+                                                      United Kingdom                              United Kingdom                             United Kingdom
+                                                    hz24245@essex.ac.uk                         jz23222@essex.ac.uk                        xz18173@essex.ac.uk
+
+                                                        Junkyu Lee                          Klaus McDonald-Maier                              Xiaojun Zhai
+                                                      University of Essex                        University of Essex                        University of Essex
+
+
+
+
+arXiv:2610.34731v1 [cs.AR] 26 Oct 2026
+                                                        United Kingdom                            United Kingdom                             United Kingdom
+                                                       j.lee@essex.ac.uk                         kdm@essex.ac.uk                            xzhai@essex.ac.uk
+
+                                         Abstract                                                               prompts with tens of thousands of tokens. For such work-
+                                         This paper presents Memory- and Communication-Aware                    loads, the prefill stage becomes a dominant contributor to
+                                         Framework for Long-Context LLM Inference (MCF) that                    Time-To-First-Token (TTFT), because the system must pro-
+                                         optimizes long-context inference through communication-                cess the entire input context and materialize the correspond-
+                                         aware and stage-adaptive KV-cache layout transitions. At the           ing Key-Value (KV) cache before decoding can begin.
+                                         core of MCF is Memory-Aware Replication and Scheduling                    Many existing distributed inference systems rely on ten-
+                                         (MARS), a dynamic orchestration mechanism for chunked                  sor parallelism and pipeline parallelism. Tensor parallelism
+                                         prefill. MARS exploits early-stage memory headroom by se-              partitions model weights across devices, while pipeline par-
+                                         lectively replicating highly reused KV blocks, improving               allelism partitions model layers. These techniques are effec-
+                                         locality and hiding KV propagation latency behind atten-               tive for scaling model parameters and computation, but they
+                                         tion computation. As prefill progresses and memory pres-               do not directly address the sequence-dependent KV-cache
+                                         sure increases, MARS progressively drains redundant repli-             growth in long-context inference. During prefill, each new
+                                         cas and converges the KV cache into a sharded decode-                  query chunk must attend to all historical KV blocks. During
+                                         ready layout, avoiding expensive layout conversion at the              decode, every generated token must access the increased
+                                         prefill–decode boundary. For decoding, MCF adopts a query-             KV cache. As a result, long-context inference introduces dif-
+                                         centric execution model in which KV shards remain station-             ferent types of memory and communication bottleneck to
+                                         ary while lightweight query tensors are routed across work-            conventional model-parallel weight partitioning.
+                                         ers. This changes communication from KV-cache-dependent                   Context parallelism addresses this issue by partitioning
+                                         transfer to query-dependent transfer, reducing communi-                the sequence dimension and distributing KV cache across
+                                         cation growth with context length. MCF further integrates              workers. However, existing context-parallel designs [12, 13]
+                                         a hardware-software co-designed execution layer based on               often rely on static KV sharding and fixed communication
+                                         an FPGA compute-NIC datapath, enabling metadata-driven                 patterns, such as ring-style KV propagation. While such de-
+                                         KV routing and collective operations directly in the network           signs preserve a memory-efficient layout, they repeatedly
+                                         path. Experiments show that MCF improves TTFT, through-                move historical KV blocks during inference. As the num-
+                                         put, and scalability over state-of-the-art distributed inference       ber of chunks grows, this repeated communication becomes
+                                         systems, with larger benefits as context length and cluster            increasingly expensive under bandwidth-constrained dis-
+                                         size increase.                                                         tributed inference. It would also be inefficient in heteroge-
+                                                                                                                neous or dynamically changing communication environ-
+                                         Keywords: LLM Serving, Distributed Inference, KV-Cache                 ments, where link bandwidth, latency, or node availability
+                                         Management, In-Network Computing, Zero-copy Communi-                   can vary over time.
+                                         cation                                                                    Moreover, we observe that prefill is not a uniform exe-
+                                                                                                                cution phase. Early in prefill, the accumulated KV cache is
+                                                                                                                small and each worker has substantial memory headroom.
+                                         1   Introduction                                                       At the same time, early KV blocks have the highest future
+                                         Long-context inference is becoming a critical workload for             reuse because they will be attended by many subsequent
+                                         Large Language Models (LLMs). Applications such as re-                 chunks. Near the end of prefill, memory pressure increases
+                                         trieval augmented generation [9], code generation [14], doc-           and the system must recover a compact KV layout suitable
+                                         ument analysis [17], and agentic reasoning often require
+                                                                                                            1
+EuroSys ’27, April 2027, Rabat, Morocco                                                                                 Zhang et al.
+
+
+for decode. This temporal asymmetry suggests that a single            sequence parallelism, and context parallelism. Finally, we
+static KV-cache layout is suboptimal.                                 identify the key bottlenecks in existing long-context LLM
+    We thus propose MCF, a Memory-Communication-Aware                 inference systems, particularly those arising from static KV-
+Distributed Inference Framework for Long-Context LLMs                 cache layouts, and use these limitations to motivate our
+to response to this challenge. At the core of MCF is MARS,            work.
+a stage-aware KV-cache orchestrator that dynamically con-
+trols KV replication and convergence during chunked prefill.          2.1   Distributed LLM Inference
+MARS temporarily replicates high-reuse KV blocks when                 Large language model inference is commonly divided into
+memory headroom is available, reduces the frequency of re-            two stages: prefill and decode. Given an input prompt of
+mote KV accesses and the critical-path latency of KV trans-           length 𝑆, the prefill stage processes all prompt tokens and
+fers in later chunks, and progressively retires redundant             materializes KV cache for every transformer layer. The de-
+replicas as their reuse window expires. By the end of pre-            code stage then generates output tokens autoregressively,
+fill, MARS guarantees that all KV blocks converge to an               where each new query attends to the accumulated KV cache.
+owner-only sharded layout, enabling efficient KV-stationary              As context length increases, the KV cache becomes a major
+decode.                                                               memory and communication bottleneck. For a model with
+    MCF further introduces a distributed chunked-prefill ex-          𝐿 transformer layers, 𝐻𝑘𝑣 KV heads, head dimension 𝑑, and
+ecution model that pipelines local computation with KV                element size 𝑏, the KV-cache memory per token is
+propagation and missing-block fetching. Rather than treat-
+                                                                                           𝑀token = 2𝐿𝐻𝑘𝑣 𝑑𝑏                    (1)
+ing communication as a serialized phase after computation,
+MCF overlaps chunk execution with dynamic KV movement.                where the factor of two corresponds to keys and values.
+This improves TTFT for long-context inference.                        Therefore, the KV-cache footprint grows linearly with se-
+    To realize this dynamic execution efficiently, we design          quence length. Long-context inference further amplifies this
+a hardware-software co-designed unified execution frame-              issue because each prefill chunk must attend to all histori-
+work. The software runtime emits MARS metadata, includ-               cal KV blocks, while every decode step must access the full
+ing routing identifiers, operation codes, KV block identifiers,       accumulated KV cache. This makes long-context inference
+and destination sets. The hardware maps this metadata to an           fundamentally different from short-context inference: the
+FPGA compute-NIC datapath that performs KV propagation,               system is no longer dominated only by model weights and
+collective communication, and decode-state reduction in the           matrix multiplication, but also by the placement, movement,
+data plane. This design translates MARS’s dynamic schedul-            and reuse of KV-cache states.
+ing decisions into high-performance distributed inference.
+    This paper makes three key contributions:                         2.2   Tensor Parallelism
+                                                                      Tensor parallelism (TP) is a widely used method for scaling
+    • We propose MARS, a stage-aware KV-cache orchestra-              large transformer models across multiple accelerators. TP
+      tor that dynamically replicates, drains, and converges          partitions large matrix operations within each transformer
+      KV blocks across prefill stages, exploiting early mem-          layer across devices. For example, linear projections in at-
+      ory headroom while guaranteeing a sharded decode-               tention and feed-forward networks can be split along col-
+      ready layout.                                                   umn or row dimensions, and devices exchange partial results
+    • We design a distributed chunked-prefill execu-                  through collective communication such as all-reduce or all-
+      tion model that pipelines local computation with KV             gather. This approach is effective for distributing model pa-
+      propagation and remote KV-cache fetching, improving             rameters and compute within a layer, and has been adopted
+      compute-communication overlap and reducing TTFT                 in systems such as Megatron-LM [24].
+      for long-context inference.
+    • We design a hardware-software co-designed uni-                  2.3 Pipeline Parallelism
+      fied execution framework that bridges MARS and
+                                                                      Pipeline parallelism (PP) partitions a transformer model
+      hardware execution. By integrating a metadata-driven
+                                                                      along the layer dimension. Each device stores and executes
+      FPGA compute-NIC datapath, the framework realizes
+                                                                      a subset of layers, and microbatches are pipelined across
+      dynamic KV routing and collective operations in hard-
+                                                                      stages. PP is effective for distributing model weights across
+      ware, enabling high-performance distributed infer-
+                                                                      devices and increasing throughput for batched workloads.
+      ence.
+                                                                      It has been combined with tensor and data parallelism in
+                                                                      large-scale systems such as Megatron-LM [19].
+2    Background and Motivation
+In this section, we first discuss distributed LLM inference           2.4   Sequence Parallelism
+from the perspective of KV-cache memory requirements. We              Sequence parallelism (SP) partitions tensors along the se-
+then briefly review tensor parallelism, pipeline parallelism,         quence dimension. Instead of replicating the entire sequence
+                                                                  2
+MCF: A Memory- and Communication-Aware Co-Designed Framework for Long-Context LLM Inference        EuroSys ’27, April 2027, Rabat, Morocco
+
+
+on every device, SP distributes sequence tokens or activa-             Ulysses improves scalability for long-sequence training by
+tions across workers. This can reduce activation memory                carefully designing communication and layout transforma-
+and expose additional parallelism for long-sequence trans-             tions.
+former computation. Megatron-style sequence parallelism                   However, Ulysses-style all-to-all communication still re-
+has been used to reduce activation memory overhead in large            lies on relatively structured collective operations. For long-
+transformer training [7]. More recent long-context systems             context inference, especially chunked prefill followed by
+further explore SP as a way to scale sequence length beyond            decode, the optimal communication pattern can change over
+the memory capacity of a single accelerator.                           time. Early in prefill, memory pressure is low and historical
+                                                                       KV blocks have high future reuse. Later in prefill, mem-
+2.5   Context Parallelism                                              ory pressure increases and the system must converge to
+Context parallelism (CP) can be viewed as a sequence-                  a compact sharded KV layout for decode. A fixed commu-
+parallel strategy specialized for long-context attention and           nication/layout strategy cannot fully exploit this temporal
+KV-cache management. In CP, the input context and KV                   structure.
+cache are partitioned across devices. Each worker owns
+a subset of the sequence and participates in distributed               2.6   Limitations of Static KV Layouts
+attention computation. This layout is attractive because it            The above approaches demonstrate that distributing the se-
+reduces per-device KV-cache memory from 𝑂 (𝑆) to approxi-              quence dimension is necessary for long-context inference.
+mately 𝑂 (𝑆/𝑁 ) for 𝑁 workers. Existing context parallelism            However, most existing designs rely on relatively static ex-
+methods mainly differ in how they communicate attention                ecution layouts. Ring Attention keeps an owner-only KV
+states across devices. Two representative approaches are               layout and repeatedly propagates KV blocks. Ulysses-style
+Ring Attention[13] and DeepSpeed-Ulysses[6].                           systems rely on structured all-to-all layout transformations.
+                                                                       These approaches are effective for regular distributed atten-
+    Ring Attention. Ring Attention partitions the sequence             tion computation, but they do not explicitly optimize the
+into blocks and arranges workers in a logical ring. During at-         temporal reuse pattern of chunked prefill.
+tention computation, each worker computes partial attention               The key observation behind MCF is that prefill is not a uni-
+using local KV blocks while KV blocks are circulated around            form phase. At the beginning of prefill, only a small number
+the ring. This blockwise design enables overlap between KV             of KV blocks have been generated, so each worker has mem-
+communication and attention computation, and allows long               ory headroom. At the same time, early KV blocks have the
+sequences to be processed across multiple devices [13]. Ring           highest future reuse because they will be attended by many
+Attention is memory efficient because each KV block can                subsequent chunks. Near the end of prefill, memory pres-
+remain owned by one worker. However, during chunked pre-               sure becomes high, and the system must recover a balanced
+fill, historical KV blocks may be repeatedly streamed across           sharded KV layout for decode.
+workers for later chunks. As the length of input sequence                 This temporal asymmetry suggests that neither pure
+increases, the total KV movement can grow rapidly.                     sharding nor full replication is optimal. Pure sharding
+    If the prompt is divided into 𝐶 chunks and each chunk at-          minimizes memory usage but can repeatedly fetch or stream
+tends to all previous chunks, a ring-style design may commu-           historical KV blocks. Full replication reduces remote KV
+nicate prefix KV blocks repeatedly. The cumulative number              access but is not memory scalable and leaves an inefficient
+of prefix-block accesses grows as                                      layout for decode. The desired design should temporarily
+                  𝐶                                                    use available memory to replicate high-reuse KV blocks
+                 ∑︁          𝐶 (𝐶 + 1)
+                        𝑐=             = 𝑂 (𝐶 2 )            (2)       during early prefill, then progressively retire redundant
+                  𝑐=1
+                                 2                                     replicas and converge to a sharded layout before decode.
+  This repeated static communication can substantially in-             2.7   Motivation for MCF
+crease TTFT during long-context prefill, particularly under
+bandwidth-constrained interconnects, when KV-transfer la-              MCF is motivated by the need for a dynamic, stage-aware ex-
+tency cannot be fully hidden behind block-level attention              ecution layout for long-context inference. Instead of treating
+computation.                                                           KV placement as a fixed policy, MCF treats it as a runtime
+                                                                       scheduling problem. Its core mechanism, MARS, divides pre-
+   DeepSpeed-Ulysses. DeepSpeed-Ulysses is another long-               fill into multiple stages and dynamically orchestrates KV-
+sequence parallelism approach that partitions the sequence             cache replication, draining, and convergence according to
+dimension and uses collective communication to redistribute            memory headroom and expected future reuse.
+tensors for attention computation [6]. Ulysses uses all-to-                During early prefill, MARS(Section 4) creates temporary
+all communication to transform distributed tensor layouts              replicas for high-reuse KV blocks to reduce repeated remote
+so that attention heads or sequence partitions can be pro-             KV access. During middle prefill, MARS adjusts replica fac-
+cessed efficiently. Compared with naive sequence parallelism,          tors as memory pressure increases. By the end of prefill,
+                                                                   3
+EuroSys ’27, April 2027, Rabat, Morocco                                                                                                                                                                            Zhang et al.
+
+
+MARS guarantees that each KV block converges to its owner-                                                                                                     according to the final sharding policy. The owner copy is
+only shard, producing the same decode-ready layout as con-                                                                                                     never removed. In addition, MARS may create temporary
+ventional context-parallel inference.                                                                                                                          replicas during prefill to reduce later remote KV accesses.
+   MCF further combines this dynamic software policy with                                                                                                      These replicas are most beneficial for early KV blocks be-
+a hardware-software co-designed execution substrate. Run-                                                                                                      cause they have the largest future reuse window.
+time scheduling decisions are encoded as compact metadata                                                                                                         As prefill progresses, accumulated KV-cache memory in-
+describing routing, operation, and tensor layout information.                                                                                                  creases and the benefit of replicating newly generated blocks
+The FPGA compute-NIC datapath then uses this metadata                                                                                                          decreases. MARS therefore gradually reduces replica factors
+to perform KV dissemination, collective communication and                                                                                                      and marks redundant replicas for draining. Draining replicas
+decode-state reduction.                                                                                                                                        may still serve in-flight computation, but they are excluded
+                                                                                                                                                               from future scheduling decisions and are removed once no
+3                   MCF Architecture Overview                                                                                                                  longer needed. This process avoids bulk layout conversion:
+MCF is a distributed long-context LLM inference frame-                                                                                                         because the owner copy always remains valid, convergence
+work that coordinates KV-cache placement, communica-                                                                                                           only requires retiring temporary replicas rather than migrat-
+tion, and hardware execution across prefill and decode. Its                                                                                                    ing KV data.
+central design principle is that the preferred KV layout is                                                                                                       At the end of prefill, all temporary replicas are removed
+stage-dependent. During chunked prefill, early KV blocks                                                                                                       and each KV block remains only on its owner node. This
+are reused by many later chunks, while late KV blocks have                                                                                                     owner-only layout is decode-ready. During decode, MCF
+limited remaining reuse. MCF therefore allows temporary                                                                                                        keeps KV shards stationary and routes only the current query
+replication of high-reuse KV blocks when memory headroom                                                                                                       or compact partial attention states across nodes. Each node
+is available. Before decode begins, these temporary replicas                                                                                                   computes attention over its local KV shard, and the partial
+are progressively drained, leaving a balanced owner-only                                                                                                       results are reduced to form the global attention output.
+sharded KV layout.
+                                                                                                                                                               3.2   Compute-NIC Execution Substrate
+                           Memory-Aware Replication and Scheduling                                               Dynamic KV Layout
+                                                                                                                                                               To execute this progressive layout efficiently, each MCF node
+
+
+Algorithm flow
+                                                                                                         KV block0         KV block1         KV block2
+                     Chunk0             Chunk1                Chunkn       Chunkn+1
+                                                                                               Node0        owned            draining          draining        integrates a local compute engine, a KV memory pool, and
+                     Token0              Token1               Tokenn       Tokenn+1
+                                                                                               Node1      duplicated          owned           duplicated       a metadata-driven FPGA compute-NIC datapath. The com-
+                      Node0              Node1                Noden          Node0
+
+                               Prefill stage
+                                                                                               Node2       draining         duplicated          owned          pute engine performs local transformer computation and
+                                                               KV-Cache propagation
+                                                                                               Temporary replicas are created in early and converged to
+                              Decoding stage                  Workload allocation              owner shards before decode.                                     emits either KV blocks during prefill or compact partial at-
+                   Node0                                                             Mesh          Node1                                                       tention states during decode. The KV memory pool stores
+
+
+
+System structure
+                     Local Memory                                                   Topology         Local Memory
+                       KV pool                 Compute
+                                                              Smart NIC
+                                                                                                       KV pool             Compute
+                                                                                                                                             Smart NIC
+                                                                                                                                                               both permanent owner blocks and temporary replicas.
+                                                Engine                                                                      Engine
+                                                                                                                                                                  The MARS runtime attaches compact metadata to each
+                           Payload + meta data                                             Dynamic Routing &
+                                                                                                                                                               tensor payload, including the execution stage, operation type,
+                           KV block transmission in Prefill
+                           Local max / exp-sum in Decoding
+                                                                                           collective operations                                               KV-block identifier, route identifier, destination set, and re-
+                                                                                                                                                               duction operator. The FPGA NIC datapath interprets this
+Figure 1. MCF Overview: MCF dynamically schedule the KV                                                                                                        metadata to perform the corresponding communication ac-
+cache propagation and replication to balance the communi-                                                                                                      tion, such as KV propagation during prefill or partial-state
+cation cost and memory overhead in context parallelism by                                                                                                      reduction during decode. By moving routing and collective
+using Memory-Aware Replication and Scheduling (MARS).                                                                                                          operations into the datapath, MCF avoids host-side commu-
+                                                                                                                                                               nication control on the critical path and enables computation
+                                                                                                                                                               and communication to proceed in a pipelined manner.
+   Figure 1 shows the overall design of MCF. The framework                                                                                                        Overall, MCF uses different communication policies for
+consists of two components. The first is MARS, a runtime                                                                                                       different inference stages: prefill uses memory-aware tempo-
+scheduler that determines the replica factor, owner node,                                                                                                      rary KV replication to reduce exposed remote access latency,
+and routing decision for each KV block according to mem-                                                                                                       while decode uses a KV-stationary sharded layout to avoid
+ory capacity, expected reuse, and communication cost. The                                                                                                      moving accumulated KV cache. This progressive transition
+second is a metadata-driven FPGA compute-NIC datapath                                                                                                          is the basis for the MARS scheduling algorithm described in
+that executes these decisions by coupling local transformer                                                                                                    the following section.
+computation with in-network KV routing and state reduc-
+tion.
+                                                                                                                                                               4     MARS: Memory-Aware Replication and
+3.1                   Progressive KV Layout                                                                                                                          Scheduling
+MCF processes the input prompt in chunks. For each gen-                                                                                                        MCF relies on dynamic KV-cache layouts whose effective-
+erated KV block, MARS assigns a permanent owner node                                                                                                           ness depends on choosing appropriate runtime parameters,
+                                                                                                                                                           4
+MCF: A Memory- and Communication-Aware Co-Designed Framework for Long-Context LLM Inference           EuroSys ’27, April 2027, Rabat, Morocco
+
+
+including the prefill chunk size, KV block granularity, replica        KV block produced by one chunk must fit within the avail-
+factor, and replica convergence schedule. A naive config-              able communication buffer:
+uration can either under-utilize the interconnect, causing                                      𝐵𝑀token ≤ 𝑀buf,                           (5)
+pipeline stalls, or over-replicate KV blocks, increasing mem-
+ory pressure and unnecessary communication. To guide                   where 𝑀buf is the buffer capacity reserved for KV propaga-
+these decisions, we introduce MARS, a Memory-Aware Repli-              tion. In addition, the computation time of a chunk should be
+cation and Scheduling algorithm that jointly considers mem-            large enough to overlap with the time required to dissemi-
+ory capacity, compute throughput, interconnect bandwidth,              nate its KV block, so that the communication overhead can
+and future KV reuse. The goal of MARS is to minimize time-             be sufficiently hidden. The attention computation time of
+to-first-token (TTFT) under bounded KV-cache memory ca-                chunk 𝑐 can be approximated as
+pacity while ensuring that all temporary replicas eventually                                              4𝐿𝐻𝑞 𝑑 · 𝐵 · 𝑐𝐵
+converge to a decode-friendly sharded KV layout.                                           𝑇attn (𝐵, 𝑐) =                  ,              (6)
+                                                                                                              𝑁 𝑃 node
+   We consider a distributed inference system with 𝑁 worker            where 𝑃node is the effective compute throughput of one node.
+nodes. Each node — whose detailed design we defer to Sec-              The factor 4 comes from the two dominant attention oper-
+tion 5 — composed of an accelerator for transformer com-               ations, 𝑄𝐾 𝑇 and 𝑃𝑉 , each contributing approximately two
+putation and a communication engine for KV-cache routing.              floating-point operations per multiply-add. The KV propa-
+Given an input prompt of 𝑆 tokens, MCF performs chunked                gation time with replica factor 𝑟𝑐 is modeled as
+prefill with chunk size 𝐵, producing 𝐶 = 𝑆/𝐵 prefill chunks.
+For a transformer-based model with 𝐿 layers, 𝐻𝑞 query heads,                                      𝑀chunk𝐻 prop (𝑟𝑐 )
+                                                                                𝑇prop (𝐵, 𝑟𝑐 ) =                     + 𝐷 crit (𝑟𝑐 )𝜏link, (7)
+𝐻𝑘𝑣 KV heads (e.g., in group query attention [2], 𝐻𝑞 ≠ 𝐻𝑘𝑣 ),                                           𝐵𝑊eff
+head dimension 𝑑, and element size 𝑏 bytes, the KV-cache               where 𝐵𝑊eff is the effective interconnect bandwidth,
+footprint per token is 𝑀token (Equation 1). Therefore, the             𝐻 prop (𝑟𝑐 ) is the distance-weighted cost of the selected
+bytes required for KV-cache generated by each chunk are:               propagation path, 𝐷 crit (𝑟𝑐 ) is the critical-path depth, and
+                                                                       𝜏link is the per-link latency. MARS selects the minimum
+                      𝑀chunk = 𝐵𝑀token                       (3)
+                                                                       feasible chunk size satisfying
+The accumulated historical KV-cache size from the first to                               𝐵★ = min 𝐵
+the 𝑐-th chunk is
+                                                                                         s.t. 𝑇attn (𝐵, 𝑐) ≥ 𝛾𝑇prop (𝐵, 𝑟𝑐 ),             (8)
+                      𝑀hist (𝑐) = 𝑐𝑀chunk                    (4)                               𝐵𝑀token ≤ 𝑀buf
+MCF assigns each KV block a unique owner (𝑜𝑖 ) according               where 𝛾 is an overlap safety factor which can be determined
+to the final sharding strategy, while allowing for replication         empirically. The choice of 𝐵★ favors the possible smallest
+across multiple nodes during the prefill stage. Let 𝑟 (𝑐) de-          chunk that can still hide KV propagation latency, avoiding
+note the replica factor of the KV block generated at chunk             excessive buffering and scheduling overhead.
+𝑐. Thus, 1 ≤ 𝑟 (𝑐) ≤ 𝑁 , where 𝑟 (𝑐) = 1 corresponds to a                 Given a chunk size, MARS next determines the feasible
+fully sharded layout and 𝑟 (𝑐) = 𝑁 corresponds to full repli-          replica factor under memory constraints. Let 𝑆 node be the
+cation. MARS dynamically determines 𝑟 (𝑐) based on two                 per-node memory budget available for KV cache. At chunk
+observations: 1) In the initial stage, when memory is abun-            𝑐, the average per-node KV memory footprint is
+dant, early KV blocks are accessed repeatedly by subsequent                                                  𝑐
+chunks, thereby yielding the highest benefit from temporary                                         𝑀chunk ∑︁
+                                                                                       𝑀node (𝑐) =              𝑟 (𝑐)           (9)
+replication (e.g., 𝑟 (0) = 𝑁 ); 2) As the accumulated context                                         𝑁     𝑖=1
+lengthens and memory pressure intensifies, the system pro-             MARS enforces
+gressively curtails redundant replicas to alleviate resource                                𝑀node (𝑐) ≤ 𝑆 node,               (10)
+contention. Furthermore, the distributed nature of KV cache
+                                                                       which guarantees that temporary replication never exceeds
+facilitates more efficient scaling, thereby enhancing overall
+                                                                       the available KV-cache memory budget. If all historical KV
+system scalability.
+                                                                       blocks use the same replica factor at chunk 𝑐, a memory-
+   The chunk size 𝐵 determines both the computation gran-
+                                                                       bounded replica factor can be derived as
+ularity and the KV propagation granularity. A larger chunk                                                      
+improves accelerator utilization by increasing arithmetic in-                                          𝑁 𝑆 node
+                                                                                         𝑟 mem (𝑐) =                          (11)
+tensity, but also increases the size of each KV block and the                                          𝑀hist (𝑐)
+burst communication latency which is limited by hardware.              The feasible replica factor is then
+Conversely, a smaller chunk reduces per-message latency
+but may provide insufficient computation to hide commu-                                𝑟𝑐 = max (1, min (𝑁 , 𝑟 mem (𝑐)))                (12)
+nication overhead. MARS therefore chooses 𝐵 by balancing               This rule naturally creates a progressive convergence be-
+compute-communication overlap and buffering capacity. The              havior. During early prefill, 𝑀hist (𝑐) is small, so 𝑟𝑐 can be
+                                                                   5
+EuroSys ’27, April 2027, Rabat, Morocco                                                                                                      Zhang et al.
+
+
+large and MCF can aggressively replicate KV blocks. As the                  where ℎ near (𝑖) is the average distance from a non-replica
+context length increases, 𝑀hist (𝑐) grows linearly, causing 𝑟𝑐              node to the nearest available replica. The total communica-
+to decrease. Eventually, 𝑟𝑐 converges to one, producing the                 tion cost of MARS is
+fully sharded layout required for memory-efficient decoding.                                                       𝐶
+                                                                                                                  ∑︁
+   Memory capacity alone, however, is insufficient to decide                               𝐶 MARS = 𝐶 rep,total +    𝐶 access (𝑐)  (20)
+which KV blocks should be replicated. A KV block generated                                                                𝑐=1
+early in prefill will be reused by many subsequent chunks,                  This expression exposes the trade-off controlled by MARS.
+while a KV block generated near the end of prefill has limited              Increasing the replica factor raises the first term because
+future reuse. MARS therefore incorporates a reuse-aware                     more replicas must be constructed, but reduces the second
+criterion. Suppose there are 𝐶 kv blocks, for the KV block                  term because fewer future accesses need to traverse the
+generated at chunk 𝑐, the number of future chunks that may                  network. In contrast, a ring-based KV streaming baseline
+reuse it is                                                                 has 𝑟 (𝑐) = 1, resulting in no replica construction but repeated
+                           𝑅𝑐 = 𝐶 − 𝑐                     (13)              remote KV movement:
+Replicating this block is beneficial only if the future com-                                                           𝐶 (𝐶 + 1)
+                                                                                         𝐶 ring = 𝑀chunk (𝑁 − 1)ℎ ring                   (21)
+munication savings exceed the one-time replication cost.                                                                   2
+Let ℎ copy be the average propagation cost of creating an ad-               Full replication has 𝑟 (𝑐) = 𝑁 , eliminating repeated remote
+ditional replica, and let ℎ save be the average propagation                 accesses but requiring full KV replication:
+distance saved when future accesses are served locally or                                         𝐶 full = 𝑀chunk (𝑁 − 1)ℎ dis𝐶                     (22)
+from a closer replica. The break-even condition is
+                                                                            MARS lies between these two extremes. It avoids the qua-
+                        (𝐶 − 𝑐)ℎ save > ℎ copy                   (14)
+                                                                            dratic repeated communication pattern of ring-based execu-
+This condition implies that earlier KV blocks should be repli-              tion while preventing the memory explosion of full replica-
+cated more aggressively than later KV blocks. MARS captures                 tion.
+this effect using a reuse-bounded replica factor:                              The impact on TTFT can be modeled through the chunk-
+         𝑟 reuse (𝑐) = max (1, min (𝑁 , 1 + ⌊𝛼 (𝐶 − 𝑐)⌋))        (15)       level execution time. Since TTFT is dominated by prefill
+                                                                            latency, we approximate
+where 𝛼 controls the aggressiveness of reuse-based replica-
+                                                                                                                         𝐶
+tion. The final replica factor is selected by jointly considering                                                       ∑︁
+                                                                                               𝑇TTFT ≈ 𝑇prefill =             𝑇chunk (𝑐)            (23)
+memory capacity and future reuse:                                                                                       𝑐=1
+          𝑟 (𝑐) = max (1, min (𝑁 , 𝑟 mem (𝑐), 𝑟 reuse (𝑐)))      (16)       Each chunk consists of computation, communication, and
+This formulation biases the system toward replicating early,                synchronization. Because MCF overlaps KV propagation
+high-reuse KV blocks while keeping late KV blocks close to                  with local chunk computation, MARS models chunk latency
+the final sharded layout. MARS models the communication                     as
+cost as the sum of two components: KV propagation cost and
+                                                                                                                    
+                                                                                 𝑇chunk (𝑐) = max 𝑇comp (𝑐)𝑇comm (𝑐) + 𝑇sync (𝑐) (24)
+remote KV access cost. The propagation cost is paid when a
+                                                                            The communication latency is approximated by
+newly generated KV block is replicated to additional nodes.
+For the KV block generated at chunk 𝑐, the distance-weighted                                      𝐶 rep (𝑐) + 𝐶 access (𝑐)
+                                                                                     𝑇comm (𝑐) =                           + 𝐷 crit (𝑐)ℎ dis (25)
+propagation cost is                                                                                        𝐵𝑊eff
+               𝐶 rep (𝑐) = 𝑀chunk (𝑟 (𝑐) − 1) ℎ dis (𝑐)          (17)       Here, 𝐷 crit (𝑐) captures the critical path of the selected prop-
+                                                                            agation and access routes. For ring-based propagation, the
+where ℎ dis (𝑖) represents the average physical cost of the
+                                                                            critical path grows approximately linearly with 𝑁 . For tree
+mesh-aware propagation path. The total propagation traffic
+                                                                            or butterfly-style propagation, the logical propagation depth
+over the prefill stage is
+                                                                            grows as 𝑂 (log 𝑁 ), although the realized latency on a physi-
+                             𝐶
+                            ∑︁                                              cal mesh also depends on hop distance and link contention.
+            𝐶 rep,total =         𝑀chunk (𝑟 (𝑐) − 1) ℎ dis (𝑐)   (18)       Therefore, MARS selects mesh-aware paths that reduce both
+                            𝑐=1
+                                                                            hop-weighted traffic and critical-path depth.
+Remote KV access cost is incurred when a node needs a                          Overall, MARS solves the following constrained schedul-
+historical KV block that is not locally available. Assuming                 ing problem with constrains:
+uniform replica placement, the number of nodes without a                                                    𝐶
+local replica of block 𝑐 is 𝑁 − 𝑟 (𝑐). Therefore, the distance-
+                                                                                                           ∑︁                           
+                                                                                            min                  max 𝑇comp (𝑐),𝑇comm (𝑐) ,          (26)
+weighted access cost at chunk 𝑐 is                                                     𝐵,𝑟𝑖 (𝑐 ),𝑃𝑖 (𝑐 )
+                                                                                                           𝑐=1
+                          𝑐
+                         ∑︁                                                                          𝑀node (𝑐) ≤ 𝑆 node, ∀𝑐,                        (27)
+          𝐶 access (𝑐) =    𝑀chunk (𝑁 − 𝑟 (𝑖))ℎ near (𝑖)   (19)
+                            𝑖=1                                                                         𝐵𝑀token ≤ 𝑀buf,                             (28)
+                                                                        6
+MCF: A Memory- and Communication-Aware Co-Designed Framework for Long-Context LLM Inference                         EuroSys ’27, April 2027, Rabat, Morocco
+
+
+                           𝑟 (𝐶) = 1                       (29)             Processing System                                 Programmable Logic
+                                                                                                         AXI-Lite
+                                                                         Memory-Aware Replication and                              Accelerator
+                                                                                 Scheduling
+The final constraint ensures that all temporary replicas cre-
+                                                                                              replica
+ated during prefill are removed before decoding begins, leav-             Memory               factor
+                                                                          Budget
+ing a fully sharded KV-cache layout.                                                          owner
+                                                                         Bandwigth                                   MatMul         RMSnorm                 Softmax
+   To enforce this convergence safely, MARS incorporates                  Compute
+                                                                                             route id
+
+                                                                         Throughput
+Progressive Replica Convergence as its runtime mechanism.                                    opcode                 Payload FIFO                          Metadata FIFO
+
+Each temporary KV replica is associated with a lifecycle state.                                                                    Smart NIC
+A valid replica can serve local attention computation. When                  External DRAM
+the replica factor decreases, redundant replicas are marked              KV cache                                                     Max(   ,    ,   )
+
+as draining rather than immediately invalidated. A draining               Weights                       Ping-Pong
+                                                                                                                                      Sum(   ,    ,   )
+
+
+                                                                         Activation                       Buffer     All-to-All      All-reduce             Multicast
+replica remains readable by in-flight chunks but is excluded
+from future scheduling decisions. Once all dependent chunks
+complete, the replica is invalidated and its buffer space is          Figure 2. FPGA node architecture for Unified Progressive Ex-
+returned to the memory manager. This metadata-driven con-             ecution Layout. The memory frontend streams local chunks
+vergence avoids bulk KV migration because the owner shard             through ping-pong buffers to sustain high-throughput com-
+is never removed. As a result, replica shrinking primarily            putation. During prefill, the compute engine outputs KV-
+involves directory updates and buffer-state transitions rather        cache chunks; and for decoding stage, it produces partial
+than additional data movement.                                        attention states derived from computations over the local
+   After convergence, MARS exposes a decode-ready lay-                KV cache. MARS-generated metadata is attached to each
+out: each KV block has a unique owner and the accumu-                 payload and interpreted by the NIC datapath to perform
+lated KV cache is evenly sharded across workers. Decode               collective operations.
+therefore uses a KV-stationary execution model. Each node
+attends over its local KV shard and emits compact online-
+softmax states, such as the local maximum, normalization              KV id, destination set, and collective type, and delivers it to
+sum, and partial output, which are reduced across nodes to            the PL through AXI-Lite. This metadata later determines how
+obtain the global attention result. Thus, MARS bridges the            each packet should be processed by the on-chip SmartNIC.
+layout mismatch between communication-optimized prefill                  Inside the PL, a ping-pong DMA loader streams weights,
+and memory-scalable decode without requiring an explicit              activations, and local KV blocks from external DRAM
+KV redistribution phase.                                              through AXI-Full/AXI-MM. The loader uses double buffering
+                                                                      to overlap burst memory reads with kernel execution: while
+5   Unified Progressive Execution Layout                              one buffer feeds the GEMM/attention kernel, the other is
+MARS produces a progressive KV-cache layout that changes              refilled from DRAM. This design hides DRAM latency and
+across execution stages. To execute this dynamic layout ef-           improves memory bandwidth utilization.
+ficiently, MCF introduces a Unified Progressive Execution                The GEMM kernel performs QKV projection and local
+Layout that maps MARS scheduling decisions into a FPGA-               attention computation, then pushes computed payloads into
+based cluster.                                                        a packetization buffer. The buffer maintains separate payload
+   The central design principle is to avoid treating compu-           and metadata FIFOs and emits AXI-Stream packets to the
+tation and communication as separate runtime phases. In-              SmartNIC. During prefill, the payload contains KV-cache
+stead, each FPGA node integrates a local compute engine               blocks for MARS-controlled propagation. During decode, it
+with a SmartNIC. The compute engine produces either KV-               contains compact partial attention states such as local maxi-
+cache blocks during prefill or compact partial attention states       mum, exponential sum, and partial output. The SmartNIC
+during decode. These outputs are packetized with MARS-                decodes the metadata and performs the corresponding oper-
+generated metadata and sent directly to the NIC datapath              ation, including forwarding, multicast, all-to-all, all-reduce,
+through an AXI-Stream interface. The NIC then decodes the             or max/sum/merge reduction. By decoupling the compute
+metadata and performs the required communication opera-               kernel from NIC communication, MCF allows computation
+tion, such as multicast, all-to-all exchange, or all-reduce. In       and communication to proceed asynchronously and overlap
+this way, MARS decisions are enforced directly in the data            in time.
+plane, bypassing host-side control flow latency and enabling             The compute engine performs the local transformer com-
+full pipelining.                                                      putation required by both prefill and decode. During prefill,
+   Figure 2 shows the architecture of a single FPGA node in           the core consumes the current local chunk, computes QKV
+MCF. Each node consists of a PS-side MARS runtime core and            projections, and writes the generated KV block into the local
+a PL-side compute-communication datapath. The MARS run-               KV buffer as its owner shard. If MARS determines that the
+time core generates metadata, including route_id, opcode,             block should be temporarily replicated, the same KV block is
+                                                                  7
+EuroSys ’27, April 2027, Rabat, Morocco                                                                                    Zhang et al.
+
+
+also emitted to the packetization buffer as a communication            instructs the NIC to multicast these KV blocks through a
+payload. During local attention computation, the core reads            mesh-aware dissemination path. When memory pressure
+locally available KV blocks, including both owner shards               increases, MARS reduces the replica factor and generates
+and valid temporary replicas, according to the local replica           metadata that marks redundant replicas as draining or in-
+directory. During decode, after MARS has converged the                 valid. Since the owner shard is never removed, replica con-
+KV cache to a uniform sharded layout, the core computes                vergence only requires directory updates and buffer-state
+attention over the local KV shard and emits compact partial            transitions, avoiding bulk KV migration.
+softmax states, such as the local maximum, local exponential              During decode, the same datapath switches to a KV station-
+sum, and partial output vector. These states are later reduced         ary execution mode. The accumulated KV cache is already
+across nodes to form the exact global attention result.                evenly sharded across nodes by MARS, so the system avoids
+   The output of the compute engine is decoupled from the              moving or replicating bulk KV data. Instead, each node com-
+NIC by a packetization buffer. This buffer contains a payload          putes attention over its local KV shard and exchanges only
+FIFO and a metadata FIFO. The payload FIFO stores activa-              lightweight query or partial-state packets. The reduction
+tion tensors, including prefill KV blocks and decode partial           engine merges local softmax states using online-softmax-
+states. The metadata FIFO stores the control information               compatible operations. This behavior is similar to distributed
+generated from MARS, including routing identifiers, opcode,            Flash-Decoding-style execution: the long KV dimension is
+collective type, destination set, KV block identifier, and re-         partitioned across workers, local attention is computed inde-
+duction operator. The packetizer combines the payload and              pendently, and compact partial states are reduced to obtain
+metadata into an AXI-Stream packet. This design allows the             the final attention output.
+compute pipeline to continue producing data even when                     The benefit of this design is that prefill and decode share
+the NIC experiences temporary congestion, as long as the               the same hardware communication substrate while using
+packetization buffer has sufficient capacity. Each outgoing            different metadata policies. Prefill uses KV-centric dissemina-
+packet follows a unified format: Packet = {Meta, Payload},             tion to exploit early memory headroom and reduce repeated
+where the Meta describes how the payload should be pro-                remote KV access. Decode uses query/state-centric routing
+cessed by the NIC: Meta = {stage, op, src, dst, kv_id, route_id,       over a stationary, balanced KV layout. The transition be-
+collective, reduce_op}.                                                tween the two does not require a separate data redistribution
+   The stage field distinguishes prefill and decode. The op            phase because MARS guarantees that all temporary replicas
+field specifies whether the packet carries a KV replica, a             have converged to owner shards by the end of prefill.
+replica invalidation request, a query or state packet, or a re-           Overall, Unified Progressive Execution Layout turns
+duction message. The src, dst, and route_id fields identify            MARS from an analytical scheduling algorithm into an
+the routing action selected by MARS. The collective field              executable hardware protocol. MARS determines the layout,
+indicates whether the packet participates in point-to-point            route, and operation type; the compute core produces the
+forwarding, multicast dissemination, all-to-all exchange, or           corresponding payload; the packetization buffer attaches
+all-reduce. The reduce_op field specifies the operation re-            metadata; and the NIC datapath executes the required
+quired during decode, such as maximum comparison, sum-                 communication or reduction operation. By fusing local
+mation, or online-softmax state merge.                                 computation with metadata-driven communication, MCF
+   The NIC datapath is metadata-driven. When an AXI-                   supports communication-efficient chunked prefill and
+Stream packet arrives from the packetization buffer, the               distributed Flash-Decoding-style decode within a single
+packet parser separates metadata from payload. The                     FPGA execution framework.
+metadata decoder then dispatches the packet to the appro-
+priate hardware engine. KV replication packets are sent
+                                                                       6     Evaluation
+to the forwarding or multicast engine, which follows the
+mesh-aware route generated by MARS. Collective packets                 6.1   Experimental Setup
+are handled by the all-to-all engine. Decode partial-state             We evaluate MCF on a cluster of AMD-Xilinx KR260 FPGA
+packets are sent to the reduction engine, which performs               boards. Each board contains a Zynq UltraScale+ MPSoC with
+the maximum and summation operations required to merge                 programmable logic and external DDR memory. The FPGA
+distributed softmax statistics. Since the NIC performs these           fabric implements the transformer compute core, packeti-
+operations directly in hardware, the host CPU is removed               zation buffer, and metadata-driven NIC datapath described
+from the critical path of KV routing and decode-state                  in Section 5. The ARM cores are used only for initialization
+reduction.                                                             and for running the MARS control logic; they are not in-
+   This unified packetized interface supports both stages              volved in critical-path tensor movement. We adopt Qwen2.5-
+of inference. During prefill, the payload is dominated by              1.5B as our benchmark model: it follows a standard decoder-
+KV-cache data. MARS may assign a high replica factor to                only Transformer architecture and, despite its compact size,
+early high-reuse KV blocks, and the corresponding metadata             exhibits the prefill and decode behavior representative of
+                                                                   8
+MCF: A Memory- and Communication-Aware Co-Designed Framework for Long-Context LLM Inference                                                                                            EuroSys ’27, April 2027, Rabat, Morocco
+
+                                                                                                                      35   (a)                                     MARS, N=8                                                        (b)                                        N=8
+                                              MARS                                                                                                                 Owner-only baseline, N=8                                    14                                              N=16
+                                                                                                                                                                   MARS, N=16
+                                              Ring Attention                                                          30
+                                                                                                                                                                   Owner-only baseline, N=16
+           0.35
+
+
+
+
+                                                                                           KV memory per rank (MiB)                                                                            average active replica factor
+                                                                                                                                                                                                                               12
+                                              Zigzag Attention
+                                                                                                                      25
+                                              PD disaggregation                                                                                                                                                                10
+
+           0.30                                                                                                       20
+                                                                                                                                                                                                                                8
+
+                                                                                                                      15
+                                                                                                                                                                                                                                6
+           0.25
+                                                                                                                      10
+                                                                                                                                                                                                                                4
+
+
+
+
+TTFT (s)
+                                                                                                                       5
+                                                                                                                                                                                                                                2
+           0.20
+                                                                                                                            0     1   2     3           4      5            6            7                                           0    1   2     3           4      5   6    7
+                                                                                                                                          prefill local step                                                                                      prefill local step
+           0.15
+
+
+           0.10
+                                                                                           Figure 4. Memory behavior of MARS during 16K prefill
+           0.05                                                                            for 𝑁 = 8 and 𝑁 = 16. Subfigure (a) compares the actual
+           0.00
+                                                                                           per-rank KV memory usage with the theoretical owner-only
+                  1000   2000   3000   4000           5000        6000   7000   8000       baseline without temporary replicas. Subfigure (b) shows
+                                        sequence length
+                                                                                           the average active replica factor over prefill steps. MARS
+                                                                                           temporarily increases KV memory during early prefill and
+Figure 3. Prefill TTFT comparison up to 8K sequence length.                                converges to the owner-only layout before decode.
+MCF achieves lower TTFT than Ring Attention, Zigzag At-
+tention, and PD disaggregation by using temporary KV repli-
+cation and scheduled remote KV movement during prefill.                                    In contrast, MCF reduces the exposed latency of remote KV
+                                                                                           access by using temporary replication and scheduled KV
+modern long-context LLMs. Unless otherwise specified, the                                  movement. For short sequences, the benefit of MCF is less
+model weights and KV-cache entries are quantized to INT4                                   pronounced and may even be partially offset by schedul-
+in the fixed-point format natively supported by our FPGA                                   ing and replication overhead. This is because the number
+compute core. We sweep the input sequence length from                                      of chunks is small and the fixed chunk/block granularity
+short to long contexts and evaluate several prefill chunk                                  does not provide enough reuse opportunities to amortize the
+sizes to characterize the interplay among compute granular-                                cost of replica creation. Meanwhile, memory pressure is low
+ity, communication overhead, and on-chip memory usage.                                     in the early prefill stage, so MARS tends to assign a larger
+   We compare MCF against three baselines. Ring Atten-                                     replica factor to early KV blocks. These additional temporary
+tion [13] streams KV blocks across nodes in a ring-like                                    replicas increase communication and metadata-processing
+pattern during prefill. Zigzag Attention [16] uses an                                      overhead, which can make MCF less efficient for very short
+alternative sequence layout to reduce causal attention load                                prompts. As the sequence length grows, however, the repli-
+imbalance. PD disaggregation [29] separates the prefill                                    cated KV blocks are reused by more subsequent chunks, and
+and decode stages across different compute instances to                                    the replication overhead is amortized over a larger amount
+improve system-level resource utilization. We compare                                      of attention computation.
+against dataflow-equivalent implementations of these                                          The improvement of MCF comes from two properties.
+baselines. Each baseline follows the KV placement and                                      First, MARS creates temporary KV replicas for high-reuse
+communication pattern proposed in the corresponding work                                   blocks in the early prefill stage, allowing later chunks to
+while using the same compute core and communication                                        access a larger fraction of historical KV blocks locally or
+interface. MCF dynamically chooses replica factors using                                   through a shorter pre-scheduled datapath. Second, because
+MARS and progressively converges temporary replicas to                                     the required historical KV blocks are known before each
+the final sharded layout before decode.                                                    chunk is computed, MCF can schedule remote KV move-
+                                                                                           ment ahead of use instead of handling it as reactive demand
+6.2               End-to-End Prefill Latency                                               fetch. This reduces the communication exposed on the prefill
+Figure 3 reports the prefill TTFT as the input sequence                                    critical path. Unlike Ring Attention and Zigzag Attention,
+length increases up to 8K. MCF achieves the lowest TTFT for                                which repeatedly stream historical KV blocks during atten-
+medium and long contexts and shows a much flatter latency                                  tion computation, MCF trades temporary memory usage and
+curve than the baselines as the sequence length increases.                                 modest additional communication for lower visible remote-
+Ring Attention, Zigzag Attention and PD disaggregation                                     KV access latency in the long-context regime.
+exhibit rapidly increasing TTFT because longer prompts re-
+quire more historical KV blocks to be streamed or handed off                               6.3                                   Memory Usage and Layout Convergence
+during prefill. By pairing heavy blocks at the tail of the se-                             Figure 4 shows the memory behavior of MARS under 16K
+quence (i.e., those attending to many preceding tokens under                               prefill for 𝑁 = 8 and 𝑁 = 16 logical nodes. The left subfigure
+the causal mask) with light blocks at the head, Zigzag At-                                 compares the actual per-rank KV memory usage with an
+tention exploits the asymmetric workload inherent to causal                                owner-only baseline, where each rank stores only its locally
+LLMs and thereby achieves a moderate performance gain.                                     owned KV blocks and no temporary replicas are created.
+                                                                                       9
+EuroSys ’27, April 2027, Rabat, Morocco                                                                                                                                                                                                                     Zhang et al.
+
+           5   (a)   B = 128
+                     B = 256
+                     B = 512
+                                                                                                                    500
+                                                                                                                          (b)   B = 128
+                                                                                                                                B = 256
+                                                                                                                                B = 512
+                                                                                                                                                                                                       6.5    Scalability with Number of Nodes
+
+
+                                                                                       communication volume (MiB)
+           4
+                                                                                                                    400
+                                                                                                                                                                                                       Table 1 reports 16K prefill performance under different log-
+           3
+
+TTFT (s)
+                                                                                                                    300
+                                                                                                                                                                                                       ical node counts. MARS reduces TTFT as the number of
+           2
+                                                                                                                    200
+                                                                                                                                                                                                       nodes increases, from 1.68s at two nodes to 0.62s at sixteen
+           1                                                                                                        100
+                                                                                                                                                                                                       nodes. This shows that MCF benefits from distributing prefill
+           0
+
+                     2000      4000   6000     8000    10000   12000   14000   16000
+                                                                                                                      0
+
+                                                                                                                                2000      4000   6000     8000    10000   12000   14000   16000
+                                                                                                                                                                                                       computation and KV storage across more nodes. The scaling
+                                             sequence length                                                                                            sequence length
+                                                                                                                                                                                                       is not perfectly linear because communication, synchroniza-
+                                                                                                                                                                                                       tion, and replica-management overheads increase with the
+Figure 5. Impact of prefill chunk size on MARS. Subfig-
+                                                                                                                                                                                                       node count.
+ure (a) shows the TTFT under different chunk sizes, while
+                                                                                                                                                                                                          MCF achieves lower TTFT than Ring Attention and Zigzag
+Subfigure (b) shows the corresponding communication vol-
+                                                                                                                                                                                                       Attention at all evaluated node counts. At sixteen nodes,
+ume. Larger chunks reduce the number of chunk-processing
+                                                                                                                                                                                                       MCF reaches 0.62s, while Ring Attention and Zigzag Atten-
+rounds and metadata-guided KV movements, leading to
+                                                                                                                                                                                                       tion require 1.91s and 1.81s, respectively. This corresponds
+lower TTFT and lower total communication volume.
+                                                                                                                                                                                                       to approximately 3.1× speedup over Ring Attention and
+                                                                                                                                                                                                       2.9× speedup over Zigzag Attention. The communication
+                                                                                                                                                                                                       volume of MCF is slightly higher than the streaming base-
+                                                                                                                                                                                                       lines at larger node counts. For example, at sixteen nodes,
+                                                                                                                                                                                                       MCF transfers 5.12GiB, while Ring Attention and Zigzag
+MARS uses more memory than this baseline during the early                                                                                                                                              Attention transfer about 4.40GiB. This is consistent with the
+and middle prefill stages because it intentionally replicates                                                                                                                                          design of MARS: MCF does not aim to minimize total trans-
+high-reuse KV blocks. However, the memory footprint de-                                                                                                                                                ferred bytes. Instead, it trades additional replica-creation and
+creases as prefill progresses and eventually converges to the                                                                                                                                          prefetch traffic for lower exposed communication latency on
+owner-only layout.                                                                                                                                                                                     the prefill critical path.
+   The right subfigure explains this behavior by showing the
+average active replica factor. At the beginning of prefill, early
+KV blocks have the highest future reuse, so MARS assigns a                                                                                                                                             Table 1. TTFT and communication volume for 16K prefill
+larger replica factor. As more chunks are processed, memory                                                                                                                                            across different logical node counts. MCF achieves lower
+pressure increases and the scheduler gradually reduces the                                                                                                                                             TTFT than the streaming baselines while using slightly
+replica factor. At the end of prefill, all temporary replicas are                                                                                                                                      higher communication volume due to temporary replica
+drained, and only the owner KV blocks remain. This confirms                                                                                                                                            creation and scheduled KV prefetch.
+that MCF does not introduce permanent KV replication and
+that the decode stage starts from a KV-stationary, owner-
+only sharded layout.                                                                                                                                                                                         Scheme             Nodes    TTFT (s)    Comm (GiB)
+                                                                                                                                                                                                             MARS               2             1.68            2.13
+6.4                     Impact of Chunk Size                                                                                                                                                                                    4             1.16            3.02
+                                                                                                                                                                                                                                8             0.97            3.71
+Figure 5 evaluates how the prefill chunk size affects MARS.                                                                                                                                                                     16            0.62            5.12
+Larger chunk sizes provide lower TTFT and lower commu-
+nication volume across the tested sequence lengths. This                                                                                                                                                     Ring Attention     2             3.96            1.94
+is because smaller chunks increase the number of prefill                                                                                                                                                                        4             2.46            2.99
+rounds. More rounds lead to more frequent scheduling de-                                                                                                                                                                        8             2.29            3.70
+cisions, more metadata processing, more replica updates,                                                                                                                                                                        16            1.91            4.40
+and more remote KV movements. Larger chunks amortize                                                                                                                                                         Zigzag Attention   2             3.81            1.94
+these overheads over more tokens and reduce the number                                                                                                                                                                          4             2.35            2.99
+of inter-chunk KV accesses.                                                                                                                                                                                                     8             2.18            3.69
+   This result highlights an important trade-off in chunked                                                                                                                                                                     16            1.81            4.40
+prefill. Smaller chunks offer finer scheduling granularity and
+can reduce per-chunk working-set size, but they also increase
+communication and scheduling overhead. Larger chunks
+reduce these overheads, but may reduce scheduling flexibility                                                                                                                                             These results show that MCF improves long-context prefill
+and increase the latency of each individual chunk. In our                                                                                                                                              latency by using temporary memory headroom to place high-
+evaluated range, larger chunks provide better performance                                                                                                                                              reuse KV blocks closer to future consumers. The temporary
+because the reduction in communication and scheduling                                                                                                                                                  replicas are progressively removed, so the final KV layout
+overhead dominates.                                                                                                                                                                                    remains owner-only sharded and decode-friendly.
+                                                                                                                                                                                                  10
+MCF: A Memory- and Communication-Aware Co-Designed Framework for Long-Context LLM Inference                                   EuroSys ’27, April 2027, Rabat, Morocco
+
+
+                        Table 2. Performance and Metrics Comparison of DDR-Based FPGA LLM Accelerators
+
+                DDR-Based Cloud FPGA                                                      DDR-Based Embedded FPGA                                            Ours
+           ChatOPU    LightMamba Hummingbird    Li et al.   LlamaF    Hummingbird          TeLLMe    MEADOW     SECDA-LLM        F-BFQ       OD-Qwen         MCF†
+             [28]         [25]      [10]          [11]        [27]       [10]                [21]      [18]         [5]            [4]         [26]        (4 Nodes)
+Device       U200      VCK190        U250       KV260       ZCU102    ZCU104/KV260         KV260      ZCU102     PYNQ-Z1         KV260         KV260        KR260
+BW(GB/s)     19.2      12/76.8       76.8        19.2        19.2       34.1/19.2           19.2       ≤19.2       0.4            19.2          19.2         19.2
+LUT          755K        107K        168K         78K       164K        66K/26K               –         –            –            81%*           –           82K‡
+FF           998K        130K        218K        105K       171K        92K/35K               –         –            –             –             –           88K‡
+DSP          1091         228         771         291        528        362/179               –         –            –            14%*           –           127‡
+B/URAM      417/540     912/61      361/76       37/10      223/–     133/40, 59/18           –         –            –            81%*           –          129/20‡
+MHz           300         400         300         300        205        266/300              250        –            –             –            300           200
+W              –          3.2        14.61        6.57       5.08       7.09/3.81            <5        <10           –             –             –           4.52‡
+Model       opt-350m mamba2-2.7b   llama3-8b   llama2-7b llama-1.1b     llama3-8b         BitNet-0.7b OPT-1.3b TinyLlama-1.1b TinyLlama-1.1b Qwen2.5-0.5b Qwen2.5-1.5B
+Quant.     SparseW16    W4            W4          W4         W8             W4             W1.58A8     INT8      BFP-Q3_K      BFP-Q2/Q3_K    W4 (AWQ)        W4
+Token/s       43.2      7.21          19.4         4.9      1.48          8.6/4.8             25        2.0         0.58            5.2          5.1         17.3†
+PW. Eff.        –       0.87          1.51        0.74      0.09         1.39/1.44           ∼5.0      ∼0.20         –               –            –          0.81
+† MCF results are obtained on a cluster of 4 KR260 nodes. Token/s denotes the end-to-end throughput of the cluster.
+‡ Resource utilization and power are reported per single KR260 node; all 4 nodes share an identical bitstream and configuration.
+∗ F-BFQ reports resource utilization as a percentage of the KV260 board capacity rather than absolute counts.
+
+
+
+6.6 Decoding Performance and Power Report                                                  7       Related Work
+Table 2 compares MCF with existing DDR-based FPGA LLM                                      We discuss related work for context parallelism algorithm
+accelerators. MCF achieves 17.3 token/s on Qwen2.5-1.5B                                    and dynamic memory management for LLM inference, and
+using a cluster of four KR260 nodes. Compared with prior                                   then draw the difference between state of the art approach
+embedded FPGA accelerators, MCF supports a larger model                                    and MCF.
+than several KV260/ZCU102-based systems and provides
+competitive end-to-end decoding throughput. This result
+demonstrates that the proposed KV-stationary decode path                                   7.1      Context Parallelism Algorithms
+can effectively use multiple low-power FPGA nodes for dis-                                 Context parallelism partitions maximum sequence dimen-
+tributed LLM inference.                                                                    sion across devices. For example, Li et al. [12] proposed
+   The power efficiency of MCF is not the highest among                                    Ring Self-Attention (RSA) in which each device stores only
+the listed systems. This is expected because MCF integrates                                a subsequence, rather than the full sequence. RSA circulated
+not only the compute engine, but also the packetization                                    key embeddings across devices to compute attention scores.
+buffer, and NIC-side communication datapath required for                                   After that, it circulates value embeddings to compute the
+distributed inference. These modules increase LUT/BRAM                                     attention outputs. This way, RSA improved scalability for
+usage and consume additional power compared with single-                                   long-sequence training to some extent. However, RSA still re-
+board accelerators that only optimize local model execution.                               quired the distributed attention-score blocks to be explicitly
+In addition, MCF exchanges query vectors, softmax statistics,                              stored in memory.
+and partial attention states during decode, so part of the sys-                               To avoid storing explicitly attention-score blocks in mem-
+tem power is spent on communication rather than pure ma-                                   ory, Liu et al. [13] proposed Ring Attention, which imple-
+trix computation. As a result, MCF trades some single-board                                mented ring-based sequence parallelism by combining KV-
+power efficiency for the ability to scale KV-cache storage                                 block circulation with blockwise Transformer computation.
+and decode computation across multiple FPGA nodes.                                         In Ring Attention, the input sequence is partitioned across
+   Overall, Table 2 shows that MCF provides competitive de-                                devices, so that each device keeps a local Q, K, and V block
+code throughput on a distributed embedded-FPGA platform                                    initially. Then, KV blocks circulate based on a ring structure
+while supporting communication-aware KV-stationary exe-                                    while each query block fixed to an associated device.
+cution. Although its power efficiency is lower than highly                                    As each KV block arrives, the device performs partial at-
+optimized single-node designs, MCF targets a different de-                                 tention on these KVcache and update the attention score in
+sign point: scalable long-context inference with distributed                               a flashattention manner [3]. This reduces the peak activa-
+KV storage and communication integrated into the FPGA                                      tion memory per device to depend primarily on the local
+datapath.                                                                                  block size rather than the full sequence length. However,
+                                                                                           existing ring-based methods still impose a static communi-
+                                                                                           cation structure. RSA and Ring Attention assume that KV
+                                                                                           blocks traverse a predetermined ring. This is efficient when
+                                                                                           devices are homogeneous and communication can be fully
+                                                                                     11
+EuroSys ’27, April 2027, Rabat, Morocco                                                                                   Zhang et al.
+
+
+overlapped with blockwise computation. In practice, long-             KV cache. For long-context inference, the KV cache is par-
+context inference can be more dynamic: memory pressure                ticularly important because it grows with the number of
+changes across prefill and decoding; different context blocks         processed tokens and must be repeatedly accessed during
+have different reuse patterns; and bandwidth, latency, or             decoding. Kwon et al. [8] proposed PagedAttention, which
+device availability can vary across the system. A fixed ring          treats KV-cache storage using a paging-inspired mechanism,
+traversal can therefore become inefficient when some links            reducing memory fragmentation and enabling flexible KV-
+are slower or when certain KV blocks would benefit from               cache sharing across requests. Sheng et al. [23] proposed
+temporary replication rather than repeated circulation.               FlexGen for high-throughput generation by coordinating
+   ZigZag Attention[16] addresses this bottleneck by reorder-         GPU, CPU, and disk memory. Such related work discusses
+ing the sequence blocks to balance the workload. Instead              that LLM inference performance is strongly constrained by
+of a linear traversal, it employs a "zigzag" scheduling strat-        memory placement and scheduling.
+egy that pairs computation-heavy blocks (near the end of                 Agrawal et al. [1] introduces chunked prefill and stall-
+the sequence) with computation-light blocks (near the be-             free scheduling. DistServe and Splitwise separate prefill and
+ginning) within the same communication step. By ensuring              decoding across different GPU resources [20, 29].
+that the workload is approximately equal across all devices              Other work focuses directly on KV-cache movement and
+in the ring, ZigZag Attention achieves nearly 2× higher               reuse. Liu et al. [15] compressed and streamed KV caches
+computational efficiency compared to unoptimized causal               to reduce context-loading delay when reusing long contexts
+Ring Attention, all while maintaining the same communi-               across requests. Qin et al. [22] proposed a KV-cache-centric
+cation overhead and memory benefits. While ZigZag op-                 serving architecture by separating prefill and decoding clus-
+timizes the load balance within a static ring, it does not            ters and using CPU, DRAM, SSD, and NIC resources to build
+address the fundamental resource tension between the two              a distributed KV-cache pool. These systems recognised that
+distinct phases of long-context inference. The Prefill phase          KV-cache movement could be a main bottleneck in LLM
+is highly compute-bound, requiring massive throughput to              serving. Unlike these systems, which focus on KV reuse and
+process the prompt, whereas the Decoding phase is strictly            memory hierarchy, MCF introduces stage-aware KV place-
+memory-bandwidth bound (IO-bound) and sensitive to per-               ment inside CP itself: MARS temporarily replicates high-
+token latency. Attempting to manage both within a single,             reuse blocks during low-pressure prefill stages and falls back
+fixed ring often leads to "prefill-stalls," where long context        to sharding as memory tightens MCF exploits these stage-
+processing blocks the generation of shorter requests. Prefill-        dependent changes through MARS: high-reuse blocks can
+Decoding Disaggregation[29] resolves this by decoupling               be temporarily replicated when memory pressure is low,
+the two phases into distinct hardware pools: prefill nodes use        while the system can fall back to sharding when memory
+TP/PP/CP for high-throughput ingestion on premium GPUs,               becomes scarce. Thus, MCF introduces a dynamic memory-
+while decoding nodes specialize in autoregressive genera-             management layer inside CP, rather than treating KV-cache
+tion. KV cache is handed off between pools over high-speed            layout as fixed once the sequence has been partitioned.
+interconnects. This separation enables independent scaling
+and optimizes TCO.
+   The proposed MCF addresses this limitation by                      8   Conclusion
+treating context parallelism not merely as a static                   We propose MARS, a stage-aware KV-cache orchestrator,
+sequence-partitioning method, but as a dynamic memory-                that dynamically replicates, removes, and converges KV
+communication scheduling problem. Instead of forcing                  blocks across prefill stages. MARS improves access locality
+every KV block to follow the same fixed traversal pattern,            for highly reused historical KV blocks while ensuring that
+MCF dynamically decides whether a context block should be             temporary replication remains memory-bounded and that
+sharded, replicated, migrated, or circulated according to the         the final layout is compatible with efficient sharded decoding.
+current inference stage, memory pressure, expected reuse,             We further introduced a distributed chunked-prefill execu-
+and communication cost. In this sense, MCF generalises                tion model that pipelines local attention computation with
+ring-based context parallelism: it preserves the benefit              KV propagation and remote KV-cache fetching, allowing
+of distributing long-context attention across devices, but            communication latency to be hidden behind useful compu-
+removes the assumption that one fixed ring schedule is                tation whenever feasible. For example, prior work did not
+always optimal.                                                       explicitly identify the runtime conditions under which com-
+                                                                      munication overhead could be hidden, as formulated in Equa-
+                                                                      tion (8). We also propose a hardware-software co-designed
+7.2   Dynamic Memory Management for LLM                               execution framework that connects MARS-level scheduling
+      Inference                                                       decisions to the underlying distributed execution substrate.
+Efficient LLM serving requires careful management of model            By using a metadata-driven FPGA compute-NIC datapath,
+weights, intermediate activations, attention buffers, and the         the framework supports dynamic KV routing, replication,
+                                                                 12
+MCF: A Memory- and Communication-Aware Co-Designed Framework for Long-Context LLM Inference                               EuroSys ’27, April 2027, Rabat, Morocco
+
+
+and collective operations in hardware, reducing software                                    for Computational Linguistics (Volume 1: Long Papers). 2391–2404.
+overhead and enabling high-performance distributed infer-                              [13] Hao Liu, Matei Zaharia, and Pieter Abbeel. 2024. Ringattention with
+ence.                                                                                       blockwise transformers for near-infinite context. In International Con-
+                                                                                            ference on Learning Representations, Vol. 2024. 3992–4008.
+   Overall, our work shifts distributed long-context LLM                               [14] Tianyang Liu, Canwen Xu, and Julian McAuley. 2024. Repobench:
+inference from static-level KV orchestration framework to                                   Benchmarking repository-level code auto-completion systems. In In-
+dynamic-level memory- and computing-aware KV-cache or-                                      ternational Conference on Learning Representations, Vol. 2024. 47832–
+chestration framework. Therefore, we believe that our frame-                                47850.
+work will provide a practical initial road map for improv-                             [15] Yuhan Liu, Hanchen Li, Yihua Cheng, Siddhant Ray, Yuyang Huang,
+                                                                                            Qizheng Zhang, Kuntai Du, Jiayi Yao, Shan Lu, Ganesh Anantha-
+ing long-context TTFT under dynamically varying intercon-                                   narayanan, et al. 2024. Cachegen: Kv cache compression and streaming
+nect bandwidth and memory constraints while preserving a                                    for fast large language model serving. In Proceedings of the ACM SIG-
+decode-ready KV layout for subsequent generation.                                           COMM 2024 Conference. 38–56.
+                                                                                       [16] Zhuorui Liu, Chen Zhang, and Dawei Song. 2025. Zigzagattention:
+References                                                                                  Efficient long-context inference with exclusive retrieval and streaming
+                                                                                            heads. arXiv preprint arXiv:2508.12407 (2025).
+ [1] Amey Agrawal, Nitin Kedia, Ashish Panwar, Jayashree Mohan, Nipun                  [17] Yubo Ma, Yuhang Zang, Liangyu Chen, Meiqi Chen, Yizhu Jiao,
+     Kwatra, Bhargav Gulavani, Alexey Tumanov, and Ramachandran Ram-
+                                                                                            Xinze Li, Xinyuan Lu, Ziyu Liu, Yan Ma, Xiaoyi Dong, et al. 2024.
+     jee. 2024. Taming {Throughput-Latency} tradeoff in {LLM} inference                     Mmlongbench-doc: Benchmarking long-context document under-
+     with {Sarathi-Serve}. In 18th USENIX symposium on operating systems                    standing with visualizations. Advances in Neural Information Processing
+     design and implementation (OSDI 24). 117–134.                                          Systems 37, 95963–96010.
+ [2] Joshua Ainslie, James Lee-Thorp, Michiel De Jong, Yury Zemlyanskiy,               [18] Abhishek Moitra et al. 2025. MEADOW: Memory-efficient Dataflow
+     Federico Lebrón, and Sumit Sanghai. 2023. Gqa: Training general-                       and Data Packing for Low Power Edge LLMs. In MLSys.
+     ized multi-query transformer models from multi-head checkpoints.                  [19] Deepak Narayanan, Mohammad Shoeybi, Jared Casper, Patrick LeGres-
+     In Proceedings of the 2023 Conference on Empirical Methods in Natural                  ley, Mostofa Patwary, Vijay Korthikanti, Dmitri Vainbrand, Prethvi
+     Language Processing. 4895–4901.                                                        Kashinkunti, Julie Bernauer, Bryan Catanzaro, et al. 2021. Efficient
+ [3] Tri Dao, Dan Fu, Stefano Ermon, Atri Rudra, and Christopher Ré.                        large-scale language model training on gpu clusters using megatron-
+     2022. Flashattention: Fast and memory-efficient exact attention with                   lm. In Proceedings of the international conference for high performance
+     io-awareness. Advances in neural information processing systems 35,                    computing, networking, storage and analysis. 1–15.
+     16344–16359.                                                                      [20] Pratyush Patel, Esha Choukse, Chaojie Zhang, Aashaka Shah, Íñigo
+ [4] Jude Haris and José Cano. 2025. F-BFQ: Flexible Block Floating-Point                   Goiri, Saeed Maleki, and Ricardo Bianchini. 2024. Splitwise: Efficient
+     Quantization Accelerator for LLMs. arXiv preprint arXiv:2510.13401                     generative llm inference using phase splitting. In 2024 ACM/IEEE 51st
+     (2025).                                                                                Annual International Symposium on Computer Architecture (ISCA). IEEE,
+ [5] Jude Haris, Rappy Saha, Wenhao Hu, and José Cano. 2024. Designing ef-                  118–132.
+     ficient llm accelerators for edge devices. arXiv preprint arXiv:2408.00462        [21] Ye Qiao, Zhiheng Chen, Yifan Zhang, Yian Wang, and Sitao Huang.
+     (2024).                                                                                2025. Tellme: An energy-efficient ternary llm accelerator for prefilling
+ [6] Sam Ade Jacobs, Masahiro Tanaka, Chengming Zhang, Minjia Zhang,                        and decoding on edge fpgas. arXiv preprint arXiv:2504.16266 (2025).
+     Shuaiwen Leon Song, Samyam Rajbhandari, and Yuxiong He. 2023.                     [22] Ruoyu Qin, Zheming Li, Weiran He, Jialei Cui, Feng Ren, Mingxing
+     DeepSpeed Ulysses: System Optimizations for Enabling Training                          Zhang, Yongwei Wu, Weimin Zheng, and Xinran Xu. 2025. Mooncake:
+     of Extreme Long Sequence Transformer Models. arXiv preprint                            Trading more storage for less computation—a {KVCache-centric}
+     arXiv:2309.14509 (2023).                                                               architecture for serving {LLM} chatbot. In 23rd USENIX conference on
+ [7] Vijay Korthikanti, Jared Casper, Sangkug Lym, Lawrence McAfee,                         file and storage technologies (FAST 25). 155–170.
+     Michael Andersch, Mohammad Shoeybi, and Bryan Catanzaro. [n. d.].
+                                                                                       [23] Ying Sheng, Lianmin Zheng, Binhang Yuan, Zhuohan Li, Max Ryabinin,
+     Reducing activation recomputation in large transformer models, 2022.                   Beidi Chen, Percy Liang, Christopher Ré, Ion Stoica, and Ce Zhang.
+     URL https://arxiv. org/abs/2205.05198.                                                 2023. Flexgen: High-throughput generative inference of large language
+ [8] Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin                            models with a single gpu. In International Conference on Machine
+     Zheng, Cody Hao Yu, Joseph Gonzalez, Hao Zhang, and Ion Stoica.                        Learning. PMLR, 31094–31116.
+     2023. Efficient memory management for large language model serving                [24] Mohammad Shoeybi, Mostofa Patwary, Raul Puri, Patrick LeGresley,
+     with pagedattention. In Proceedings of the 29th symposium on operating                 Jared Casper, and Bryan Catanzaro. 2019. Megatron-lm: Training multi-
+     systems principles. 611–626.                                                           billion parameter language models using model parallelism. arXiv
+ [9] Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio Petroni, Vladimir                 preprint arXiv:1909.08053 (2019).
+     Karpukhin, Naman Goyal, Heinrich Küttler, Mike Lewis, Wen-tau                     [25] Renjie Wei, Songqiang Xu, Linfeng Zhong, Zebin Yang, Qingyu Guo,
+     Yih, Tim Rocktäschel, et al. 2020. Retrieval-augmented generation                      Yuan Wang, Runsheng Wang, and Meng Li. 2025. Lightmamba: Effi-
+     for knowledge-intensive nlp tasks. Advances in neural information                      cient mamba acceleration on fpga with quantization and hardware
+     processing systems 33, 9459–9474.                                                      co-design. In 2025 Design, Automation & Test in Europe Conference
+[10] Jindong Li, Tenglong Li, Ruiqi Chen, Guobin Shen, Dongcheng Zhao,                      (DATE). IEEE, 1–7.
+     Qian Zhang, and Yi Zeng. 2025. Hummingbird: A Smaller and Faster
+                                                                                       [26] Maoyang Xiang, Ramesh Fernando, and Bo Wang. 2025. On-device
+     Large Language Model Accelerator on Embedded FPGA. (2025), 1–9.                        Qwen2. 5: Efficient LLM inference with model compression and hard-
+[11] Jindong Li, Tenglong Li, Guobin Shen, Dongcheng Zhao, Qian Zhang,                      ware acceleration. arXiv preprint arXiv:2504.17376 (2025).
+     and Yi Zeng. 2025. Pushing up to the limit of memory bandwidth                    [27] Han Xu, Yutong Li, and Shihao Ji. 2024. Llamaf: An efficient llama2
+     and capacity utilization for efficient llm decoding on embedded fpga.                  architecture accelerator on embedded fpgas. (2024), 1–7.
+     (2025), 1–7.                                                                      [28] Tiandong Zhao, Shaoqiang Lu, Chen Wu, and Lei He. 2024. ChatOPU:
+[12] Shenggui Li, Fuzhao Xue, Chaitanya Baranwal, Yongbin Li, and Yang                      An FPGA-based overlay processor for large language models with un-
+     You. 2023. Sequence parallelism: Long sequence training from system                    structured sparsity. In Proceedings of the 43rd IEEE/ACM International
+     perspective. In Proceedings of the 61st Annual Meeting of the Association
+                                                                                  13
+EuroSys ’27, April 2027, Rabat, Morocco                                                                                               Zhang et al.
+
+
+     Conference on Computer-Aided Design. 1–9.                                   prefill and decoding for goodput-optimized large language model
+[29] Yinmin Zhong, Shengyu Liu, Junda Chen, Jianbo Hu, Yibo Zhu, Xu-             serving. In 18th USENIX Symposium on Operating Systems Design and
+     anzhe Liu, Xin Jin, and Hao Zhang. 2024. {DistServe}: Disaggregating        Implementation (OSDI 24). 193–210.
+
+
+
+
+                                                                            14
+

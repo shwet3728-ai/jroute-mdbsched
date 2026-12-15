@@ -1,0 +1,12 @@
+rank,id,title,published,score_R,t_core,t_support,a_terms,n_terms,pdf_url,id_url,categories
+1,2609.23085v1,"Measured Joules, Learned Routes: Learning to Route for Energy-Efficient LLM Serving",2026-09-19T15:44:09Z,20,3,2,7,0,https://arxiv.org/pdf/2609.23085v1,http://arxiv.org/abs/2609.23085v1,cs.PF|cs.DC|cs.LG|eess.SY
+2,2603.17280v2,The 1/W Law: An Analytical Study of Context-Length Routing Topology and GPU Generation Gains for LLM Inference Energy Efficiency,2026-03-18T02:15:40Z,20,3,2,7,0,https://arxiv.org/pdf/2603.17280v2,http://arxiv.org/abs/2603.17280v2,cs.DC
+3,2601.22362v1,"Understanding Efficiency: Quantization, Batching, and Serving Strategies in LLM Energy Use",2026-01-29T22:16:25Z,19,3,1,8,0,https://arxiv.org/pdf/2601.22362v1,http://arxiv.org/abs/2601.22362v1,cs.LG
+4,2508.16449v1,GreenLLM: SLO-Aware Dynamic Frequency Scaling for Energy-Efficient LLM Serving,2025-08-22T15:08:34Z,16,2,2,6,0,https://arxiv.org/pdf/2508.16449v1,http://arxiv.org/abs/2508.16449v1,cs.PF
+5,2608.01891v1,Energy-Efficient LLM Serving via Disaggregated Attention--FFN and Flexible Frequency Scaling,2026-08-03T08:32:50Z,14,2,1,6,0,https://arxiv.org/pdf/2608.01891v1,http://arxiv.org/abs/2608.01891v1,cs.DC|cs.AI
+6,2607.16473v2,Enabling Spatially Fine-Grained DVFS in Neural Processing Units for Energy-Efficient LLM Serving,2026-07-17T19:40:38Z,14,2,1,6,0,https://arxiv.org/pdf/2607.16473v2,http://arxiv.org/abs/2607.16473v2,cs.AR
+7,2608.28044v1,Characterization of Request and Token Energy Costs for LLM Inference Workloads on GPU Platforms,2026-08-28T08:07:23Z,13,2,1,5,0,https://arxiv.org/pdf/2608.28044v1,http://arxiv.org/abs/2608.28044v1,cs.PF|cs.DC|cs.LG
+8,2607.26491v1,LLMET: Enabling Cross-Layer Evaluation of Emerging M3D Memories for Energy-Efficient LLM Serving,2026-07-29T05:37:31Z,13,2,1,5,0,https://arxiv.org/pdf/2607.26491v1,http://arxiv.org/abs/2607.26491v1,cs.AR|cs.AI|cs.ET|cs.LG
+9,2610.08373v1,ECO: Energy-Oriented Configuration Optimization for Attention FFN Disaggregated LLM Serving,2026-10-06T13:57:44Z,12,2,0,6,0,https://arxiv.org/pdf/2610.08373v1,http://arxiv.org/abs/2610.08373v1,cs.AR
+10,2605.21427v1,PALS: Power-Aware LLM Serving for Mixture-of-Experts Models,2026-05-20T17:19:20Z,12,2,0,6,0,https://arxiv.org/pdf/2605.21427v1,http://arxiv.org/abs/2605.21427v1,cs.AI|cs.DC
+11,2608.12915v1,InFactPlanner: Planning Sustainable Geo-Distributed LLM Data Centers,2026-08-13T07:57:22Z,9,0,1,7,0,https://arxiv.org/pdf/2608.12915v1,http://arxiv.org/abs/2608.12915v1,cs.DC|cs.AI

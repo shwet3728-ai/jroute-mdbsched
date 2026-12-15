@@ -1,0 +1,1055 @@
+                                            Energy-Efficient LLM Serving via Disaggregated
+                                             Attention–FFN and Flexible Frequency Scaling
+                                                                Cunchen Hu∗ , Liangliang Xu‡ , Tian Liu† , Min Lyu† , Yongkun Li† , Sa Wang§ ,
+                                                                 Shuo Quan∗ , Yanan Yang∗ , Wenda Tang∗ , Yiduo Wang∗ , Fu Yu∗ , Jie Wu∗
+                                                                                    ∗ China Telecom Cloud Computing Research Institute
+                                                                                                       ‡ Xidian University
+                                                                                         † University of Science and Technology of China
+                                                                                                       § SKLP, ICT, CAS
+
+
+
+                                           Abstract—Large language model (LLM) serving spans diverse               throttLL’eM [14] predicts GPU frequencies from iteration-
+                                        applications with stringent service-level objectives (SLOs), often         level dynamics. GreenLLM [16] and BiScale [4] further assign
+                                        requiring GPUs to run at maximum frequencies and increasing                separate frequencies to prefill and decode phases based on
+                                        energy consumption. Existing energy-management approaches
+                                        adapt GPU frequencies only at the request or inference-phase               their distinct execution characteristics. These systems demon-
+                                        level, overlooking operator-level differences in frequency sen-            strate that DVFS can reduce serving energy while satisfying
+                                        sitivity between Attention and feed-forward networks (FFNs).               SLO constraints. However, phase-level granularity control still
+
+
+
+
+arXiv:2608.01891v1 [cs.DC] 3 Aug 2026
+                                        We find that the energy-optimal frequencies of Attention and               treats each phase as a single frequency domain, overlooking
+                                        FFN (A/F) differ and vary with the inference phase, workload,              operator-level heterogeneity, particularly between Attention
+                                        and system configurations. However, runtime variability and
+                                        independent A/F frequency control create a large search space              and feed-forward networks (FFNs).
+                                        and high communication overhead. To address these challenges,                 Attention and FFN, the two dominant operators in LLM
+                                        we present AFlex, a framework that jointly optimizes resource              inference, exhibit distinct compute and memory characteris-
+                                        provisioning and GPU frequency scaling for disaggregated A/F               tics, while their relative execution times vary across serv-
+                                        serving. AFlex introduces a global scheduler and a local operator-         ing phases, workloads, and configurations. During prefill,
+                                        level dynamic voltage and frequency scaling (DVFS) controller
+                                        to determine A/F resource allocations and frequencies. It further          both operators are dominated by matrix multiplications but
+                                        introduces an interleaved A/F pipeline with dynamic microbatch             scale differently with sequence length. Batch size and tensor
+                                        depth and adaptive request batching to reduce pipeline bubbles.            parallelism (TP) degree further change matrix shapes and
+                                        We implement AFlex in SGLang and evaluate it on NVIDIA A800                arithmetic intensity, which can shift each operator between
+                                        GPUs using Qwen3-32B and Mixtral-8×7B under production                     compute-bound and memory-bound regimes. During decode,
+                                        Conversation and Coding traces. AFlex reduces energy per token
+                                        by up to 49% over state-of-the-art disaggregated serving and               Attention is often memory-bound due to intensive accesses to
+                                        48% over frequency-scaling systems while satisfying TTFT and               the growing key-value (KV) cache, whereas FFN is memory-
+                                        TPOT SLOs.                                                                 bound at low batch sizes but becomes more compute-bound
+                                                                                                                   and frequency-sensitive with larger batches. These differences
+                                                                 I. I NTRODUCTION                                  lead to distinct DVFS responses: higher GPU frequencies
+                                           Large language model (LLM) serving has become a ma-                     substantially accelerate compute-bound execution but provide
+                                        jor GPU workload in modern datacenters [6], [9], [21],                     limited benefits when memory access dominates. As a result,
+                                        [25], [27]. At scale, it consumes substantial GPU resources                no single frequency consistently optimizes the latency–energy
+                                        and energy while satisfying stringent service-level objectives             tradeoff across operators, even within the same P/D phase.
+                                        (SLOs), including time to first token (TTFT) and time per                     However, exploiting operator-level heterogeneity through
+                                        output token (TPOT). Modern GPUs support dynamic voltage                   Attention–FFN (A/F) disaggregation (AFD) and A/F-aware
+                                        and frequency scaling (DVFS), enabling systems to trade                    DVFS introduces two challenges. (1) Finding energy-efficient
+                                        performance for power savings. Therefore, SLO-aware GPU                    A/F configurations at modest search cost is non-trivial. Under
+                                        frequency control is critical for reducing serving energy.                 a shared resource budget, satisfying the TTFT and TPOT
+                                           LLM inference consists of prefill and decode (P/D) phases               SLOs requires coordinated P/D provisioning and, within each
+                                        with distinct execution characteristics, and recent work [12],             phase, joint A/F optimization for pipeline balance. Inde-
+                                        [13], [39] disaggregates the two phases to enable specialized              pendent optimization at either level can waste resources or
+                                        resource provisioning and reduce cross-phase interference.                 violate SLOs. Yet selecting A/F provisioning, TP layouts,
+                                        To reduce energy consumption under strict latency SLOs,                    and GPU frequencies creates a large combinatorial search
+                                        prior work has explored DVFS control for LLM serving.                      space whose optimum shifts with the workload. Joint A/F
+                                        DynamoLLM [30] jointly optimizes instance count, model                     scheduling must therefore adapt these configurations while
+                                        parallelism, and GPU frequency under SLO constraints, while                coordinating cross-phase resources and allocating intra-phase
+                                                                                                                   latency slack. (2) Communication and transition overheads in
+                                          † Liangliang Xu is the corresponding author.                             AFD may outweigh the benefits of fine-grained control. AFD
+
+
+
+                                                                                                               1
+requires hidden-state transfers at each transformer layer, incur-        production-level traces, showing substantial energy reduc-
+ring non-negligible communication overhead on the inference-             tions under SLO constraints compared with state-of-the-art
+critical path. Moreover, dynamically adapting A/F resource               disaggregated serving and frequency-scaling systems.
+configurations and GPU frequencies introduces transition costs          We will release the source code in the final version.
+at different timescales. Without careful control, these com-
+munication and adaptation overheads can offset the energy                                    II. BACKGROUND
+savings from dynamic provisioning and frequency scaling.
+The system must therefore minimize per-layer communication              LLM Serving. Generative LLM serving consists of a
+and DVFS switching overhead while decoupling slow resource              compute-intensive prefill phase that processes prompt tokens
+reconfiguration from the inference critical path.                       in parallel and populates the KV cache, followed by a sequen-
+   To address these challenges, we present AFlex, the                   tial, memory-bound decode phase that generates tokens using
+first LLM serving framework that combines disaggregated                 cached states [20], [35]. Serving performance is measured by
+Attention and FFN execution with flexible per-operator fre-             TTFT and TPOT, with interactive applications imposing SLOs
+quency scaling. AFlex combines a two-level control plane with           on one or both metrics. These metrics vary with prompt and
+a pipelined A/F data plane. (1) The control plane comprises a           output lengths, request concurrency, batch size, TP, and KV
+Global Scheduler and a Local DVFS Controller. Using offline             cache utilization, complicating simultaneous SLO satisfaction.
+profiles, the Global Scheduler periodically solves an Integer           Within each phase, Attention and FFN also exhibit distinct
+Linear Program (ILP) to select A/F pairs, TP degrees, and               resource demands: Attention is sensitive to sequence length,
+base frequencies under resource, throughput, and latency con-           KV cache access, and data movement, whereas FFN relies
+straints. The Local DVFS Controller adapts these frequencies            primarily on compute-intensive matrix multiplications. Con-
+at runtime, using one Prefill Attention / Prefill FFN (PA/PF)           sequently, the two operators respond differently to resource
+pair per prefill batch and adaptive Decode Attention / Decode           allocation and system configurations.
+FFN (DA/DF) windows to amortize switching costs. (2) The                Phase and Operator Disaggregation. Many LLM serving
+data plane employs an interleaved A/F pipeline that launches            systems colocate prefill and decode on the same GPUs and
+next-layer Attention once its FFN completes, overlapping                interleave their execution through continuous batching [2],
+hidden-state transfers with computation. It dynamically selects         [15], [33], [35]. Although this improves GPU utilization, long
+the microbatch depth and request batch size to balance A/F              prefill requests can delay ongoing decode iterations, increas-
+execution and reduce pipeline bubbles.                                  ing per-token latency and complicating simultaneous TTFT
+   We implement AFlex atop SGLang [38] and evaluate it                  and TPOT SLO satisfaction. Chunked prefill mitigates this
+with Qwen3-32B [31] and Mixtral-8×7B [18] on two servers,               interference but requires workload-dependent tuning [1], [2].
+each with eight NVIDIA A800 GPUs, and scale to four                     P/D disaggregation instead assigns the two phases to separate
+servers for the scalability study. Our workloads include two            GPU pools, enabling phase-specific batching, provisioning,
+production traces for conversation and coding and four con-             and scaling to better balance TTFT and TPOT [13], [22],
+trolled workloads spanning input and output lengths. We                 [39]. However, P/D disaggregation remains coarse-grained
+compare AFlex against P/D-colocated SGLang, DVFS-enabled                because each phase still executes alternating Attention and
+P/D-colocated DynamoLLM [30], P/D-disaggregated Dist-                   FFN operators with distinct compute, memory, and resource
+Serve [39], and DVFS-enabled P/D-disaggregated BiScale [4].             demands. AFD further exposes this heterogeneity by assigning
+We analyze component contributions, scalability, and system             the two operators to separate GPU groups and transferring
+overhead. AFlex reduces energy per token by up to 49% over              hidden states across layer boundaries [34], [40]. This finer
+state-of-the-art disaggregated serving and 48% over frequency-          granularity enables operator-specific resource provisioning and
+scaling systems while satisfying TTFT and TPOT SLOs.                    improves performance scalability over P/D disaggregation.
+   In summary, this paper makes the following contributions:            Energy Efficiency with DVFS. DVFS improves energy
+                                                                        efficiency by trading GPU performance for lower power
+• We identify and systematically characterize operator-level
+                                                                        consumption. Prior work adjusts GPU frequency based on
+  frequency heterogeneity in LLM serving, revealing oppor-
+                                                                        workload conditions or assigns separate frequencies to prefill
+  tunities for A/F-aware energy optimization across inference
+                                                                        and decode, but still applies the same frequency to Attention
+  phases, workloads, and system configurations.
+                                                                        and FFN despite their different sensitivities [4], [30]. FFN
+• We develop a two-level control plane that combines global
+                                                                        is typically more compute-sensitive, whereas Attention is
+  A/F resource provisioning with local per-operator DVFS                often more memory-bound and benefits less from higher GPU
+  adaptation to minimize serving energy under resource,                 frequencies. A frequency chosen for FFN may therefore waste
+  throughput, and latency constraints.                                  energy on Attention, while one chosen for Attention may
+• We design an interleaved A/F data plane that overlaps                 increase FFN latency. Moreover, the optimal frequency for
+  hidden-state transfers with computation and dynamically               each operator varies with workload and parallel configuration,
+  selects the microbatch depth and adaptive request batching            and frequent frequency changes introduce non-negligible over-
+  to balance concurrent stages and reduce pipeline bubbles.             head. Therefore, exposing Attention and FFN as disaggregated
+• We evaluate AFlex on a multi-node GPU cluster using                   execution and frequency-control domains, while coordinating
+
+
+
+                                                                    2
+                                   Homo. TP=1(Inst=2)                         Homo. TP=2           Hetero.                                        PA       PF     DA      DF                                                PA      PF     DA     DF                                          PA   PF     DA      DF
+
+
+
+
+                                                                                                                                                                                        Normalized Latency
+
+Energy Savings Percent (%)
+                                                                                                                                                                                                                                                               Normalized Energy
+                             25
+                                        1/2                                                                                                                                                                  1.0                                                                   1.0
+
+
+
+
+                                                                                                             Energy Contribution (%)
+                                           /1/                                                                                     100 6.9%
+                                              4                                                                                                                  13.8%
+                             20                                                                                                                                                                              0.8                                                                   0.8
+                                                  1/1                                                                                       25.6%      36.4%              29.3%
+                                                     /2/                                                                               75                                                                    0.6                                                                   0.6
+                                                        4
+                             15                                                                                                                                  40.2%
+                                                           1/4                                                                              19.0%                                                            0.4                                                                   0.4
+                                                              /1/
+                                                                  2 1                                                                  50                                                                    0.2                                                                   0.2
+                             10                                       /1/4/
+                                                                            2   2/1        4/1   2                                                               13.1%
+                                                                                   /1/
+                                                                                       4      /1/ /1/4/                                                61.5%              64.6%                               0                                                                     0
+                                                                                                 2      1                              25 48.4%                                                                210      450        690   930    1170    1410                         210    450   690   930 1170       1410
+                              5                                                                                                                                                                                             GPU Frequency (MHz)                                              GPU Frequency (MHz)
+                                                                                                                                                                 32.9%
+                                                                                                                                                                                                                      (a) Latency vs. Frequency                                            (b) Energy vs. Frequency
+                              0                                                                                                         0
+                                  1.0         1.04         1.06       1.1        1.2         1.5       2.0                                   QA        Chatbot   RAG     Summary
+                              (a) Ideal Energy Savings By SLO Multiplier                                                               (b) Phase-wise Energy Breakdown                 Fig. 2: A/F frequency sensitivity: (a) Normalized latency and
+Fig. 1: Estimated ideal energy savings achieved by homoge-                                                                                                                             (b) Energy across GPU frequencies.
+neous and heterogeneous A/F provisioning across workloads.
+                                                                                                                                                                                                                                                                                                                       1.0
+(a) Energy savings under homogeneous and heterogeneous                                                                                                                                                  256          0.84        0.82    0.81    0.78    256                        0.83    0.85   0.84    0.78
+
+
+
+
+                                                                                                                                                                                                                                                                                                                             Relative Range
+                                                                                                                                                                                                                                                                                                                       0.8
+provisioning. (b) Energy breakdown for QA (128/64), Chat-
+                                                                                                                                                                                       Batch Size
+                                                                                                                                                                                                             64      0.68        0.81    0.68    0.45     64                        0.77    0.67   0.72    0.64
+                                                                                                                                                                                                                                                                                                                       0.6
+bot (128/1024), RAG (4096/64), and Summary (4096/1024),                                                                                                                                                      16      0.63        0.55    0.31    0.09     16                        0.67    0.68   0.67    0.51
+                                                                                                                                                                                                                                                                                                                       0.4
+where numbers denote input/output token lengths. Each tuple                                                                                                                                                   4      0.59        0.33    0.14    0.07      4                        0.68    0.70   0.66    0.46
+                                                                                                                                                                                                                                                                                                                       0.2
+                                                                                                                                                                                                              1      0.52        0.28    0.10    0.07      1                        0.72    0.71   0.62    0.46
+denotes the TP degrees of PA, PF, DA, and DF, respectively.                                                                                                                                                                                                                                                            0.0
+                                                                                                                                                                                                                     TP1         TP2     TP4     TP8                                TP1     TP2    TP4     TP8
+their decisions under TTFT and TPOT SLOs, is important for                                                                                                                                                         (a) DA - Latency Sensitivity                                    (b) DF - Latency Sensitivity
+                                                                                                                                                                                                                                                                                                                       1.0
+energy-efficient LLM serving.                                                                                                                                                                           256          0.58        0.71    0.77    0.79    256                        0.46    0.64   0.64    0.63
+
+
+
+
+                                                                                                                                                                                                                                                                                                                             Relative Range
+                                                                                                                                                                                                                                                                                                                       0.8
+
+
+
+
+                                                                                                                                                                                       Batch Size
+                                                                                                                                                                                                             64      0.45        0.73    0.69    0.55     64                        0.43    0.36   0.49    0.49
+                                                                                                                                                                                                                                                                                                                       0.6
+                                                                                                                                                                                                             16      0.47        0.52    0.41    0.40     16                        0.34    0.38   0.45    0.38
+                                                                              III. O BSERVATIONS                                                                                                                                                                                                                       0.4
+                                                                                                                                                                                                              4      0.45        0.35    0.31    0.35      4                        0.35    0.41   0.45    0.34
+                                                                                                                                                                                                                                                                                                                       0.2
+                                                                                                                                                                                                              1      0.37        0.31    0.29    0.31      1                        0.40    0.43   0.42    0.34
+   To understand the energy-efficiency properties of LLM                                                                                                                                                                                                                                                               0.0
+                                                                                                                                                                                                                     TP1         TP2     TP4     TP8                                TP1     TP2    TP4     TP8
+serving with AFD, we characterize energy and performance                                                                                                                                                             (c) DA - Energy Sensitivity                                   (d) DF - Energy Sensitivity
+on an eight-GPU NVIDIA A800-80GB server across GPU
+                                                                                                                                                                                       Fig. 3: Frequency sensitivity across decode batch sizes and
+frequencies, TP degrees, batch sizes, and sequence lengths.
+                                                                                                                                                                                       TP degrees. Each cell reports operator sensitivity to GPU
+We first analyze the ideal energy-savings opportunity under
+                                                                                                                                                                                       frequency as one minus the minimum-to-maximum latency or
+both homogeneous and heterogeneous A/F configurations.
+                                                                                                                                                                                       energy ratio; darker colors indicate higher sensitivity.
+We further characterize A/F operators in terms of frequency
+sensitivity, energy efficiency under homogeneous provisioning,                                                                                                                         B. A/F Frequency Sensitivity in Performance and Energy
+and configuration overhead. Finally, we analyze the challenges
+                                                                                                                                                                                          We characterize the frequency sensitivity of Attention and
+of the scheduling algorithm and system design.
+                                                                                                                                                                                       FFN in terms of both latency and energy. By default, we set TP
+                                                                                                                                                                                       to 4 and the batch size to 64. Fig. 2(a) shows that the two op-
+A. Energy-Saving Opportunity of AFD
+                                                                                                                                                                                       erators respond differently to the same GPU frequency change
+   To estimate the ideal energy-saving opportunity, we scan                                                                                                                            across the prefill and decode phases. In decode, increasing the
+GPU frequencies across multiple latency SLOs, A/F pro-                                                                                                                                 GPU frequency from 210 MHz to 1410 MHz reduces Attention
+visioning configurations, and input/output workloads, using                                                                                                                            latency by 33.0%, but reduces FFN latency by 71.5%. In
+f requency × latency as a lightweight energy proxy. We set                                                                                                                             prefill, the same frequency increase reduces Attention and FFN
+each SLO to 1.0×–2.0× the maximum-frequency latency and                                                                                                                                latency by 60.5% and 83.4%, respectively. Fig. 2(b) reveals
+select the configuration with the lowest energy proxy value                                                                                                                            a distinct U-shaped energy response to frequency scaling. In
+among those satisfying the SLO.                                                                                                                                                        both prefill and decode, increasing frequency initially reduces
+   Fig. 1(a) shows substantial estimated SLO-constrained                                                                                                                               energy by shortening execution time, but eventually increases
+energy-saving opportunities under both homogeneous and                                                                                                                                 energy as power overhead dominates. Moreover, Attention and
+heterogeneous provisioning. Heterogeneous A/F provisioning                                                                                                                             FFN often reach their energy minima at different frequencies.
+creates the largest optimization opportunity, reducing energy                                                                                                                          Across the profiled configurations, Attention is energy-optimal
+proxy by up to 48.1% over homogeneous provisioning under                                                                                                                               at a lower frequency than FFN in 63.8% of cases, with an
+the same GPU budget. Fig. 1(b) further shows that PA, PF,                                                                                                                              average gap of 429 MHz. These results show that a single
+DA, and DF contribute markedly different fractions of the total                                                                                                                        GPU frequency cannot consistently match both the latency
+energy proxy across input/output workloads. Specifically, PA                                                                                                                           sensitivity and energy optima of Attention and FFN.
+contributes 0.4–13.8%, PF 1.7–40.2%, DA 13.1–36.4%, and                                                                                                                                Insight #2. A/F operators prefer different GPU frequen-
+DF 32.9–64.6% of total energy proxy. This variation suggests                                                                                                                           cies: their latency sensitivities and energy-optimal points
+that A/F optimization must jointly account for prefill and                                                                                                                             differ along U-shaped energy–frequency curves, making a
+decode behavior across diverse input/output workloads.                                                                                                                                 single shared frequency suboptimal.
+Insight #1. AFD creates significant energy-saving oppor-                                                                                                                                  We further characterize the frequency sensitivity of Atten-
+tunities: heterogeneous provisioning yields greater savings                                                                                                                            tion and FFN across batch sizes and TP degrees. For each
+than homogeneous provisioning, with PA, PF, DA, and DF                                                                                                                                 setting, we report the operator’s sensitivity to GPU frequency,
+contributing differently across workloads.                                                                                                                                             measured as one minus the minimum-to-maximum ratio of
+
+
+
+                                                                                                                                                                                   3
+                                                                                            50                                                                    Build TP comm group    Init inference engine                           TTFT              DVFS Switch   TPOT (AF)
+
+
+
+
+                                                                 Stall Energy Percent (%)
+                    5         P
+
+
+
+
+Latency F/A Ratio
+                                                                                            40                                                                    Materialize weight & KV cache                                          TTFT (AF)         TPOT
+                              D                                                                                                                              14
+                    4                                                                                                                                                                                                        500
+                                                                                            30                                                               12    1.3
+                    3
+                                                                                                                                                                              1.4                                            300
+                                                                                            20
+
+
+
+
+                                                                                                                                                                                                             Overhead (ms)
+                                                                                                                                                             10
+
+
+
+
+                                                                                                                                              Overhead (s)
+                    2
+                                                                                            10                                                                                                                               100
+                                                                                                                                                             8                            1.4
+                    1                                                                                                                                                                                                         75
+                                                                                            0                                                                6    11.1                                1.6
+                    0                                                                                                                                                         9.6                                            50
+                          1           2        4            8                                       1         2         4         8                          4                            5.4
+                                                                                                                                                                                                      3.2
+                              (a) Latency F/A Ratio By TP                                           (b) Stall Energy Percent By TP                                                                                           25
+                                                                                                                                                             2
+                                                                                            50                                                                                            1.5         2.0
+
+
+
+
+                                                                 Stall Energy Percent (%)
+                    5                                                                                                                                        0
+
+
+
+
+Latency F/A Ratio
+                                                                                                                                                                   TP1        TP2        TP4          TP8                          TP1               TP2           TP4         TP8
+                                                                                            40
+                    4                                                                                                                                                      (a) Instance Startup                                    (b) AF-Disaggregation & DVFS Overhead
+                                                                                            30
+                    3
+                                                                                            20
+                                                                                                                                              Fig. 5: A/F configuration overhead. (a) Instance startup over-
+                    2
+
+                    1
+                                                                                            10                                                head. (b) A/F transfer & DVFS switching overhead.
+                                                                                            0
+                    0
+                          1           4        16           64                                      1         4        16        64
+                                                                                                                                              groups, materializing weights and KV cache, and initializing
+                        (c) Latency F/A Ratio By Batch Size                                      (d) Stall Energy Percent By Batch Size       the inference engine. Across TP degrees, the initialization
+                                                                                                                                              time ranges from 12.6 s at TP=1 to 6.8 s at TP=8, decreasing
+Fig. 4: A/F latency imbalance and energy loss under homoge-
+                                                                                                                                              as more GPUs participate in parallel initialization. Fig. 5(b)
+neous provisioning across TP degrees and batch sizes.
+                                                                                                                                              shows that GPU frequency switching and A/F hidden-state
+latency or energy across frequencies. Fig. 3 shows that the                                                                                   transfer both introduce millisecond-scale overhead. Updating
+latency and energy sensitivity of both operators vary sub-                                                                                    GPU frequencies takes 4.7–44.1 ms as the number of GPUs
+stantially across batch sizes and TP degrees. Across settings,                                                                                on the same host increases from 1 to 8, due to serialized clock
+the energy sensitivity ranges from 0.29 to 0.79 for Attention                                                                                 updates in the NVIDIA driver. A/F hidden-state transfer adds
+and from 0.34 to 0.64 for FFN. The corresponding latency                                                                                      8–79 ms in prefill and 3–32 ms in decode. These costs are non-
+sensitivity ranges from 0.07 to 0.84 for Attention and from                                                                                   negligible relative to TTFT (126–492 ms) and TPOT (41 ms),
+0.46 to 0.85 for FFN. These large and operator-dependent                                                                                      indicating that switching and communication overhead must
+variations indicate that the optimal energy–latency frequency                                                                                 be amortized differently across phases.
+is runtime-dependent, making a fixed per-operator frequency                                                                                   Insight #5. A/F configuration must be overhead-aware:
+suboptimal across batch sizes and TP degrees.                                                                                                 seconds-scale TP-layout reconfiguration discourages fine-
+Insight #3. A/F operators require dynamic GPU frequen-                                                                                        grained layout changes, while millisecond-scale DVFS
+cies: their latency and energy optima shift across runtime                                                                                    switching and A/F communication must be amortized
+configurations, including batch size and TP degree, making                                                                                    differently across prefill and decode.
+fixed per-operator frequencies suboptimal.
+                                                                                                                                                                                            IV. AF LEX D ESIGN
+C. Energy Inefficiency under Homogeneous A/F Provisioning                                                                                        Guided by the insights from § III, we design AFlex, an
+   We characterize the A/F latency ratio and wasted energy                                                                                    operator-level disaggregated energy-management framework
+under homogeneous A/F provisioning across TP degrees and                                                                                      for LLM serving. AFlex follows four design principles. (1) It is
+batch sizes. Fig. 4(a) and (c) show that homogeneous pro-                                                                                     operator-aware, exposing PA, PF, DA, and DF as separate exe-
+visioning cannot maintain a stable A/F balance across TP                                                                                      cution and frequency-control domains for finer-grained control
+degrees and batch sizes. The FFN-to-Attention latency ratio                                                                                   than unified GPU frequency scaling. (2) It is jointly optimized
+ranges from 0.43 to 5.30, deviating substantially from the                                                                                    and SLO-aware, using one ILP over the four operator-phase
+balanced value of 1. As a result, a fixed resource allocation                                                                                 pools to select energy-efficient configurations under TTFT and
+can leave one side idle while the other dominates step latency.                                                                               TPOT constraints. (3) It separates resource planning from
+Fig. 4(b) and (d) show that this imbalance directly increases                                                                                 runtime control, using coarse-grained orchestration for SLO
+energy consumption. The resulting bubble time accounts for                                                                                    feasibility and runtime DVFS for per-operator slack recov-
+19.7–75.7% of the pipeline step, leading to 1.1–30.6% energy                                                                                  ery. (4) It supports coordinated operator-phase reconfiguration
+loss under homogeneous provisioning. Thus, adaptive provi-                                                                                    under fluctuating loads, distinguishing lightweight frequency
+sioning is not only a latency optimization but also necessary                                                                                 transitions from heavier TP adjustments to bound overheads.
+for SLO-constrained energy minimization.                                                                                                         To our knowledge, AFlex is the first LLM serving frame-
+Insight #4. Homogeneous A/F provisioning is suboptimal:                                                                                       work to combine operator-disaggregated execution with in-
+A/F balance shifts across TP degrees and batch sizes,                                                                                         dependent GPU frequency scaling for Attention and FFN.
+causing pipeline bubbles and energy loss that require                                                                                         Unlike existing energy-management frameworks [4], [14],
+dynamic heterogeneous provisioning.                                                                                                           [30], AFlex exploits operator-level DVFS sensitivity that varies
+                                                                                                                                              across phases, sequence lengths, and batch sizes. It lowers the
+D. A/F Configuration Overhead                                                                                                                 frequency of less sensitive operators, reducing energy without
+   We characterize A/F configuration overhead from instance                                                                                   violating TTFT or TPOT constraints.
+startup, hidden-state transfer, and DVFS switching. Fig. 5(a)                                                                                 Architecture. Fig. 6 shows the AFlex architecture, which
+shows that A/F TP-layout reconfiguration introduces non-                                                                                      comprises a global scheduler, an AFD data plane, and a local
+negligible overhead, including rebuilding TP communication                                                                                    DVFS controller. The global scheduler has two components.
+
+
+
+                                                                                                                                          4
+                                         Global Scheduler                                                                                                             𝐴𝑇𝑇𝑁
+                                                                                                          𝑨𝒕𝒑𝟐 𝑭𝒕𝒑𝟐                                                   𝐹𝐹𝑁
+             Profiling and Predictor (§IV-A)                    Global Resource Controller (§IV-B)
+
+
+   Model         Load
+                                                                              Workload    Resource        𝑨𝒕𝒑𝟒 𝑭𝒕𝒑𝟒
+   Profile      Profile                                                        Monitor    Provision
+                               E. Table Perf. Predictor             Reqs
+
+                                                                                                          𝑨𝒕𝒑𝟏 𝑭𝒕𝒑𝟒
+                                          Inference Instances
+                                                                                                                      GPU0          GPU1            GPU2           GPU3
+                                               LLM Engine
+
+                                     Local DVFS Controller (§IV-D)                                        Fig. 7: Independent A/F TP reconfiguration with incremental
+      PA Controller             PF Controller          DA Controller             DF Controller            weight resharding. AFlex scales (tp A , tp F ) from (2, 2) to
+                                   𝑓                                      𝑓                               (4, 4) by reusing resident shards, and then reduces tp A to 1.
+        Status
+                              ATTN                                  FFN
+                                        AFD Data Plane (§IV-C)
+                                                                                                          B. Global Resource Controller
+      GPU1            GPU2         GPU3          GPU4           …      GPU1             GPU2                 The Global Resource Controller periodically adapts cluster
+                            ATTN-M                                              FFN-N
+                                                                                                          configurations to workload drift through three components: a
+                                                                                                          workload monitor that tracks health and provisioning pressure,
+                          Fig. 6: The architecture of AFlex.                                              a resource orchestrator that solves an ILP for the minimum-
+First, the profiling and prediction module performs offline                                               energy feasible configuration, and a runtime reconfiguration
+profiling and generates an energy table and a performance                                                 engine that applies the configuration with minimal disruption.
+predictor. Second, the global resource controller monitors                                                Workload Monitor. The Workload Monitor tracks cluster
+workload changes and adjusts resource provisioning based on                                               health every 300 s and triggers reconfiguration when any of
+these models. It periodically solves a joint ILP to determine                                             the following four cases occur:
+the GPU allocation, TP degree, and baseline frequencies for                                               • SLO violation: a non-negligible fraction of requests exceeds
+each operator pool under SLO constraints. The AFD data plane                                                 the TTFT or TPOT target, indicating that the current provi-
+separates Attention and FFN execution into distinct operator                                                 sioning lacks sufficient effective capacity, especially when
+pools. The PA and PF pools serve the prefill phase under the                                                 assigned GPUs already run at maximum frequency.
+TTFT constraint, whereas the DA and DF pools serve the                                                    • A/F imbalance: the utilization gap between Attention and
+decode phase under the TPOT constraint. Within each phase,                                                   FFN pools within a phase, defined as |UA − UF |, exceeds a
+Attention and FFN units are connected through layerwise                                                      threshold, indicating that the current operator-level resource
+hidden-state transfers. The local DVFS controller manages the                                                allocation is inefficient.
+PA, PF, DA, and DF controllers, which adjust per-operator                                                 • P/D phase skew: the utilization gap between prefill and
+frequencies based on runtime status and SLO constraints.                                                     decode phases, defined as |UP − UD |, exceeds a threshold,
+                                                                                                             indicating that the current phase-level resource allocation no
+A. Operator-Level Profiling and Prediction                                                                   longer matches demand.
+   To capture operator-specific characteristics, AFlex profiles                                           • Workload shift: the Kullback-Leibler (KL) divergence be-
+
+A/F operators in different configurations and trains lightweight                                             tween the current input/output length distribution and the
+predictors to estimate their latency and energy consumption.                                                 workload profile used in the most recent ILP optimization
+Profiling. AFlex collects these profiles offline on the target                                               exceeds a threshold, indicating that the current provisioning
+GPU platform across the P/D phase by sweeping TP degree,                                                     is based on stale workload assumptions.
+GPU frequency, batch size, and sequence length. Each profile                                              Resource Orchestrator. The Resource Orchestrator jointly
+entry records the measured latency and GPU energy con-                                                    provisions the prefill and decode A/F pools. To adapt to
+sumption of an Attention or FFN operator under a specific                                                 workload changes, it periodically selects the number of A/F
+configuration. Under tensor parallelism, operator latency is                                              pairs, TP degrees, and baseline GPU frequencies that minimize
+determined by the slowest rank in the TP group, while energy                                              energy subject to GPU, memory, latency, and throughput
+consumption is aggregated across all participating GPUs.                                                  constraints. Let c ∈ {P, D} denote the prefill or decode phase
+Because Attention and FFN execute in disaggregated resource                                               and x ∈ {A, F } denote the Attention or FFN pool. Phase
+pools, AFlex separately profiles hidden-state transfers between                                           c contains kc active A/F pairs, indexed by i ∈ {1, . . . , kc }.
+the two pools to capture their communication overhead.                                                    The orchestrator configures pool x in pair i using its TP
+                                                                                                                     (i)                            (i)
+Prediction. AFlex trains lightweight regression models on the                                             degree tp cx and baseline frequency fcx . For each candidate
+offline profiles to predict operator latency and energy. For each                                         configuration and representative workload r ∈ Rc , the orches-
+operator, AFlex builds separate latency and energy predictors                                             trator estimates the interval energy Ex (tp, f ), peak per-GPU
+                                                                                                                                                                 (i)
+that take GPU frequency, batch size, sequence length, and TP                                              memory Mem(i)   cx (r, tp), per-layer compute latency tcx (r), and
+                                                                                                                                             c,(i)
+degree as input features. We use gradient-boosted decision                                                A/F communication latency tcomm (r). It also estimates the
+trees to capture non-linear feature interactions while keep-                                              sustainable throughput µc (·), accounting for pipeline imbal-
+ing inference overhead low. These models guide the global                                                 ance and communication overhead. We denote the available
+resource controller and local DVFS controller in selecting                                                GPU count by G, usable memory per GPU by CGPU , model
+energy-efficient configurations under SLO constraints.                                                    depth by L, workload intensity of phase c by λc , and capacity
+
+
+
+                                                                                                      5
+                                                       Sender                   Receiver       pool, while new sequences are routed to the target pool;
+  NIC    .. NIC                 NIC    .. NIC          (TP=4)                    (TP=2)
+                    Affinity                                              ℎ#
+                                                                            2
+                                                                                               the original pool is retired after its sequences complete. In
+                   Direct-NIC
+                                                                                               contrast, the stateless FFN pool can switch to its target TP
+ Accelerator                    Accelerator                       NIC-1                        layout at the next iteration boundary.
+    ATTN
+                                                                                                  Fig. 7 illustrates two consecutive reconfigurations, where
+                                      FFN
+                                                                                               each A/F layout is represented as (Attention TP degree, FFN
+    H state         Direct          H state
+                                                                 NIC-2            HBM          TP degree). AFlex first scales both pools from Atp2 Ftp2
+              (a) Transfer Engine                       (b) Heter. TP Affinity Mul-NICs        to Atp4 Ftp4 by repartitioning the existing weight shards,
+Fig. 8: Placement-aware hidden-state transfer in AFlex: (a)                                    retaining those on existing GPUs, and transferring only those
+bidirectional hidden-state transfer across the A/F boundary and                                required by newly added GPUs. It then scales down only
+(b) NIC-affine transfer across heterogeneous TP groups.                                        Attention from TP degree 4 to 1, consolidating its weights
+margin by ϵ. The orchestrator minimizes total A/F energy                                       onto one GPU while keeping the FFN TP degree at 4.
+while limiting the total allocation to G GPUs and the per-GPU                                  C. AFD Data Plane
+memory footprint to CGPU . It also requires each A/F pair to
+satisfy its per-layer TTFT or TPOT budget and each phase to                                       To minimize the communication overhead introduced by
+sustain (1 + ϵ)λc throughput. We formulate the optimization                                    AFD, AFlex uses an AFD Data Plane that manages request
+in Eq. 1 as follows:                                                                           metadata, per-layer hidden-state transfers, and microbatch
+                                                                                               scheduling. We next describe its placement-aware data path,
+                                                                                               interleaved A/F pipeline, and DVFS execution model.
+                        kc 
+                                                                                               Placement-aware A/F Data Path. As shown in Fig. 8(a), the
+                                                                     
+                                       (i)   (i)           (i)   (i)
+              X         X
+ min                            EA (tp cA , fcA ) + EF (tp cF , fcF ) (1a)
+                                                                                               AFD Data Plane provides a unified interface for bidirectional
+           c∈{P,D} i=1
+                                                                                               hidden-state transfers at each A/F boundary. The Attention
+           X                 Xkc               (i)   (i)
+                                                            
+                                                                                               group sends outputs to the FFN group, which returns hidden
+  s.t.                                      tp cA + tp cF       ≤G                  (1b)
+             c∈{P,D}         i=1                                                               states for the next layer. AFlex selects intra-node or cross-
+           Mem(i)
+              cx  (r, tp (i)
+                         cx ≤ CGPU
+                             )                                                      (1c)       node transfer based on group placement. For cross-node
+                                                   TTFTSLO (r)                                 placement, Fig. 8(b) shows how AFlex supports heterogeneous
+            (i)           (i)
+           tP A (r) + tP F (r) + tP,(i)
+                                  comm (r) ≤                   (1d)                            TP configurations without requiring every rank to transfer the
+                                                        L
+                                                   TPOTSLO (r)                                 full activation. It partitions local ranks into network interface
+            (i)        (i)
+           tDA (r) + tDF (r) + tD,(i) comm (r) ≤               (1e)                            card (NIC) affine groups and selects one representative from
+                                                         L
+           Xkc            (i)     (i)    (i)  (i)
+                                                                                               each group to send a distinct activation shard. The receiver
+                   µc (tp cA , tp cF , fcA , fcF ) ≥ (1 + ϵ)λc  (1f)                           reassembles and distributes the complete activation through an
+                  i=1
+   To solve this constrained optimization problem efficiently,                                 intra-node collective. This design transfers shards in parallel
+AFlex formulates it as an ILP problem over a bounded set of                                    across NICs while keeping inter-node traffic independent of
+candidate A/F-pair slots. Each active slot uses binary variables                               the separately configured tpA and tpF .
+                                                                                               Interleaved A/F Pipeline. AFD forms a two-stage pipeline
+to select its TP degree and frequency configuration. Since the
+                                                                                               within each transformer layer, where Attention sends hidden
+profiled latency, memory footprint, energy consumption, and
+                                                                                               states to FFN and FFN returns its output to the next Attention
+throughput are constants, both the objective and constraints
+                                                                                               layer; although standard layer-wise microbatching overlaps the
+remain linear. AFlex further reduces the search space by
+                                                                                               two GPU pools, it creates pipeline bubbles between layers.
+pruning configurations that violate memory or conservative
+                                                                                               AFlex reduces these bubbles through an interleaved schedule
+SLO constraints, poorly balanced A/F execution, and Pareto-
+                                                                                               that allows each microbatch to proceed once its dependencies
+dominated configurations, enabling the ILP to be solved within
+                                                                                               are satisfied. To adapt this schedule to dynamic serving loads,
+each replanning interval.
+                                                                                               AFlex uses the following mechanisms:
+Runtime Reconfiguration Engine. The Runtime Reconfigu-
+ration Engine applies new resource allocations without inter-                                  • Dynamic microbatch depth M : AFlex selects the profiled
+
+rupting online serving. It prepares the weight shards and com-                                    microbatch depth with the lowest predicted latency for the
+munication groups for the target A/F pools in the background                                      current workload and A/F configuration.
+while the current pools continue serving requests, and redirects                               • Adaptive request batching: Given M , AFlex selects the
+traffic only after the target pools are ready. To reduce weight-                                  request batch size with the shortest predicted latency using
+loading overhead, the engine incrementally constructs each                                        profiled Attention/FFN latency curves.
+target TP layout by first retaining or repartitioning weights on                                  To account for communication overhead, AFlex incorpo-
+the target GPUs, then fetching missing shards from peer GPUs                                   rates hidden-state transfer into the A/F execution timeline:
+on the same node, and finally loading the remaining shards
+                                                                                                                (
+                                                                                                                   tA + tF + tcomm ,             M =1
+from host memory. AFD allows Attention and FFN to be                                                   tlayer =                                              (2)
+                                                                                                                   max(tA , tF ) + tcomm /M, M ≥ 2.
+reconfigured independently, but their transition policies differ
+because only Attention maintains per-sequence KV caches.                                       As shown in Eq. (2), when M = 1, Attention, transfer, and
+Active sequences therefore remain on the original Attention                                    FFN execute serially. When M ≥ 2, A/F overlap across con-
+
+
+
+                                                                                           6
+              Idle GPU SM           GPU Bubble          r! ~ 𝑟#         r$%" ~ 𝑟&             Algorithm 1: Window-Based Decode DVFS
+                        (a) Dynamic microbatch depth               (b) Adaptive                Input : Decode state D; iteration time titer ; TPOT
+         L!           L"                 L!        L"              A/F batching
+  ATTN
+                                 Low                        High                                         SLO τ ; batch-size threshold δb ; # of
+                                 load                       load   L!         L"
+                                                                                                         microbatches M ; window size W ;
+   FFN
+                                                                                                         controller state S = (f , w, blast )
+         M=1: Medium Bubble,             M=1: Large Bubble,
+         Medium GPU Efficiency!          High GPU Efficiency!                                  Output: Updated controller state S
+         L!         L"                    L!     L"                                          1 w ← w + 1;
+                             Wasted                     Saved
+  ATTN                                                             L!
+                              Time                      Time                                 2 ∆b ← |b(D) − blast |/ max(blast , 1);
+                                                                                Saved
+   FFN                                                                          Time         3 if titer < τ ∧ ∆b < δb ∧ w < W then
+              M=2: Small Bubble,         M=2: Small Bubble,                                  4     return (f , w, blast );
+  Timeline    Low GPU Efficiency!        High GPU Efficiency!
+                                                                                               // Find energy-minimal frequency pair
+Fig. 9: The interleaved A/F pipeline in AFlex. AFlex adapts                                  5 Fτ ← f ′ ∈ FDA × FDF t̂(D, M, f ′ ) ≤ τ ;
+the microbatch depth (M) to the serving load and balances the                                6 if Fτ = ∅ then
+work of concurrent A/F stages to reduce GPU idle time.                                       7     f ← (fmax , fmax );
+secutive microbatches, making the slower stage the compute                                   8     return (f , 0, b(D));
+bottleneck and amortizing transfer cost.                                                       // Compute the optimal frequency pair
+   Fig. 9 illustrates AFlex’s interleaved A/F pipeline. Under                                9 f ∗ ← arg minf ′ ∈Fτ Ê(D, f ′ );
+low load in Fig. 9(a), the batch is too small to fully utilize                              10 if t̂(D, M, f ) > τ then
+the GPU streaming multiprocessors. Although increasing M                                    11     f ← f ∗;
+from 1 to 2 enables A/F overlap, splitting the small batch                                  12 else
+further reduces GPU utilization, and the resulting computation                                     // Lazily update the frequency
+overhead outweighs the reduction in pipeline bubbles; thus,                                 13     if t̂(D, M, f ∗ ) + Tswitch /W ≤ τ then
+M = 1 achieves lower latency. Under high load in Fig. 9(a),                                 14         f ← f ∗;
+microbatches are large enough to sustain high GPU utilization.
+Once Fℓ,i completes, the scheduler immediately launches                                     15   return (f , 0, b(D));
+Aℓ+1,i without waiting for the remaining microbatches in layer
+ℓ, allowing a larger M to reduce pipeline bubbles with minimal                              frequencies are considered when needed to satisfy the SLO.
+computation overhead. Fig. 9(b) further shows how adaptive                                  For each candidate, the predictor estimates Attention and FFN
+request batching balances concurrent Fℓ,i and Aℓ,i+1 stages,                                latency and energy for the current batch shape (§IV-A). The
+reducing GPU idle time.                                                                     A/F pipeline model then computes the execution time (§IV-C),
+                                                                                            using the serial bound when M = 1 and accounting for
+D. Local DVFS Controller                                                                    A/F overlap when M ≥ 2. A candidate is feasible if the
+   The Local DVFS Controller refines the Global Scheduler’s                                 predicted time to complete the remaining layers, including
+plan at millisecond granularity by adjusting GPU frequencies                                frequency-switching overhead, fits within s. AFlex selects the
+according to the runtime batch size, active request count,                                  feasible pair with the lowest predicted energy; this search is
+and microbatch depth. AFlex exposes four operator-phase fre-                                inexpensive because the hardware exposes only a small set
+quency domains, PA, PF, DA, and DF, enabling the controller                                 of frequencies. The selected pair also indicates whether the
+to exploit the distinct frequency sensitivities of A/F while                                global plan remains adequate. If the lowest-energy feasible
+satisfying TTFT and TPOT SLOs. Because GPU frequency                                        pair exceeds the Global Scheduler’s baseline, AFlex applies
+switching incurs non-negligible overhead, the controller ac-                                it to protect TTFT and reports the escalation to the Workload
+counts for this cost when determining the adjustment interval.                              Monitor (§IV-B). If no pair is feasible, AFlex falls back to
+We next describe the DVFS Controller from the prefill and                                   (fmax , fmax ) and reports the infeasibility. Persistent above-
+decode phases.                                                                              baseline or maximum-frequency operation indicates that the
+Prefill DVFS. For prefill, AFlex minimizes predicted batch                                  global plan may have become stale.
+energy under the TTFT SLO by selecting a PA/PF frequency                                    Decode DVFS. For decode, AFlex selects DA/DF frequen-
+pair before launch and keeping it fixed throughout the forward                              cies to minimize per-token energy under the TPOT SLO.
+pass. For the current batch B, we define the tightest remain-                               Continuous batching may change the active batch at every
+ing TTFT budget: s = minr∈B (TTFTSLO (r) − Queue(r)),                                       iteration boundary, requiring frequent adaptation. However,
+where Queue(r) is the time from the arrival of request r until                              decode iterations often last only a few milliseconds, making
+batch B begins execution.                                                                   per-iteration frequency switching prohibitively expensive.
+   AFlex selects the discrete frequency pairs supported by the                                 The following equation sets the window size using the
+hardware based on the TTFT budget s, the current PA/PF                                      recent average iteration latency, so each window spans at
+setting, the Global Scheduler’s baseline pair, and the micro-                               least Wmin iterations and approximately ten switching times:
+batch depth M . The baseline serves as a reference rather than                              W = max(Wmin , round(κTswitch /t̄iter )), where Tswitch is the
+a hard bound: lower frequencies save energy, while higher                                   frequency-switching latency, t̄iter is the most recent decode
+
+
+
+                                                                                        7
+iteration latency, and κ controls the amortization horizon.               SGLang scheduler processes that coordinate via ZMQ [37].
+   Algorithm 1 presents our window-based Decode DVFS                      Hidden states are transferred across nodes through UCX-
+algorithm, which selects an energy-efficient DA/DF frequency              Py [32] over GPUDirect RDMA and within a node through
+pair under the TPOT SLO. At each decode iteration, AFlex up-              CUDA IPC and cudaMemcpyPeer over NVLink. To make
+dates the window state and computes the relative change                   inter-node traffic independent of the TP degree, sender ranks
+in batch size (Lines 1-2). It retains the current pair while              partition the hidden states into disjoint token shards and
+the window remains active, the relative batch-size change                 transmit one shard independently. The receiving ranks then
+is below the threshold δb , and the iteration time remains                perform all_gather within each node to reconstruct the
+within τ ; otherwise, it triggers a new search to respond to              complete hidden states.
+workload changes or an approaching TPOT limit (Lines 3-
+4). Once triggered, AFlex uses the A/F pipeline model to                                        VI. E VALUATION
+predict the latency and energy of each supported pair, forms
+the TPOT-feasible set Fτ , and selects its lowest-energy pair f ∗         A. Experiment Setup
+(Lines 5 and 9). If Fτ is empty, it falls back to the maximum-            Hardware and Software Configuration. We conduct the
+frequency pair for best-effort SLO protection (Lines 6-8).                main experiments on two NVIDIA A800 servers and scale
+AFlex applies f ∗ immediately if the current pair can no longer           to four servers for the scalability study. Each server has eight
+satisfy TPOT (Lines 10-11); otherwise, it switches lazily only            NVIDIA A800-80GB GPUs connected by 400 GB/s NVLink,
+when the predicted latency, including the amortized switching             an 800 Gbps inter-node network, a 128-core 2.50 GHz Intel
+delay Tswitch /W , remains within τ (Lines 13-14). Finally,               Xeon Platinum CPU, and 1 TB DRAM. The software stack
+AFlex resets the window state for the next decision (Line 15).            uses Ubuntu 22.04 LTS and CUDA 12.4.
+                     V. I MPLEMENTATION                                   Models and Workloads. We evaluate AFlex using Qwen3-
+                                                                          32B [31] and Mixtral-8×7B [18] as representative dense and
+   We implement AFlex atop SGLang [38]. AFlex consists of
+                                                                          mixture-of-experts (MoE) models, respectively. These models
+a profiling module, a scheduling control plane, and an AFD
+                                                                          exhibit different computation and communication characteris-
+data plane, comprising approximately 15K SLOC of Python
+                                                                          tics, allowing us to evaluate AFlex across model architectures.
+and 1K SLOC of C++.
+                                                                             We use two representative production traces from Azure [3],
+Profiling module. We collect A/F latency and energy profiles
+                                                                          namely Coding and Conversation, for the end-to-end evalua-
+by sweeping TP degree, GPU frequency, batch size, and
+                                                                          tion. The Coding trace contains requests with relatively long
+sequence length, measuring GPU energy with NVML [19].
+                                                                          input contexts and short outputs, whereas the Conversation
+Based on these profiles, we use scikit-learn [24] to train
+                                                                          trace has shorter input contexts and more variable output
+separate latency and energy predictors for each A/F role, as
+                                                                          lengths. In addition, we construct four controlled workloads
+well as an interleaved pipeline model for decode. The trained
+                                                                          that cover different combinations of prefill and decode de-
+models are serialized and loaded at startup, enabling low-
+                                                                          mands: Question Answering (QA, 128 input and 64 output
+overhead queries by the two-level control plane.
+                                                                          tokens), Retrieval-Augmented Generation (RAG, 4096 input
+Scheduling control plane. The scheduling control plane
+                                                                          and 64 output tokens), Chatbot (128 input and 1024 output
+comprises the Global Resource Controller and the Local DVFS
+                                                                          tokens), and Summary (4096 input and 1024 output tokens).
+Controller. The Global Resource Controller is implemented
+                                                                          These workloads enable a systematic evaluation of AFlex un-
+as a lightweight background process comprising a Workload
+                                                                          der diverse input/output characteristics.
+Monitor, a Resource Orchestrator, and a Reconfiguration En-
+                                                                          Metrics and Methodology. To quantify the energy savings
+gine. The Workload Monitor tracks SLO violations, resource
+                                                                          achieved by AFlex while satisfying latency SLOs, we use
+utilization, tail latency, and request load. It triggers replanning
+                                                                          energy per token, defined as the ratio of energy consumed by
+when it detects sustained SLO violations, A/F imbalance, P/D
+                                                                          all GPUs to the total number of input and output tokens, as
+phase skew, or workload shifts. Using the profiling models,
+                                                                          the primary energy-efficiency metric and report P90 TTFT and
+the Resource Orchestrator selects the minimum-energy A/F
+                                                                          TPOT to assess SLO compliance. We measure GPU energy
+configuration satisfying memory and SLO constraints. The Re-
+                                                                          using NVML, calculate energy per token, and vary request
+configuration Engine updates A/F slots, reinitializes the NCCL
+                                                                          rates to evaluate the systems under different serving loads.
+communicators for affected TP groups, and loads the required
+                                                                          Unless otherwise specified, we set the P90 latency SLOs for
+weight shards, while frequency-only changes are applied in
+                                                                          TTFT and TPOT to 400 ms and 120 ms, respectively.
+place. At runtime, the Local DVFS Controller independently
+adjusts four operator pool frequencies via NVML [19].                     Baseline Systems. We compare AFlex against four baselines
+AFD data plane. Each worker initially loads only its role-                covering colocated serving, P/D disaggregation, and different
+specific and shared weights and skips the inactive operator               GPU frequency-control granularities:
+during execution. The Reconfiguration Engine loads missing                • SGLang [38]: a P/D-colocated serving system without adap-
+
+weight shards on demand when the target A/F configuration                    tive GPU frequency control.
+requires a worker to assume a different role or TP degree.                • DynamoLLM [30]: a DVFS-enabled P/D-colocated serving
+The PA, PF, DA, and DF pools are implemented as separate                     system that dynamically adjusts GPU frequencies.
+
+
+
+                                                                      8
+                                  SGLang        DynamoLLM                             DistServe                         BiScale          AFlex                                                SGLang               DynamoLLM                            DistServe                                BiScale               AFlex
+
+
+
+
+Energy per Token (J)                                                                                                                                      Energy per Token (J)
+                       1.2                                          450                                           150                                                            0.6                                               450                                                     150
+
+
+
+
+                                                    P90 TTFT (ms)                                 P90 TPOT (ms)                                                                                                    P90 TTFT (ms)                                           P90 TPOT (ms)
+                                                                          SLO=400ms                                                                                                                                                      SLO=400ms
+                       0.9                                                                                                                                                       0.5
+                                                                    300                                           100 SLO=120ms                                                                                                    300                                                     100 SLO=120ms
+                       0.6                                                                                                                                                       0.3
+                                                                    150                                            50                                                                                                              150                                                      50
+                       0.3                                                                                                                                                       0.2
+
+                        0                                             0                                             0                                                             0                                                  0                                                       0
+                             2     4       8   16                         2     4      8     16                         2     4     8       16                                         2       4         8    16                         2        4         8         16                         2       4         8         16
+                             (a) Energy per Token                              (b) TTFT                                       (c) TPOT                                                 (a) Energy per Token                                   (b) TTFT                                                  (c) TPOT
+
+Fig. 10: End-to-end performance under the Azure Conversa-                                                                                              Fig. 11: End-to-end performance under the Azure Coding
+tion trace: (a) Energy per token, (b) P90 TTFT, and (c) P90                                                                                            trace: (a) Energy per token, (b) P90 TTFT, and (c) P90 TPOT
+TPOT as the RPS increases.                                                                                                                             as the RPS increases.
+• DistServe [39]: a P/D-disaggregated serving system without
+  adaptive GPU frequency control.                                                                                                                                                          DynamoLLM           BiScale                       AFlex               PA                        PF           DA             DF
+
+
+
+
+                                                                                                                                                     GPU Frequency (MHz)
+                                                                                                                                                                                 1500
+• BiScale [4]: a DVFS-enabled P/D-disaggregated serving                                                                                                                          1200
+  system with phase-level GPU frequency control.                                                                                                                                  900
+                                                                                                                                                                                  600
+B. End-to-End Energy Efficiency under Production traces                                                                                                                           300
+                                                                                                                                                                                                   RPS=2                             RPS=4                        RPS=8                                    RPS=16
+   We first evaluate AFlex using production traces at 2, 4, 8,                                                                                                                          0s                    25s                                     50s                                        75s                        100s
+                                                                                                                                                                                                                                    (a) DVFS-Enabled Systems
+and 16 requests per second (RPS). Figs. 10 and 11 report                                                                                                                         1500                                                                 1500
+                                                                                                                                                                                 1200                                                                 1200
+energy per token, P90 TTFT, and P90 TPOT.                                                                                                                                         900                                                                  900
+
+
+
+
+                                                                                                                                                     GPU Frequency (MHz)
+Coarse-grained DVFS provides limited energy savings.                                                                                                                              600                                                                  600
+                                                                                                                                                                                  300                                                                  300
+Fig. 10(a) shows the energy per token under the Conversation                                                                                                                                 RPS=2    RPS=4    RPS=8                     RPS=16                  RPS=2                     RPS=4       RPS=8   RPS=16
+                                                                                                                                                                                        0s         25s       50s                    75s       100s          0s         25s                        50s        75s            100s
+trace. Compared with SGLang, DynamoLLM reduces energy                                                                                                                                                (b) AFlex — PA                                                                   (c) AFlex — PF
+per token by at most 28.8%, and the reduction decreases to                                                                                                                       1500                                                                 1500
+                                                                                                                                                                                 1200                                                                 1200
+27.6% at 16 requests/s because its shared frequency setting                                                                                                                       900                                                                  900
+cannot capture the heterogeneous frequency sensitivities of                                                                                                                       600                                                                  600
+                                                                                                                                                                                  300                                                                  300
+different execution phases. BiScale exhibits a similar limita-                                                                                                                               RPS=2    RPS=4    RPS=8                     RPS=16                  RPS=2                     RPS=4       RPS=8   RPS=16
+                                                                                                                                                                                        0s         25s       50s                    75s       100s          0s         25s                        50s        75s            100s
+tion, reducing energy by only 0.3%–6.0% relative to DistServe                                                                                                                                        (d) AFlex — DA                                                                  (e) AFlex — DF
+because all stages within each phase still share the same                                                                                              Fig. 12: GPU frequency timelines for Coding trace on 16
+frequency. In contrast, DistServe reduces energy per token                                                                                             GPUs across two nodes.
+by up to 43.0% over SGLang despite not using adaptive
+DVFS, suggesting that P/D disaggregation exposes additional                                                                                            Overall, while satisfying both latency SLOs across all evalu-
+opportunities for energy-efficient resource allocation.                                                                                                ated RPS, AFlex reduces energy per token by 19.6%–46.8%
+Fine-grained disaggregation and DVFS are complemen-                                                                                                    relative to the best-performing baseline.
+tary. By combining AFD with fine-grained resource provision-                                                                                           Fine-grained control unlocks greater frequency-reduction
+ing and DVFS, AFlex independently adapts the GPU allocation                                                                                            opportunities. We next examine GPU-frequency timelines
+and frequency of PA, PF, DA, and DF. Consequently, it                                                                                                  under the Coding trace as RPS increases. Fig. 12 (a) compares
+achieves the lowest energy per token at every RPS under                                                                                                AFlex’s frequency timeline with those of the two DVFS-
+the Conversation trace, outperforming the best-performing                                                                                              enabled baselines. SGLang and DistServe are omitted because
+baseline by up to 28.5%. Fig. 11(a) shows a similar trend under                                                                                        they consistently run all GPUs at the maximum frequency
+the Coding trace. Although its longer input contexts introduce                                                                                         of 1410 MHz. The P/D-colocated DynamoLLM forces both
+substantially more prefill computation and increase energy                                                                                             phases to share a frequency high enough for compute-intensive
+consumption across all systems, AFlex consistently achieves                                                                                            prefill, leaving little room for frequency reduction. BiScale
+the lowest energy per token. Across the two production traces,                                                                                         disaggregates P/D and averages 1357 MHz and 966 MHz for
+AFlex reduces energy per token by up to 49% over DistServe                                                                                             prefill and decode, respectively, but its phase-level control
+and 48% over DynamoLLM.                                                                                                                                cannot exploit operator-specific slack for further frequency
+AFlex preserves latency SLOs while reducing energy.                                                                                                    reduction. In contrast, AFlex reduces the overall average GPU
+Fig. 10(b) shows the corresponding P90 TTFT. P/D disaggre-                                                                                             frequency to 530 MHz, as indicated by the red dashed line.
+gation allows DistServe to substantially reduce TTFT com-                                                                                                 Figs. 12(b)–(e) reveal the reason: PA generally operates
+pared with SGLang. In contrast, DynamoLLM and BiScale                                                                                                  at a higher frequency because long inputs disproportionately
+increase TTFT relative to their respective non-DVFS baselines                                                                                          increase its latency relative to PF, making it the bottleneck of
+due to lower GPU frequencies. Despite achieving the largest                                                                                            the prefill pipeline. AFlex exploits the resulting pipeline slack,
+energy savings, AFlex keeps P90 TTFT below 302 ms at every                                                                                             enabling PF to run at a lower frequency without reducing
+RPS. Fig. 10(c) further shows that AFlex maintains P90 TPOT                                                                                            pipeline throughput. Meanwhile, the short outputs tend to keep
+below 97 ms, satisfying the TPOT SLO across all evaluated                                                                                              decode batches small under low load, reducing the frequency
+loads. Under the Coding trace in Fig. 11, AFlex similarly keeps                                                                                        sensitivity of DA and DF. By tuning each stage independently,
+P90 TTFT and TPOT below 265 ms and 102 ms, respectively.                                                                                               AFlex reduces the average frequencies of PA, PF, DA, and DF
+
+
+
+                                                                                                                                                 9
+                                                         SGLang       DynamoLLM              DistServe     BiScale      AFlex                                   SGLang           DynamoLLM     DistServe        BiScale       AFlex
+
+
+
+
+                                                                                                                                   Energy per Token (J)
+                                                                                                                                                          0.4                                0.2
+
+
+
+
+Energy per Token (J) Energy per Token (J)
+                                             8                                          2
+                                                                                                                                                          0.3
+                                             6                                         1.5
+                                                                                                                                                          0.2                                0.1
+                                             4                                          1
+                                                                                                                                                          0.1
+                                             2                                         0.5
+                                                                                                                                                           0                                  0
+                                             0                                          0                                                                        1           2          4            1           2        4
+                                                  2           4         8         16          2          4         8        16                                       (a) Conversation                      (b) Coding
+                                                      (a) QA(128-input/64-output)            (b) Chatbot(128-input/1024-output)
+                                            0.4                                        0.6
+
+                                            0.3
+                                                                                                                                       Fig. 14: Energy per token scaling from one to four nodes at
+                                                                                       0.4
+                                            0.2
+                                                                                                                                       8 RPS per node (a) Conversation (b) Coding.
+                                                                                       0.2
+                                            0.1
+                                                                                                                                                                SGLang           DynamoLLM     DistServe        BiScale       AFlex
+
+
+
+
+                                                                                                                                   Energy per Token (J)
+                                             0                                          0                                                                 0.8                                0.6
+                                                  2         4         8        16           2       4         8         16
+                                                   (c) RAG(4096-input/64-output)         (d) Summary(4096-input/1024-output)                              0.6
+                                                                                                                                                                                             0.4
+        Fig. 13: Energy efficiency: controlled workloads, 2–16 RPS.                                                                                       0.4
+                                                                                                                                                                                             0.2
+                                                                                                                                                          0.2
+to 656, 452, 616, and 580 MHz, respectively.
+                                                                                                                                                           0                                   0
+                                                                                                                                                                2        4        8     16           2      4         8   16
+C. Impact of Workload Characteristics                                                                                                                                (a) Conversation                      (b) Coding
+
+   To evaluate how AFlex balances energy consumption and                                                                               Fig. 15: Energy per token of MoE Mixtral-8×7B under 2–16
+latency under different workload characteristics, we construct                                                                         RPS on two nodes: (a) Conversation and (b) Coding.
+four controlled workloads with varying input and output                                                                                AFlex remains efficient under joint phase pressure. The
+lengths. As shown in Fig. 13, we start with the lightweight                                                                            Summary workload in Fig. 13(d) combines a long input with
+QA (prefill-light, decode-light) workload, which contains 128                                                                          a long output, increasing both prefill and decode demands.
+input and 64 output tokens. Chatbot (prefill-light, decode-                                                                            Although the energy per token of all systems decreases as
+heavy) increases only the output length to 1024 tokens to                                                                              the RPS increases, AFlex remains the most energy-efficient
+create a decode-heavy workload, while RAG (prefill-heavy,                                                                              across all evaluated rates. Compared with the best-performing
+decode-light) increases only the input length to 4096 tokens                                                                           baseline, AFlex reduces energy per token by 4–19% while
+to create a prefill-heavy workload. Summary (prefill-heavy,                                                                            satisfying the TTFT and TPOT SLOs.
+decode-heavy) combines both changes, stressing the prefill and
+decode phases simultaneously. All evaluated settings satisfy                                                                           D. Ablation Study
+both the TTFT and TPOT SLOs.                                                                                                              We further evaluate AFlex along three dimensions: energy
+AFlex preserves energy efficiency under light load. We                                                                                 efficiency across cluster sizes and model architectures, the
+observe that all baselines consume substantially more energy                                                                           contributions of its key mechanisms, and system overheads.
+per token at low RPS under the QA workload. As shown                                                                                   Scale-out Scalability. We scale the cluster from 1 to 4
+in Fig. 13(a), the baselines consume 4.9–7.4 J per token at                                                                            nodes at a fixed 8 RPS per node (8–32 RPS aggregate).
+2 RPS, despite the low prefill and decode demands. These                                                                               Fig. 14 shows that although the baselines modestly reduce
+values are 4.4–5.0× those at 16 RPS, indicating that their                                                                             energy per token as the cluster scales, a substantial gap from
+coarse-grained controls cannot efficiently adapt to light-load                                                                         AFlex persists, indicating considerable room for operator-level
+execution. In contrast, AFlex consumes only 1.7 J per token                                                                            energy optimization. Across both workloads and all cluster
+at 2 RPS. Across the four workloads, its energy per token                                                                              sizes, AFlex reduces energy per token by at least 20.2%
+at 2 RPS is only 1.2–3.3× that at 16 RPS, indicating that                                                                              relative to the best-performing baseline, demonstrating that its
+AFlex better preserves energy efficiency as the RPS decreases.                                                                         energy-saving advantage persists with scale.
+Asymmetric workloads require fine-grained joint control.                                                                               MoE Model Generality. We evaluate AFlex on MoE Mixtral-
+Relative to QA, Chatbot and RAG increase the pressure on                                                                               8×7B using the same experimental setup as § VI-B. Compared
+the decode and prefill phases, respectively. Under the decode-                                                                         with the dense-model results in Figs. 10 and 11, DistServe’s
+heavy Chatbot workload in Fig. 13(b), coarse-grained DVFS                                                                              energy savings over SGLang diminish because sparse ex-
+reduces energy by only 4–9% when comparing DynamoLLM                                                                                   pert execution changes FFN computation and communication
+with SGLang and BiScale with DistServe. Fig. 13(c) similarly                                                                           without similarly affecting Attention, creating intra-phase A/F
+shows that P/D disaggregation alone provides limited benefits                                                                          imbalance that P/D disaggregation cannot address. As Fig. 15
+under the prefill-heavy RAG workload. When one phase                                                                                   shows, AFlex addresses this imbalance through independent
+dominates execution, coarse-grained controls must select con-                                                                          A/F provisioning and frequency control, achieving the lowest
+figurations that accommodate its bottleneck operator and can-                                                                          energy per token under both workloads and reducing it by up
+not exploit the remaining optimization opportunities in other                                                                          to 41.4% over the best-performing baseline.
+operators. By independently provisioning and scaling PA, PF,                                                                           Benefit Breakdown. Starting from a Vanilla AFD system,
+DA, and DF, AFlex consistently achieves the lowest energy                                                                              we incrementally enable the Global Scheduler (AFlex w/o
+per token, reducing it by up to 55% and 45% over the best-                                                                             DVFS) and Local DVFS Controller (AFlex) on two 8-GPU
+performing baseline under Chatbot and RAG, respectively.                                                                               nodes. As Fig. 16 shows, under Conversation, variable output
+
+
+
+                                                                                                                                  10
+                                                                   Vanilla AFD                            AFlex w/o DVFS                              AFlex                                       TABLE II: Average ILP latency breakdown (scheduling win-
+                       0.8                                                                                0.6
+
+
+
+
+Energy per Token (J)
+                                                                                                                  -13.8%
+                             -5.9%
+                                                                                                                                                                                                  dow = 5 min). All values are in milliseconds.
+                                     -19.0%
+                       0.6
+                                                 -15.3%                                                                             -20.0%
+                                                                                                          0.4
+                                                          -12.1%
+                                                                                                                                                                                                                     Conversation           Coding
+                                                                                                                           -47.3%
+                                                                       -17.3%                                                                            -23.3%
+                       0.4
+                                                                                -9.8%                                                        -43.6%
+                                                                                                                                                                                                                G=8 G=16 G=32 G=8 G=16 G=32
+                                                                                                                                                                  -23.9%
+                                                                                        -37.3%                                                                             -21.0%
+                                                                                                 -20.1%
+                                                                                                          0.2
+                       0.2                                                                                                                                                          -16.7%        Search       490.33 532.88 479.13 570.42 544.75 510.62
+                                                                                                                                                                                                  Other         1.12    3.47      7.50 1.35  3.84  7.83
+                        0                                                                                   0
+                             2                   4                     8                16                        2                 4                    8                 16                     Total        491.45 536.35 486.63 571.77 548.59 518.45
+                                              (a) Conversation                                                                      (b) Coding                                                    Overhead (%) 0.16     0.18      0.16 0.19  0.18  0.17
+                        Fig. 16: Benefits of Global Scheduler and Local DVFS.
+                                                                                                                                                                                                  TABLE III: Reconfiguration overhead (s): NCCL setup
+   TABLE I: Benefits of dynamic microbatch depth M and                                                                                                                                            (Comm.), weight/KV cache init (W/KV), and RDMA init.
+   adaptive request batching during decode. Low and high RPS                                                                                                                                                       TP2→TP4                TP4→TP1
+   use batch sizes of 2 and 384; the latter use equal (192 + 192)                                                                                                                                           Comm. W/KV RDMA Total Comm. W/KV RDMA Total
+   or adaptive (128 + 256). Layer time denotes per-layer latency.                                                                                                                                 Base.      1.50 5.40  1.40  8.30 0.16 11.10 1.30 12.56
+                                                                                                                                                                                                  AFlex      0.71 2.16  1.10  3.97 0.71  1.48  1.29  3.48
+   Optimization     Workload   Configuration Layer time Bubble                                                                                                                                    Reduction         –        52.2%         –        72.3%
+                    Low RPS     M :2→1        -37.9%    -8.5%
+   Dynamic depth High RPS       M :1→2        -20.0% -65.1% (MAPE) under 90/10 and 10/90 train/test splits. Across both
+   Request batching High RPS Equal → Adaptive -19.9% -16.1%                                  2
+                                                                                                                                                                                                  splits, all prediction tasks achieve R ≥ 0.97. Prefill MAPE
+                                                                                                                                                                                                  remains below 11%, while decode MAPE stays around 2%.
+   lengths create cross-stage resource imbalance that becomes                                                                                                                                     These results show that AFlex can make reliable global
+   more pronounced as the RPS increases. Consequently, the                                                                                                                                        scheduling decisions based on accurate performance estimates,
+   scheduler’s energy savings grow from 5.9% to 37.3%, while                                                                                                                                      even with sparse training sets.
+   local DVFS provides an additional reduction of up to 20.1%.
+   Under Coding, long contexts make prefill more compute-                                                                                                                                                             VII. R ELATED W ORK
+   intensive, while low RPS leave sufficient latency slack for                                                                                                                                    LLM serving and disaggregated inference. Prior LLM
+   frequency reduction. Local DVFS exploits this slack to reduce                                                                                                                                  serving systems improve the execution efficiency of each
+   energy per token by up to 47.3%.                                                                                                                                                               serving instance through continuous batching [35], memory
+   Benefits of dynamic microbatch depth and adaptive re-                                                                                                                                          optimization [2], [28], KV cache management [12], [17], [26],
+   quest batching. We evaluate the effectiveness of dynamic                                                                                                                                       and efficient attention [7], [8], [10], [36]. These techniques
+   microbatch depth and adaptive request batching (see details                                                                                                                                    optimize the execution path of LLM inference. Disaggregated
+   in § IV-C) during decode. As shown in Table I, under low                                                                                                                                       LLM serving systems distribute inference across GPU pools
+   RPS load, AFlex retains M = 1 to avoid splitting an already                                                                                                                                    at phase (P/D) or operator (A/F) granularity to improve
+   small batch, reducing pipeline bubble time by 8.5% and per-                                                                                                                                    latency, throughput, or resource utilization [13], [22], [39],
+   layer execution time by 37.9% compared with M = 2.                                                                                                                                             [40]. AFlex is orthogonal and complementary: it targets energy
+   Under high RPS load, AFlex instead selects M = 2 to                                                                                                                                            reduction through DVFS while preserving SLOs.
+   increase A/F overlap, reducing bubble time by 65.1% and                                                                                                                                        Power Management and Energy-efficient Serving. Power
+   per-layer execution time by 20.0% compared with M = 1.                                                                                                                                         management is a common approach to improve datacenter
+   In addition, adaptive request batching better balances the A/F                                                                                                                                 energy efficiency while preserving SLOs [11], [23]. Recent
+   stages, further reducing bubble time by 16.1% and per-layer                                                                                                                                    studies have characterized the energy, power, and carbon cost
+   execution time by 19.9% compared with equal partitioning.                                                                                                                                      of LLM inference [5], [29], prompting efforts to reduce serv-
+   Planning and Reconfiguration Overheads. We then evaluate                                                                                                                                       ing energy through placement, parallelism selection, and GPU
+   whether AFlex is lightweight by measuring its global resource                                                                                                                                  frequency adjustment. DynamoLLM [30] groups requests by
+   planning and TP reconfiguration overheads. As shown in                                                                                                                                         input/output length and optimizes parallelism configurations
+   Table II, the ILP solver takes 0.49–0.57 s as the cluster scales                                                                                                                               within each pool, while throttLL’eM [14] applies predictive
+   from 8 to 32 GPUs, accounting for less than 0.2% of the                                                                                                                                        GPU throttling based on latency slack. GreenLLM [16] and
+   5 min scheduling window. Table III shows that incremental                                                                                                                                      BiScale [4] study the energy-efficient P/D-disaggregated serv-
+   resharding reduces reconfiguration time by 52.2% when in-                                                                                                                                      ing. These systems manage energy at the cluster, instance,
+   creasing the TP degree from 2 to 4 and by 72.3% when                                                                                                                                           pool, or phase granularity. In contrast, AFlex targets AFD serv-
+   decreasing it from 4 to 1. These reductions come from reusing                                                                                                                                  ing and jointly controls A/F provisioning and PA/PF/DA/DF
+   resident weight shards, transferring only the missing shards                                                                                                                                   frequencies under TTFT/TPOT constraints.
+   over intra-node NVLink, and preparing the target configuration
+   asynchronously while the current instance continues serving                                                                                                                                                         VIII. C ONCLUSION
+   requests. Overall, AFlex incurs negligible planning overhead                                                                                                                                     We present AFlex, an energy-efficient framework for AFD
+   (< 1%) and substantially reduces reconfiguration cost.                                                                                                                                         LLM serving. AFlex combines an interleaved A/F pipeline
+   Predictor Accuracy. Finally, we evaluate AFlex’s predictor                                                                                                                                     with dynamic microbatch depth and request batch size, to-
+   using the R2 score and Mean Absolute Percentage Error                                                                                                                                          gether with a two-level control plane consisting of a global
+
+
+
+                                                                                                                                                                                             11
+scheduler and local DVFS controller. AFlex reduces energy per                          [22] P. Patel, E. Choukse, C. Zhang, Í. Goiri, A. Shah, S. Maleki, and
+token by up to 49% over state-of-the-art disaggregated serving                              R. Bianchini, “Splitwise: Efficient generative llm inference using phase
+                                                                                            splitting,” arXiv preprint arXiv:2311.18677, 2023.
+and 48% over frequency-scaling systems while satisfying                                [23] P. Patel, E. Choukse, C. Zhang, Í. Goiri, B. Warrier, N. Mahalingam, and
+TTFT and TPOT SLOs.                                                                         R. Bianchini, “Characterizing power management opportunities for llms
+                                                                                            in the cloud,” in Proceedings of the 29th ACM International Conference
+                                                                                            on Architectural Support for Programming Languages and Operating
+                              R EFERENCES                                                   Systems, Volume 3, 2024, pp. 207–222.
+                                                                                       [24] F. Pedregosa, G. Varoquaux, A. Gramfort, V. Michel, B. Thirion,
+ [1] A. Agrawal, N. Kedia, A. Panwar, J. Mohan, N. Kwatra, B. Gulavani,                     O. Grisel, M. Blondel, P. Prettenhofer, R. Weiss, V. Dubourg, J. Vander-
+     A. Tumanov, and R. Ramjee, “Taming Throughput-Latency tradeoff in                      plas, A. Passos, D. Cournapeau, M. Brucher, M. Perrot, and E. Duch-
+     LLM inference with Sarathi-Serve,” in 18th USENIX symposium on                         esnay, “Scikit-learn: Machine learning in Python,” Journal of Machine
+     operating systems design and implementation (OSDI 24), 2024, pp. 117–                  Learning Research, vol. 12, pp. 2825–2830, 2011.
+     134.                                                                              [25] C. Peng, X. Yang, A. Chen, K. E. Smith, N. PourNejatian, A. B.
+ [2] A. Agrawal, A. Panwar, J. Mohan, N. Kwatra, B. S. Gulavani, and                        Costa, C. Martin, M. G. Flores, Y. Zhang, T. Magoc et al., “A study of
+     R. Ramjee, “SARATHI: Efficient LLM inference by piggybacking                           generative large language model for medical research and healthcare,”
+     decodes with chunked prefills,” arXiv preprint arXiv:2308.16369, 2023.                 NPJ digital medicine, vol. 6, no. 1, p. 210, 2023.
+ [3] Azure,      “Azure      Public     Dataset,”     https://github.com/Azure/        [26] R. Qin, Z. Li, W. He, J. Cui, H. Tang, F. Ren, T. Ma, S. Cai,
+     AzurePublicDataset, 2025.                                                              Y. Zhang, M. Zhang et al., “Mooncake: A kvcache-centric disaggregated
+ [4] O. Basit, Y. Liu, Z. J. Kong, and Y. C. Hu, “Biscale: Energy-efficient                 architecture for llm serving,” ACM Transactions on Storage, 2024.
+     disaggregated llm serving via phase-aware placement and dvfs,” arXiv              [27] D. Quinn, M. Nouri, N. Patel, J. Salihu, A. Salemi, S. Lee, H. Za-
+     e-prints, pp. arXiv–2602, 2026.                                                        mani, and M. Alian, “Accelerating retrieval-augmented generation,” in
+ [5] A. A. Chien, L. Lin, H. Nguyen, V. Rao, T. Sharma, and R. Wijayawar-                   Proceedings of the 30th ACM International Conference on Architectural
+     dana, “Reducing the carbon impact of generative ai inference (today and                Support for Programming Languages and Operating Systems, Volume 1,
+     in 2035),” in Proceedings of the 2nd workshop on sustainable computer                  2025, pp. 15–32.
+     systems, 2023, pp. 1–7.                                                           [28] Y. Sheng, L. Zheng, B. Yuan, Z. Li, M. Ryabinin, B. Chen, P. Liang,
+ [6] Copilot, “Copilot,” https://github.com/features/, 2023.                                C. Ré, I. Stoica, and C. Zhang, “Flexgen: High-throughput generative
+ [7] T. Dao, “Flashattention-2: Faster attention with better parallelism and                inference of large language models with a single gpu,” in International
+     work partitioning,” in International Conference on Learning Represen-                  Conference on Machine Learning, 2023.
+     tations, vol. 2024, 2024, pp. 35 549–35 562.                                      [29] J. Stojkovic, E. Choukse, C. Zhang, I. Goiri, and J. Torrellas, “Towards
+ [8] T. Dao, D. Y. Fu, S. Ermon, A. Rudra, and C. Ré, “Flashattention: Fast                greener llms: Bringing energy-efficiency to the forefront of llm infer-
+     and memory-efficient exact attention with io-awareness,” in Advances in                ence,” arXiv preprint arXiv:2403.20306, 2024.
+     neural information processing systems, 2022.                                      [30] J. Stojkovic, C. Zhang, Í. Goiri, J. Torrellas, and E. Choukse, “Dy-
+ [9] Google,        “Context      Caching,”       https://ai.google.dev/gemini-             namollm: Designing llm inference clusters for performance and energy
+     api/docs/caching?lang=python, 2024.                                                    efficiency,” in 2025 IEEE International Symposium on High Perfor-
+[10] K. Hong, G. Dai, J. Xu, Q. Mao, X. Li, J. Liu, K. Chen, H. Dong, and                   mance Computer Architecture (HPCA). IEEE, 2025, pp. 1348–1362.
+     Y. Wang, “Flashdecoding++: Faster large language model inference on               [31] Q. Team, “Qwen3 technical report,” 2025. [Online]. Available:
+     gpus,” arXiv preprint arXiv:2311.01282, 2023.                                          https://arxiv.org/abs/2505.09388
+[11] C.-H. Hsu, Q. Deng, J. Mars, and L. Tang, “Smoothoperator: Reducing               [32] UCX, https://github.com/rapidsai/ucx-py, 2015.
+     power fragmentation and improving power utilization in large-scale dat-           [33] B. Wu, Y. Zhong, Z. Zhang, G. Huang, X. Liu, and X. Jin, “Fast
+     acenters,” in Proceedings of the Twenty-Third International Conference                 distributed inference serving for large language models,” arXiv preprint
+     on Architectural Support for Programming Languages and Operating                       arXiv:2305.05920, 2023.
+     Systems, 2018, pp. 535–548.                                                       [34] A. Xiao, B. He, B. Zhang, B. Huai, B. Wang, B. Wang, B. Xu, B. Hou,
+[12] C. Hu, H. Huang, J. Hu, J. Xu, X. Chen, T. Xie, C. Wang, S. Wang,                      C. Yang, C. Liu et al., “xdeepserve: Model-as-a-service on huawei
+     Y. Bao, N. Sun et al., “Memserve: Context caching for disaggregated                    cloudmatrix384,” arXiv preprint arXiv:2508.02520, 2025.
+     llm serving with elastic memory pool,” arXiv preprint arXiv:2406.17565,           [35] G.-I. Yu, J. S. Jeong, G.-W. Kim, S. Kim, and B.-G. Chun, “Orca: A
+     2024.                                                                                  distributed serving system for {Transformer-Based} generative models,”
+[13] C. Hu, H. Huang, L. Xu, X. Chen, J. Xu, S. Chen, H. Feng, C. Wang,                     in 16th USENIX Symposium on Operating Systems Design and Imple-
+     S. Wang, Y. Bao et al., “Inference without interference: Disaggre-                     mentation (OSDI 22), 2022.
+     gate llm inference for mixed downstream workloads,” arXiv preprint                [36] T. Zadouri, M. Hoehnerbach, J. Shah, T. Liu, V. Thakkar, and T. Dao,
+     arXiv:2401.11181, 2024.                                                                “Flashattention-4: Algorithm and kernel pipelining co-design for asym-
+[14] A. K. Kakolyris, D. Masouros, P. Vavaroutsos, S. Xydis, and D. Soudris,                metric hardware scaling,” arXiv preprint arXiv:2603.05451, 2026.
+     “throttll’em: Predictive gpu throttling for energy efficient llm inference        [37] ZeroMQ, “ZeroMQ API,” https://zeromq.org, 2024.
+     serving,” in 2025 IEEE International Symposium on High Performance                [38] L. Zheng, L. Yin, Z. Xie, J. Huang, C. Sun, C. H. Yu, S. Cao,
+     Computer Architecture (HPCA). IEEE, 2025, pp. 1363–1378.                               C. Kozyrakis, I. Stoica, J. E. Gonzalez et al., “Efficiently programming
+[15] W. Kwon, Z. Li, S. Zhuang, Y. Sheng, L. Zheng, C. H. Yu, J. Gonzalez,                  large language models using sglang,” arXiv preprint arXiv:2312.07104,
+     H. Zhang, and I. Stoica, “Efficient memory management for large                        2023.
+     language model serving with pagedattention,” in Proceedings of the 29th           [39] Y. Zhong, S. Liu, J. Chen, J. Hu, Y. Zhu, X. Liu, X. Jin, and H. Zhang,
+     Symposium on Operating Systems Principles, 2023.                                       “Distserve: Disaggregating prefill and decoding for goodput-optimized
+[16] Q. Liu, D. Huang, M. Zapater, and D. Atienza, “Greenllm: Slo-aware                     large language model serving,” 2024.
+     dynamic frequency scaling for energy-efficient llm serving,” in Proceed-          [40] R. Zhu, Z. Jiang, C. Jin, P. Wu, C. A. Stuardo, D. Wang, X. Zhang,
+     ings of the 63rd ACM/IEEE Design Automation Conference (DAC ’26).                      H. Zhou, H. Wei, Y. Cheng et al., “Megascale-infer: Efficient mixture-
+     New York, NY, USA: ACM, 2026, p. 7.                                                    of-experts model serving with disaggregated expert parallelism,” in
+[17] Y. Liu, Y. Cheng, J. Yao, Y. An, X. Chen, S. Feng, Y. Huang, S. Shen,                  Proceedings of the ACM SIGCOMM 2025 Conference, 2025, pp. 592–
+     R. Zhang, K. Du et al., “Lmcache: An efficient kv cache layer for                      608.
+     enterprise-scale llm inference,” arXiv preprint arXiv:2510.09665, 2025.
+[18] Mistral AI, “The Mixtral-8x7B Large Language Model,” https://
+     huggingface.co/mistralai/Mixtral-8x7B-Instruct-v0.1, 2024.
+[19] NVIDIA, “NVIDIA NVML API,” https://docs.nvidia.com/deploy/nvml-
+     api/nvml-api-reference.html, 2011.
+[20] NVIDIA, “TensorRT-LLM,” https://github.com/NVIDIA/TensorRT-
+     LLM, 2023.
+[21] OpenAI, “Chatgpt,” Large language model, 2023, mar 14 version.
+     [Online]. Available: https://chat.openai.com
+
+
+
+
+                                                                                  12
+

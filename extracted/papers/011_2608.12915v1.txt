@@ -1,0 +1,481 @@
+                                          Author copy of paper published at 34th International Symposium on the Modeling, Analysis, and Simulation of Computer
+                                                                             and Telecommunication System (MASCOTS2026)
+
+
+                                                             InFactPlanner: Planning Sustainable
+                                                             Geo-Distributed LLM Data Centers
+                                                              Nicoletta Tsiopani, Moysis Symeonides, George Pallis, Marios D. Dikaiakos
+                                                                                         ∗ Department of Computer Science
+
+                                                                                              University of Cyprus
+                                                                              Email: {ntsiop01, msymeo03, pallis, mdd}@ucy.ac.cy
+
+                                            Abstract—The rapid growth of LLM inference is shifting           require low latency, local context awareness, and real-time
+                                         sustainability concerns from one-time training to continuous        interaction with sensors and actuators. For such workloads,
+                                         serving, where infrastructure decisions shape energy use, carbon    exclusive reliance on remote hyperscale DCs will often be
+                                         emissions, water consumption, and service quality. Yet operators
+                                         often need to compare deployment alternatives before large-         impractical. Future AI infrastructure is therefore likely to
+                                         scale infrastructure is built, making direct measurement costly,    combine centralized hyperscale facilities running a mixture
+                                         slow, and sometimes infeasible. We present InFactPlanner, a         of training and inference workloads with a dense fabric of
+                                         trace-driven decision-support framework for what-if analysis        small and medium-sized AI data centers supporting inference,
+                                         of sustainable AI data center deployment for LLM inference          agent coordination, and real-time decision-making at the edge.
+                                         across single and geo-distributed sites. InFactPlanner combines
+                                                                                                             This expansion changes not only where AI computation takes
+
+
+
+
+arXiv:2608.12915v1 [cs.DC] 13 Aug 2026
+                                         query traces, hardware–model profiles, candidate site configura-
+                                         tions, PUE/WUE parameters, renewable generation models, and         place, but also how its resource demands accumulate across
+                                         time-varying grid carbon intensity to estimate power, energy,       the electricity, cooling, and water systems that support it.
+                                         carbon emissions, water use, latency, and server utilization.          Also, as AI infrastructure scales up, its environmental
+                                         The framework abstracts low-level serving effects into config-      footprint becomes a growing concern. For example, the 2026
+                                         urable hardware-model profiles, enabling rapid comparison of
+                                         site selection, capacity placement, hardware, model, renewable      AI Index Report estimates that training a single frontier
+                                         integration, and routing choices. We validate the energy account-   model such as Grok 4 may generate approximately 72k tons
+                                         ing pipeline by reproducing reference LLM inference energy          of CO2 emissions, comparable to the annual emissions of
+                                         estimates with less than 10% deviation, evaluate scalability        about 17k cars [5]. Inference workloads are also causing
+                                         across multiple data centers and server counts, and demon-          environmental concern. While inference workloads are far less
+                                         strate scenario-driven decision analyses for hardware selection,
+                                         renewable placement, geographic deployment, and carbon-aware        energy-intensive per run than frontier-model training, they
+                                         routing. Our results show that sustainability-optimal choices can   run continuously and at a global scale [6]. Therefore, they
+                                         differ from latency-optimal ones, and that the carbon value of      are expected to dominate AI DCs’ operational footprint and
+                                         deployment depends strongly on the local grid mix.                  drive energy, carbon, and water use. Indeed, recent findings
+                                            Index Terms—LLM inference, sustainability, modeling              show that LLM inference accounts for over half of LLM life-
+                                                               I. I NTRODUCTION                              cycle carbon emissions [7], other estimates suggest that GPT-
+                                            The rapid expansion of generative AI has triggered an            4o-scale inference could consume more water annually than
+                                         unprecedented rush to develop new hyperscale data cen-              the drinking needs of 12 million people [8]. Consequently,
+                                         ters (DCs). These facilities (often termed AI Factories) are ex-    sustainability has become a critical design problem for highly
+                                         pected to provide the computational capacity required to train      complex LLM serving infrastructures, where hardware se-
+                                         increasingly large and capable large language models (LLMs),        lection, model choice, workload placement, cooling strategy,
+                                         as well as to support the rapidly growing inference workloads       renewable-energy availability, and grid carbon intensity jointly
+                                         generated by users and LLM-powered applications [1]. How-           determine environmental impact and service quality. A key
+                                         ever, energy availability is emerging as a critical constraint      mitigation strategy is to combine energy-efficient hardware and
+                                         on the pace of DC development. DCs already consume a                cooling with the use of renewable energy sources (RES) and
+                                         significant amount of electricity, estimated at 415 TWh in          geo-distributed deployment. Geo-distribution is particularly
+                                         2024 or approximately 1.5% of global electricity need [2], [3].     important because RES availability is location- and time-
+                                         This share is projected to more than double to around 945           dependent. So, distributed serving across sites lets opera-
+                                         TWh by 2030, reaching just under 3% of global electricity           tors place or shift workloads toward locations with cleaner
+                                         consumption [4]. As new AI-oriented DCs are deployed,               electricity mixes, higher renewable availability, lower cooling
+                                         their increasing demand for large, reliable, and continuous         demand, or acceptable latency characteristics. However, eval-
+                                         power supply is placing growing pressure on electricity grids,      uating these trade-offs before deployment is difficult. Direct
+                                         particularly in terms of generation capacity, transmission in-      measurement requires representative infrastructure, realistic
+                                         frastructure, and grid interconnection.                             workloads, and site-specific data on electricity mix, renewable
+                                            However, with generative AI evolving from LLM-based              sources, carbon intensity, cooling conditions, and latency. Such
+                                         chatbots toward agentic applications in areas such as robotics,     requirements are often infeasible during early-stage planning,
+                                         manufacturing, and ambient AI, workloads will increasingly          or otherwise costly and time-consuming to satisfy. Simulation
+and analytical modeling offer a practical way to compare
+deployment options and sustainability–performance trade-offs
+before infrastructure decisions [9].
+   Several recent studies examine the energy consumption and
+environmental footprint of LLM inference and data-center
+operation. These works provide important insights into specific
+parts of the overall deployment problem but largely remain
+siloed. Therefore, substantial effort is required to combine
+                                                                                       Fig. 1. A DC as a system.
+them into a unified analysis framework at a common time
+resolution. To the best of our knowledge, no prior system          uate whether to serve demand from a single site or from
+offers an end-to-end framework for evaluating these factors        multiple geo-distributed sites, which GPU servers and LLMs
+jointly before deployment. InFactPlanner addresses this gap        to deploy, whether and how to integrate renewable energy
+by introducing an abstraction layer for deployment-level rea-      sources (RES), and how to route incoming requests. These
+soning, enabling operators to compare infrastructure configu-      choices affect latency, utilization, energy consumption, carbon
+rations and assess sustainability–performance trade-offs before    emissions, and water use in different ways. For example, a
+committing to deployment decisions. The contributions of this      high-performance GPU may reduce latency but increase total
+work are threefold. First, we introduce an infrastructure-level    power demand, while deploying RES in a carbon-intensive
+sustainability analysis model for LLM inference that connects      region may reduce emissions more than deploying the same
+workload properties, hardware-model serving profiles, facility     RES capacity in a region with a cleaner grid.
+parameters, renewable generation, grid carbon intensity, and          Direct evaluation of these alternatives through physical
+water use at a common time resolution. Second, we implement        deployments is impractical during early-stage planning, as
+this model in InFactPlanner, a configurable and modular trace-     it would require representative infrastructure, realistic query
+driven framework that supports single-site and geo-distributed     traces, site-specific weather and grid data, and measurements
+what-if analysis across alternative siting, hardware, model,       across many combinations of models, hardware platforms, and
+renewable, and routing decisions. Third, we evaluate the           locations. Manually combining existing analytical models is
+framework through accounting validation, scalability analysis,     also difficult: LLM inference energy models, RES generation
+and decision-oriented case studies, showing when latency-,         models, grid carbon-intensity, and water-use models are typi-
+energy-, and carbon-optimal deployment choices diverge.            cally created in isolation and must be integrated at a common
+                                                                   time resolution before they can support what-if analysis.
+            II. S YSTEM M ODEL & M OTIVATION                          InFactPlanner addresses this gap through a deployment-level
+   At a high level, a DC serving LLM-inference requests can        analytical framework for comparative what-if analysis of LLM
+be modeled as a deployment site that receives a timestamped        inference deployments. Rather than modeling low-level GPU
+stream of tokens carrying the requests, and serves them using      execution in detail, it abstracts serving behavior through a
+GPU-accelerated servers (Fig. 1). Each request is characterized    configurable library of hardware-model profiles that capture
+by its arrival time, number of input tokens, and number of         token processing throughput, first-token latency, consumed
+generated tokens. The DC maps these requests to one or more        power, and concurrency. These profiles are combined with
+server groups, where each group is defined by a hardware           inference traces, site configurations, RES models, grid carbon-
+type, an installed LLM, a concurrency limit, and a replication     intensity data, and PUE/WUE parameters to estimate latency,
+factor. The profile of each request determines the IT power        power, energy consumption, carbon emissions, and water use.
+demand induced at a given site; this demand is then used           The framework is therefore suited to early-stage infrastructure
+to estimate total facility energy consumption. The associated      planning, where the goal is to compare deployment choices
+environmental footprint depends on the energy sources pro-         consistently rather than reproduce every detail of a production
+viding electricity to the site. A DC may draw energy directly      serving stack. This design prioritizes scalable comparison over
+from the grid, from local RES, or from a combination thereof.      exact prediction of production metrics. To this end, InFact-
+When local RES generation is insufficient, the residual demand     Planner abstracts away fine-grained serving effects, including
+is supplied by the grid. The corresponding carbon emissions        batching dynamics, KV-cache behavior, and prefill/decode
+depend on the time-varying carbon intensity of the local           phase separation. These abstractions may introduce deviations
+electricity mix, while water consumption depends on both on-       from real deployments, which we quantify in Section VI.
+site cooling requirements and off-site water use associated with
+electricity generation. Thus, the same LLM workload may                                III. R ELATED W ORK
+lead to different environmental outcomes depending on the            Several recent works study LLM inference energy and
+location, hardware, model, and renewable capacity.                 environmental impact across several dimensions. Energy-
+   This setting results in a complex infrastructure-planning       focused studies benchmark LLM inference across models and
+problem for operators who seek to decide where to place            GPUs identifying parameters that affect efficiency [10], while
+LLM serving capacity across candidate data-center sites. An        broader footprint analyses consider energy, carbon, and water
+operator designing an LLM inference deployment must eval-          use [8], [11]. However, they do not provide configurable
+                                                                   (i) a deployment configuration encoded in YAML, describing
+                                                                   one or more DCs, and (ii) an input trace describing the
+                                                                   expected LLM inference workload over time. The Configu-
+                                                                   ration Parser validates the DC deployment configuration and
+                                                                   instantiates the DC deployment model.
+                                                                      The Trace Processing Stage prepares the workload to be
+                                                                   used by InFactPlanner’s Simulation Engine. When detailed
+                                                                   traces are available, each query includes its arrival time, input
+                                                                   tokens, and generated tokens. Otherwise, InFactPlanner gen-
+                                                                   erates per-query traces from aggregate rates using sampled or
+                                                                   synthetic token distributions, defining the simulation window
+                                                                   and workload intensity. The Simulation Engine then assigns
+                                                                   queries to DCs and servers according to the selected load-
+                                                                   balancing policy. The default policy is round-robin, while the
+                                                                   system allows users to implement custom strategies, such as
+                                                                   latency-aware or carbon-aware routing. Then, for each DC
+                                                                   server, the simulator estimates query start times, completion
+                                                                   times, active concurrency, and latency based on the throughput,
+                                                                   first-token latency, and concurrency limit. The output of this
+             Fig. 2. InFactPlanner Framework Overview.
+                                                                   stage is a set of per-query and per-server execution statistics.
+deployment-level analysis across geo-distributed sites, RES           The Sustainability Modeling Stage enriches these execution
+integration, carbon, water, and QoS trade-offs. Mitigation and     statistics with energy, carbon, and water estimates. Server-level
+simulation tools address complementary parts of this problem.      power demand is aggregated at the DC level and scaled using
+SHIELD [12] co-optimizes carbon emissions, water use, and          its Power Usage Effectiveness (PUE), which represents how
+energy consumption in geo-distributed DCs, but does not focus      much overhead energy is used to support computing. If RESs
+on LLM inference. Moreover, DynamoLLM [1] optimizes                are configured, InFactPlanner estimates local generation using
+LLM inference clusters for energy efficiency under latency         either analytical or ML-based models and subtracts it from the
+SLOs, but does not model geo-distributed deployments, renew-       total demand to compute the residual grid energy. This residual
+able integration, or water needs. Ozcan et al. [7] combine LLM     demand is then aligned with location-specific carbon-intensity
+inference and carbon-aware simulation to estimate energy           data to estimate emissions. Water consumption is estimated
+consumption and carbon emissions, while Splitwise [13] sim-        using configured Water Usage Effectiveness (WUE) values.
+ulates phase-split LLM inference with a focus on latency and          Finally, Report Builder combines simulation and sustain-
+throughput. LLMServingSim 2.0 [14] also supports heteroge-         ability outputs into structured Pandas Dataframes. These out-
+neous and disaggregated LLM-serving deployments, modeling          puts offer unified performance and environmental views across
+batching, routing, memory management, and power consump-           queries, servers, DCs, and the overall deployment, supporting
+tion. However, these detailed execution-oriented simulators        comparison through built-in visualizations or external tools.
+can incur longer simulation times, making them less suitable
+                                                                                   V. I MPLEMENTATION DETAILS
+for rapid early-stage deployment planning. While prior works
+study either LLM serving behavior or sustainability-aware DC          This section presents the InFactPlanner’s implementation
+operation separately, InFactPlanner unifies these perspectives     details. Major modeling components, including latency model-
+in a deployment-level framework for trace-driven analysis          ing, power accounting, RES generation, and reporting, are im-
+of performance, geo-distribution, renewable integration, and       plemented behind replaceable interfaces. This allows users to
+environmental impact. In this context, we do not provide direct    retain trace processing and reporting while replacing individual
+quantitative comparisons against execution-oriented simulators     models with alternative or higher-fidelity implementations.
+such as Splitwise or LLMServingSim because these systems           A. Deployment Configuration & Input Traces
+target different abstraction layers and optimization objectives.      InFactPlanner is configured through a declarative YAML
+Instead, we position InFactPlanner as a complementary frame-       file, shown in Fig. 2 (Configurations). The configura-
+work that prioritizes rapid what-if analysis and large-scale       tion captures the experimental setup, including the sim-
+deployment exploration over low-level serving fidelity.            ulation start time, input workload, and DC properties.
+                                                                   The constant_TPS and constant_TTFT fields select
+             IV. T HE F RAMEWORK OVERVIEW                          whether throughput and first-token latency are treated as
+   InFactPlanner (”Inference (AI) Factory Planner”) is orga-       fixed profile values or computed dynamically based on active
+nized as a trace-driven pipeline that transforms deployment        concurrency and query characteristics. The deployments
+descriptions and LLM inference workloads into sustainability       field describes one or more DCs. Each DC specifies its
+and performance reports. Its workflow and main components          identifier, geographic location, efficiency parameters (P U E,
+are shown in Fig. 2. InFactPlanner receives two main inputs:       W U E of f site, W U E onsite), server groups, and optional
+RES sources. Each server group defines the hardware type,           runs its Intra Load Balancer that assigns incoming requests
+deployed model, maximum concurrency, and replication fac-           to the available LLM-server instances. The default Intra Load
+tor, allowing a DC to include heterogeneous hardware-model          Balancer also follows a round-robin strategy, which provides
+pairings. A hardware-model pairing is characterized by spe-         a simple and reproducible baseline for distributing load across
+cific parameters, which are used by the Simulation Engine and       servers. Users can implement alternative policies, such as
+include idle and active power, throughput measured in Tokens        latency-aware, utilization-aware, or carbon-aware routing, by
+Per Second (T P S), and median first-token latency. These           extending the InFactPlanner’s Load Balancer interface.
+profiles can be selected from a built-in database or provided by       For each server instance, the simulator maintains the set
+the user. InFactPlanner intentionally abstracts away low-level      of active queries and the available concurrency slots. When
+serving mechanisms such as batching, KV-cache behavior,             a query arrives, it starts immediately if a slot is available.
+and prefill/decode phase separation. The framework targets          Otherwise, it is queued until the earliest active query completes
+infrastructure-level planning rather than micro-level execu-        and releases a slot. The simulator then records the query
+tion, and captures serving behavior through hardware-model          arrival time, start time, completion time, latency, and active
+profiles that summarize empirically observed performance            concurrency. Thus, InFactPlanner is able to capture the effect
+in terms of throughput, time to first token, and consumed           of finite server capacity on request waiting time and utilization.
+power. This abstraction enables consistent comparison across           Query execution can follow either a static or dynamic
+deployment configurations, while avoiding the complexity of         performance model, depending on the configuration pa-
+reproducing every detail of a production serving stack. Each        rameters constant_TPS and constant_TTFT. When
+RES is defined through res_type, model_type, and the                constant_TPS is set to True, the simulator uses a fixed
+required parameters, such as model_path for ML-based                throughput value for each hardware-model pair and estimates
+generation of solar power production or max_power and               the execution duration of each query using Eq. 1 [8].
+max_irradiation for analytical-based estimation.                                                       generated tokens
+   In addition to the deployment description, users provide                       duration = TTFT +                                (1)
+                                                                                                              TPS
+an input trace that defines the LLM inference workload to              In this expression, generated tokens denotes the number
+be repeated. The system reads this workload from a CSV              of output tokens produced by the query, T P S denotes the
+file, and aligns it with the evaluation start time defined by       token-generation throughput, and T T F T denotes the time-to-
+start_point_of_simulation. InFactPlanner currently                  first-token latency. When constant_TTFT is set to True,
+supports two trace formats. The first is a detailed per-query       T T F T is taken directly from the hardware–model profile.
+trace, where each request is described by its timestamp,            Otherwise, it is computed dynamically as a function of query
+number of context tokens, and number of generated to-               characteristics, such as the number of input tokens. Both
+kens. This trace is provided as a CSV file with columns             T P S and T T F T are specific to the selected GPU and LLM
+TIMESTAMP, ContextTokens, and GeneratedTokens.                      combination and can be obtained from the configuration file
+In this case, the workload can be replayed directly by the          or from built-in profiles derived from external sources [17].
+Simulation Engine. The second format is an aggregate arrival-       When constant_TPS is set to False, the simulator uses a
+rate trace, where users provide the number of incoming queries      dynamic throughput profile. In this mode, T P S varies over
+per second in a CSV file with columns TIMESTAMP and                 time according to concurrently active queries per second.
+InputQueries. Since this format does not include token-             The simulator updates the effective throughput as concurrency
+level details, we synthesize a per-query trace before execution.    changes and derives each query’s completion time accordingly.
+This can be done either by sampling token counts from                  To reduce execution time, InFactPlanner parallelizes sim-
+the Azure Inference Dataset [15] or by generating synthetic         ulation with Apache Ray. Each DC runs as an independent
+requests with Alibaba’s ServeGen tool [16]. In both cases,          Ray task, while server-level execution within each DC is also
+InFactPlanner reconstructs the context-token and generated-         parallelized using the assigned trace subsets and hardware-
+token columns so the final trace follows the per-query format.      model profiles. This design supports both single-machine and
+The per-query trace is passed to the Simulation Engine, where       distributed Ray deployments. After all Ray tasks complete,
+requests are replayed to estimate timing, utilization, and power.   their execution records are collected and passed to the Re-
+B. Trace-Driven Execution Simulation                                port Builder, which computes latency, power demand, energy
+                                                                    consumption, carbon emissions, and water consumption.
+   Then, the Simulation Engine replays the generated workload
+across the configured DCs and server groups. The engine             C. Renewable Energy Modeling
+performs deployment-level execution modeling rather than               After generating the execution statistics, InFactPlanner es-
+low-level GPU emulation. It estimates request timing using          timates the renewable energy production associated with each
+the configured hardware-model profiles, load-balancing policy,      configured DC. This functionality is implemented through
+throughput, first-token latency, and concurrency limits. Specif-    an extensible RES Model component, invoked by the Report
+ically, the simulation proceeds in two levels. First, the global    Builder. Each RES entry specifies the renewable source type
+query trace is distributed across DCs using the Inter Load          and the selected modeling approach. The current implementa-
+Balancer and its round-robin policy by default. Then, each DC       tion focuses on solar energy and supports two options, namely
+math-based and ML-based models, while the same interface           assumes the same average power draw during prompt pro-
+can be extended to other sources such as wind. Each RES            cessing and output-token generation. This abstraction matches
+model uses the DC geolocation to retrieve historical weather       InFactPlanner’s deployment-level scope and can be replaced
+data for the simulation period through an external API such        by phase-specific power models when available.
+as Open-Meteo. For math-based solar generation, the model             Next, InFactPlanner aggregates the facility-level power de-
+scales observed solar radiation according to the configured PV     mand of all servers to obtain the total DC power demand at
+capacity. The scaling factor is computed from the maximum          each time step. It then invokes the RES models described
+PV output and the corresponding maximum irradiation value.         in Sec. V-C to compute the power generated by each local
+For ML-based generation, InFactPlanner loads a pre-trained         renewable source. The total RES production of a DC (d),
+regressor, currently a PyCaret model trained in [18]. The          denoted as PRES,d (t), is subtracted from the DC demand to
+renewable generation time series is passed to reporting to         estimate the residual power drawn from the electricity grid:
+separate local supply from residual grid demand.                   Pgrid,d (t) = max (0, PDC,d (t) − PRES,d (t)). The correspond-
+                                                                   ing grid energy, Egrid , is computed using the same discrete
+D. Energy, Carbon, and Water Accounting
+                                                                   integration process as in Eq. 3. InFactPlanner then estimates
+   Next, InFactPlanner derives sustainability metrics, including   carbon emissions by multiplying the time-step grid energy,
+energy consumption, carbon emissions, and water use, by            expressed in kWh, by the time-aligned carbon intensity of
+enriching the simulator’s per-query and per-server records with    the local electricity grid: Emissions(t) = Egrid (t) · CI(t).
+power and environmental estimates. All accounting compo-           Carbon intensity, denoted as CI, is expressed in grams of CO2
+nents are modular, allowing users to update configurations, as     equivalent per kilowatt-hour (gCO2 eq/kWh), and is computed
+described in Sec. V-A, or replace individual models.               as a weighted average of source-specific carbon factors:
+   First, InFactPlanner estimates the power demand associated                                     P
+with query execution. For each server and time step t (default                                       Ei fi
+                                                                                           CI = Pi                            (5)
+value is 1sec), the instantaneous power of the server, denoted                                       i Ei
+by Pnode (t), is modeled as Pnode (t) = xt (Pmax − Pidle ) +       where Ei is the electricity generated by source i and fi is the
+Pidle , where Pidle and Pmax denote the minimum and max-           corresponding carbon factor. Per-source electricity generation
+imum node power draw, respectively. The variable xt is             and historical carbon factors are sourced from ENTSO-E and
+a sampled load-dependent factor representing instantaneous         ElectricityMaps 1 , respectively. Since carbon intensity varies
+node workload intensity, allowing power consumption to scale       over time with the grid mix, InFactPlanner aligns the residual
+between idle and peak power. Following [19], we sample xt          grid demand with the carbon-intensity time series. We assume
+from a truncated log-normal distribution parameterized using       that electricity generated by on-site RES has zero operational
+the reported P5–P95 range. To estimate query-level power, the      carbon emissions. If RES generation exceeds the DC demand
+sampled node power is amortized across concurrent requests:        at a given time step, the residual grid demand is set to zero.
+                                   Pnode (t)                          Finally, InFactPlanner estimates water needs using on-site
+                    Pquery (t) =             ,               (2)   and off-site WUE coefficients. On-site WUE captures water
+                                     n(t)
+                                                                   drawn directly at the DC, for example for cooling, and is
+where n(t) is the number of concurrent requests at time t.         applied to IT energy. Off-site WUE captures water associated
+Thus, Pquery and Pnode (t) are accounting estimates, replace-      with electricity generation and is applied to facility-level
+able by measured traces or power distributions when available.     electrical energy. Water use is computed as:
+   The corresponding facility-level server power is computed
+by applying the DC’s PUE, defined as the ratio of total facility                     EDC
+                                                                         Water =          · WUEonsite + EDC · WUEoffsite (6)
+energy to IT energy: Pserver (t) = Pnode (t) · PUE. Server-level                    PUE
+energy over a time interval D is then obtained by integrating      where EDC is the facility-level energy consumed during the
+                                                                                                                             EDC
+facility-level power over time. Since InFactPlanner operates       interval. Since PUE relates facility energy to IT energy, PUE
+at one-second granularity, this integration is implemented as a    gives the IT-energy basis used for on-site WUE. Both WUE
+discrete sum and converted to watt-hours:                          coefficients are expressed in liters per kWh [8].
+                              D−1
+                           1 X                                      VI. F RAMEWORK VALIDATION AND W HAT- IF A NALYSIS
+                 ED =             Pserver (t).               (3)
+                         3600 t=0                                     We evaluate InFactPlanner as an early-stage deployment-
+                                                                   level model, focusing on accounting consistency, scalability,
+where power is expressed in watts and each time step cor-
+                                                                   and comparative deployment trade-offs rather than low-level
+responds to one second. Per-query energy is estimated by
+                                                                   LLM serving behavior. First, we assess whether it reproduces
+multiplying each query’s simulated execution duration by its
+                                                                   reference per-query energy and latency estimates under aligned
+average power and the DC’s PUE:
+                                                                   assumptions. Second, we measure wall-clock simulation time
+       Equery = (Duration/3600) · P query · PUE              (4)   as deployment size increases. Third, we use controlled what-
+                                                                   if scenarios to quantify how hardware-model selection, RES
+where P query is the average amortized query power over
+the query’s execution interval. This duration-based estimate        1 https://app.electricitymaps.com/map & https://www.entsoe.eu/
+                           TABLE I
+   E NERGY VALIDATION RESULTS FOR D EEP S EEK -R1 ON DGXH100
+ Workload Metric                InFactPlanner Ref. study       Err.
+ Traditional Median                   0.65        0.70        7.18%
+             IQR Low / IQR High   0.27 / 1.34 0.28 / 1.42 4.06% / 5.37%
+ Reasoning Median                    10.66       11.68        8.71%
+             IQR Low / IQR High 4.45 / 21.80 4.73 / 23.91 5.86% / 8.82%
+                                                                          Fig. 3. Energy and Latency validation results for DeepSeek-R1 on DGXB200.
+placement, site carbon intensity, and workload routing affect
+latency, energy, carbon emissions, and water consumption. All             more detailed view of their variability. The median differences
+trials were run on an HP ProLiant DL380 Gen9 server with                  in energy and prompt duration across all queries are 1.9%
+48 logical CPU cores, 192 GB RAM, and Ubuntu 22.04 LTS.                   and 4.5%, respectively, while the corresponding IQRs remain
+                                                                          closely aligned. Minor deviations appear in the lower query
+A. Real-World Production-Grounded Validation                              duration range, likely due to T T F T variations, while the
+   We first verify that InFactPlanner reproduces the energy and           simulated energy distribution includes a few higher-value
+latency estimates reported in two prior real-system studies.              samples absent from the reference measurements. Overall,
+The first study [19] derives its estimates from energy metrics            InFactPlanner reproduces reference energy and latency trends
+collected on a production-grade DGX H100 system executing                 with low deviation, supporting its use for comparative deploy-
+real LLM inference workloads, for which we focus on its                   ment planning.
+DeepSeek-R1 configuration. The second study [20] provides                 B. Scalability Evaluation
+energy and latency traces from real-world deployments, and                   In this section, we study how InFactPlanner scales with
+we use its DeepSeek-R1 deployment on DGX B200, as an                      problem size by reporting the wall-clock time. The input trace
+H100-based setup is not available. Through these trials, we               captures one day of queries from the Azure LLM Inference
+evaluate whether InFactPlanner can realistically reproduce                Dataset [15]. The evaluated traces contain 1.24M, 2.48M,
+energy and latency distributions for real-world LLM inference             4.96M, and 9.92M queries for the 10, 20, 40, and 80-server
+deployments under aligned workload and power-model as-                    one-day configurations, respectively. First, we fix the number
+sumptions, while intentionally abstracting fine-grained serving           of servers per DC to 10 and vary the number of DCs across 1,
+behaviors such as batching and KV-cache dynamics.                         2, 4, and 8. The process completes in 4, 5, 6, and 9 minutes,
+   To ensure consistency, we align InFactPlanner’s parame-                respectively, showing the benefit of parallelization across DCs
+ters with the assumptions of the reference studies. For the               and servers, since runtime does not grow proportionally with
+DeepSeek-R1 on DGX H100 setup [19], we adopt the same                     the number of queries and DCs. Then, we consider a single
+maximum power (Pmax ), model node power using the same                    DC and vary the number of servers per site across 10, 20, 40,
+log-normal distribution, and set the P U E to the median                  and 80, matching the total number of servers in the previous
+reported value. For throughput, we use the same formulation               experiment. In this case, runtime increases from 4 to 7, 14, and
+as the reference study and evaluate Tokens Per Second (TPS)               28 minutes, respectively, showing a more proportional increase
+at the median query characteristics of each workload. To match            because parallelization occurs only across servers within one
+the study’s simplified formulation, we set the time-to-first-             DC. We should note that, for the one-day trace, InFactPlanner
+token latency (TTFT) to zero, so that query duration depends              completed in under 30 minutes across all configurations, while
+solely on token generation time, while concurrency is fixed at            more detailed simulators [14] report over 10 minutes for traces
+one. We then synthesize two traces of 10k queries matching                shorter than 3 minutes. Moreover, across our experiments,
+the reported workloads: (i) traditional queries with 500 input            InFactPlanner used at most 25GB of memory, showing that it
+tokens and short outputs sampled from an exponential distri-              can run on commodity servers without specialized hardware.
+bution with median 300 tokens and IQR 129–618, and (ii)                   These results indicate that the abstraction level adopted by In-
+reasoning queries with 500 input tokens and longer outputs                FactPlanner enables tractable exploration of large deployment
+with median 5k tokens and IQR 2,040–9,717. For the second                 design spaces using commodity infrastructure.
+study [20], we similarly adopt the study’s T P S, T T F T , and
+concurrency parameters for the DeepSeek-R1 on DGX B200                    C. Scenario-based What-if Case Studies
+setup, and replay the study’s reported prompt traces.                        We evaluate four what-if scenarios over the main deploy-
+   Table I compares InFactPlanner with the reference results              ment decisions exposed by InFactPlanner, namely hardware–
+from [19] using median per-query energy, IQR, and percentage              model selection, renewable integration, multi-DC carbon in-
+error. InFactPlanner reproduces the reference accounting esti-            tensity, and a scenario with carbon-aware load balancing poli-
+mates with deviations below 9%. This holds for both median                cies. Each scenario is specified through a YAML configuration
+and IQR values, preserving the energy-distribution character-             and runs end-to-end without code changes, allowing us to
+istics observed on the measured DGX H100 deployment. It                   isolate how individual configuration choices affect latency,
+also captures the substantial increase in energy consumption              energy, carbon emissions, and water use. We use perfor-
+caused by reasoning workloads, a key finding of the reference             mance metrics from [17] and GPU power requirements from
+study. Fig. 3 further compares the real and simulated energy              NVIDIA’s documentation. We sample the Azure LLM Infer-
+and latency distributions of the second study [20], providing a           ence Dataset [15] to obtain a one-week trace corresponding
+        Fig. 4. Metrics for different GPU-LLM combinations.         Fig. 5. DC with 10 DGX H100 GPUs - gpt-oss 120B and local RES
+to a 10-server DC. We also transferred the trace to start from
+October 5, 2025, and we kept the days of week the same as
+in the original dataset, with the DC geolocation being near
+Athens, Greece (GR). Rather than focusing on a single fixed
+deployment or an explicit parameter-sensitivity analysis, these
+scenarios assess how predicted sustainability and performance             Fig. 6. Timeline of carbon emissions for two countries.
+outcomes vary across alternative infrastructure configurations.
+   1) Performance of LLM and Hardware Pairings: We first
+compare six hardware–model pairings using DGX H100 and
+DGX B200 servers with Llama 3.3 70B, Llama 4 Maverick,
+and gpt-oss 120B, while keeping the site, trace, and efficiency
+parameters fixed. Fig. 4 reports the resulting metrics. The         Fig. 7. Total metrics for two deployments with renewable integration.
+Llama models consume up to 50% more energy and produce            two sites, with the same efficiency metrics (P U E, W U E), but
+up to 50% higher carbon emissions, mainly because of higher       with different carbon-intensity time-series, and without RES.
+first-token latency and lower T P S than gpt-oss, as reported     The two DCs share the same input trace, so we can compare
+in [17]. DGX B200 pairings further increase the environmental     their environmental impact. Fig. 6 presents the time series of
+footprint by 35% due to higher system power, but reduce           carbon emissions for the two countries. GR emits more CO2
+mean latency by up to 77% and active queries per server by        than ES, due to differences in the electricity generation mix.
+63%. Despite these performance gains, the footprint increases        The operator then aims to establish a PV panel park in one
+because the one-week query trace contains substantial idle        of the two countries and must determine the optimal location.
+periods, during which DGX B200 GPUs draw more idle                The previous configuration is extended by incorporating RES
+power than DGX H100 GPUs. Since Llama 4 and gpt-oss               for GR and subsequently for ES, allowing us to calculate
+120B also provide higher accuracy based on the MMLU               the total environmental impact associated with energy needs
+benchmark [17], [21], the preferred deployment depends on         and carbon emissions. Specifically, Fig. 7 reports the total
+whether the operator prioritizes environmental impact, latency,   grid energy, RES energy, and carbon emissions for the two
+or accuracy. For the remaining scenarios, we use 10 DGX           deployments (RES GR, RES ES), alongside the baseline
+H100 nodes with gpt-oss 120B as the default plan.                 without RES (red dashed line). The grid and RES energy
+   2) Single-site deployments with RES integration: Next, we      values of the two deployments differ by only 0.3%, owing to
+keep the baseline deployment and attach on-site RES using         their relatively similar latitudes and timezones, which result
+ML-based modules from [18]. This experiment verifies that         in comparable solar energy production patterns throughout
+users can model local generation and obtain aligned time series   the day. In contrast, placing RES in GR reduces carbon
+for power demand, residual grid draw, carbon emissions, and       emissions by 7.5% compared to RES ES, because it displaces
+water consumption. Fig. 5 reports the resulting power, carbon,    electricity from a more carbon-intensive grid. This scenario
+and water trends over one week. The first plot shows the          shows that RES placement depends not only on RES output,
+average power on an hourly basis in three forms: the red          but also on the carbon intensity of the displaced grid energy.
+dashed line shows the total power required by the DC, the grey       4) Carbon-Aware Utilization-Balanced Routing: Next, the
+line shows the power supplied by local RES, and the black         operator evaluates carbon and utilization-aware routing across
+line indicates the power drawn from the grid. The remaining       sites. For each incoming request, the Inter Load Balancer
+plots show the corresponding carbon emissions and water           computes a score for each candidate site using its effective
+consumption of that period. Thus, the estimated footprint is      carbon cost and utilization. The effective carbon cost is defined
+shaped by the temporal alignment between workload demand,         as Ei = max(0, Ci − wr Ri ), where Ci is the normalized grid
+local RES generation, and residual grid dependence.               carbon intensity, Ri the normalized RES availability, and wr
+   3) Multi-site DCs under Heterogeneous Grids and RES:           controls how much RES mitigates the carbon penalty. The final
+Next, we consider an operator who plans to build two DCs          score is Si = wc Ei + wu Ui , where wc sets the importance of
+in Greece (GR) and Spain (ES) by extending the baseline to        carbon-aware placement, wu controls the penalty for already
+                                                                    renewable integration, placement, and routing decisions. In
+                                                                    future work, we plan to validate InFactPlanner with opera-
+                                                                    tional DC traces, measured power behavior, and production
+                                                                    constraints to refine its accounting models under realistic
+                                                                    conditions. We also plan to extend it beyond centralized DCs
+        Fig. 8. Metrics for different load balancing algorithms.    toward cloud-edge deployments, where LLM inference may
+utilized sites, and Ui is estimated from a running count of         span large DCs, edge sites, and constrained edge devices. This
+previous assignments. Each request is routed to the site with       will enable the study of placement, routing, and sustainability
+the lowest score, favoring low-carbon and RES-rich periods          trade-offs across heterogeneous infrastructures with different
+while avoiding persistent workload concentration at one site.       latency, energy, carbon, and resource characteristics.
+   We compare three illustrative prompt routing policies                                           R EFERENCES
+against the default round-robin policy: carbon-only (wc =            [1] J. Stojkovic, C. Zhang, I. Goiri, J. Torrellas, and E. Choukse, “
+1.0, wu = 0.0), balanced (wc = 0.5, wu = 0.5), and carbon-               DynamoLLM: Designing LLM Inference Clusters for Performance and
+dominant (wc = 0.75, wu = 0.25). In all cases, wr = 1.0. We              Energy Efficiency ,” in IEEE HPCA, pp. 1348–1362, IEEE, Mar. 2025.
+                                                                     [2] Goldman Sachs, “Ai to drive 165% increase in data center power demand
+omit utilization-only routing since, when sites have equal ca-           by 2030.” https://bit.ly/3UeyjIt, 2023.
+pacity, it behaves similarly to round-robin. Fig. 8 (left) shows     [3] Scientific American, “Ai will drive doubling of data center energy
+the carbon impact of the routing policies. Carbon-only routing           demand by 2030.” https://bit.ly/4qfaUCQ, 2023.
+                                                                     [4] International       Energy         Agency,        “Energy       and     AI.”
+achieves the largest carbon reduction, lowering emissions by             https://www.iea.org/reports/energy-and-ai, 2025.
+7% compared to round-robin, but it also concentrates more            [5] Stanford Institute for Human-Centered Artificial Intelligence, “The 2026
+requests at the cleaner site. Carbon-dominant routing provides           ai index report.” https://bit.ly/4xDA9RI, 2026.
+                                                                     [6] Penn State University, “Why AI uses so much energy and what we can
+a slightly smaller reduction of 3% while reducing this imbal-            do about it.” https://bit.ly/4qaq8sA, 2023.
+ance, whereas the balanced policy achieves a more moderate           [7] M. Özcan, P. Wiesner, P. Weiß, and O. Kao, “Quantifying the Energy
+reduction of 1% and keeps assignments closer to round-robin.             Consumption and Carbon Emissions of LLM Inference via Simulations,”
+                                                                         in Workshop on Performance and Energy Efficiency in Concurrent and
+Moreover, Fig. 8 (right) shows the performance impact, with              Distributed Systems (PECS), 2025.
+carbon-only routing increasing latency by 22%. The balanced          [8] N. Jegham, M. Abdelatti, L. Elmoubarki, and A. Hendawi, “How Hungry
+policy keeps latency within 2% of round-robin, while carbon-             is AI? Benchmarking Energy, Water, and Carbon Footprint of LLM
+                                                                         Inference,” arXiv preprint arXiv:2505.09598, 2025.
+dominant routing offers an intermediate trade-off. Overall,          [9] L. Luo, W. Wu, W. Tsai, D. Di, and F. Zhang, “Simulation of power
+carbon-aware routing reduces emissions without changing the              consumption of cloud data centers,” Simulation Modelling Practice and
+infrastructure, but the routing weights (wr , wc , wu ) determine        Theory, vol. 39, 2013. S.I.Energy efficiency in grids and clouds.
+                                                                    [10] S. Samsi, D. Zhao, J. McDonald, B. Li, A. Michaleas, M. Jones,
+the carbon–performance trade-off.                                        W. Bergeron, J. Kepner, D. Tiwari, and V. Gadepally, “From Words
+D. Validity Considerations                                               to Watts: Benchmarking the Energy Costs of Large Language Model
+                                                                         Inference,” in Proceedings of the IEEE HPEC, pp. 1–9, 09 2023.
+   InFactPlanner targets deployment-level what-if analysis          [11] P. Li, J. Yang, M. A. Islam, and S. Ren, “Making AI Less ’Thirsty’,”
+rather than low-level GPU serving simulation. It abstracts fine-         Communications of the ACM, vol. 68, pp. 54 – 61, 2023.
+                                                                    [12] S. Qi, D. Milojicic, C. Bash, and S. Pasricha, “SHIELD: Sustainable
+grained effects such as batching, KV-cache pressure, memory              Hybrid Evolutionary Learning Framework for Carbon, Wastewater, and
+contention, and prefill/decode separation through configurable           Energy-Aware Data Center Management,” in Proceedings of IGSC, (New
+hardware–model profiles. This improves scalability and en-               York, NY, USA), p. 56–62, ACM, 2024.
+                                                                    [13] P. Patel, E. Choukse, C. Zhang, A. Shah, I. Goiri, S. Maleki, and
+ables rapid comparison across deployment options, but may                R. Bianchini, “Splitwise: Efficient Generative LLM Inference Using
+deviate from production serving stacks under highly dynamic              Phase Splitting,” in ACM/IEEE ISCA, pp. 118–132, 2024.
+workloads. The accuracy of its environmental accounting             [14] J. Cho, H. Choi, and J. Park, “LLMServingSim2.0: A Unified Sim-
+                                                                         ulator for Heterogeneous Hardware and Serving Techniques in LLM
+depends on the fidelity of input models and datasets, including          Infrastructure,” IEEE Computer Architecture Letters, 2025.
+hardware power profiles, throughput estimates, RES models,          [15] Microsoft Azure, “Azure LLM Inference Dataset 2024.” https://github.
+weather traces, grid carbon intensity, and WUE parameters.               com/Azure/AzurePublicDataset, 2024.
+                                                                    [16] Y. Xiang, X. Li, K. Qian, W. Yu, E. Zhai, and X. Jin, “ServeGen:
+Since the evaluated scenarios depend on selected traces,                 Workload Characterization and Generation of Large Language Model
+assumptions, and routing configurations, the results should              Serving in Production,” 2025.
+be interpreted as comparative planning studies rather than          [17] “Artificial analysis.” https://artificialanalysis.ai. Accessed: 7/12/2025.
+                                                                    [18] M. Symeonides, N. Tsiopani, G. Maouris, D. Trihinas, G. Pallis, and
+exact production-footprint certification. Finally, InFactPlanner         M. D. Dikaiakos, “CarbonOracle: Automating Energy Mix & Renew-
+excludes embodied carbon and does not credit surplus RES                 able Energy Source Forecast Modeling for Carbon-Aware Micro Data
+exports; excess generation only reduces grid draw to zero.               Centers,” in IEEE/ACM UCC, pp. 246–255, IEEE, 2024.
+                                                                    [19] F. Oviedo, F. Kazhamiaka, E. Choukse, A. Kim, A. Luers, M. Nakagawa,
+                      VII. C ONCLUSION                                   R. Bianchini, and J. M. Lavista Ferres, “Energy Use of AI Inference:
+   In this paper we introduced a trace-driven analytical frame-          Efficiency Pathways and Test-Time Compute,” 2024.
+                                                                    [20] J.-W. Chung, J. J. Ma, R. Wu, J. Liu, O. J. Kweon, Y. Xia, Z. Wu,
+work for estimating the sustainability footprint of LLM infer-           and M. Chowdhury, “The ML.ENERGY Benchmark: Toward Automated
+ence across geo-distributed DCs. Our evaluation shows that               Inference Energy Measurement and Optimization,” in NeurIPS Datasets
+InFactPlanner can reproduce real-system energy-accounting                and Benchmarks, 2025.
+                                                                    [21] D. Hendrycks, C. Burns, S. Basart, A. Zou, M. Mazeika, D. Song, and
+trends, scale to multi-million-query workloads, and support              J. Steinhardt, “Measuring Massive Multitask Language Understanding,”
+deployment-level what-if analysis across hardware selection,             in International Conference on Learning Representations, 2021.
+

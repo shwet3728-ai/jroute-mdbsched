@@ -1,0 +1,593 @@
+                                             TokenJoule: Energy Modeling for Distributed Training and
+                                                               Inference of LLMs
+                                                                    George Karfakis∗ , Lime Yao∗ , Joyjit Kundu† , Debjyoti Bhattacharjee† , Puneet Gupta∗
+                                                                             ∗ University of California, Los Angeles, USA       † imec, Belgium
+
+
+
+                                           Abstract—As large language models (LLMs) scale, energy                                                 Training                                 Design change
+                                         dictates operating cost, cooling, and cluster capacity across                                    6       Inference                         HBM J/bit ×0.5, same bandwidth
+                                         training and inference. Early hardware design-space exploration                                                                             Dynamic memory energy
+
+
+
+                                                                                                                    Energy per GPU (kJ)
+                                         (DSE) requires predicting energy before silicon exists, yet perfor-                                                                 Fitted power model
+                                                                                                                                          4
+                                         mance models miss hidden component work while prior energy                                                                                    Emem = Pfit × tactive
+                                         predictors calibrate to deployed GPUs. We present TokenJoule,                                                                                              fitted   same
+
+
+
+
+arXiv:2611.31509v1 [cs.PF] 23 Nov 2026
+                                         an open-source analytical tool that derives device kernel se-                                                                                     J/bit lumped into Pfit
+                                         quences, tiled compute, shared-memory staging, cache residency,                                  2
+                                         and collective traffic, pricing activity directly with component                                                                    Activity-based (TokenJoule)
+                                         energies. With zero workload fitting, TokenJoule achieves 3.3–                                                                                Emem = Nbits × ebit
+                                                                                                                                          0
+                                         6.6% activity error (151 A100/H100 runs) and 3.0–6.8% A100                                           0     10         20   30                               same      ×0.5
+                                         energy error, guiding parallelism, memory packaging, and 3D-                                               Runtime (s)                               Emem ×0.5
+                                         DRAM chip co-design.                                                                                            (a)                                       (b)
+                                           Index Terms—large language models, energy modeling, analyti-
+                                         cal modeling, GPU, distributed systems, design-space exploration          Fig. 1. (a) Measured energy per GPU vs. runtime for A100 LLM
+                                                                                                                   training and inference runs (dashed line: single average power). (b)
+                                                                                                                   Halving HBM energy per bit at fixed bandwidth is not parameterized
+                                                                  I. I NTRODUCTION                                 in fitted power models (Pfit × tactive , regressed on whole-GPU
+                                            As large language models (LLMs) scale in size and deployment,          power), whereas TokenJoule halves ebit directly.
+                                         energy has become a primary constraint on training and serving
+                                         systems. It dictates electricity cost, cooling and power-delivery                                                      TABLE I
+                                         design, and system scale. To guide early design-space exploration                                    C OMPARISON OF ENERGY- MODELING CAPABILITIES .
+                                         (DSE), architects need models that predict how candidate hardware
+                                         parameters and execution strategies jointly affect energy.                                                                                           Energy
+                                            Existing performance models for early LLM system explo-                  Work                                                Inf. Tr. Dist.              Approach
+                                                                                                                                                                                               DSE
+                                         ration [1]–[5] are ill-suited to this task: they predict runtime from
+                                         the bottleneck, whereas energy depends on the total work across             SweetSpot [13]                                      ✓      ×      ×         ×          Analytical + fit
+                                         compute and the memory hierarchy. Off-chip traffic hidden behind a          EnergAIzer [6]                                      ✓      ×      ×         ◦          Analytical + fit
+                                         compute-bound matrix multiply, padded arithmetic in narrow decode           EnergyLens [15]                                     ✓      ×      ✓         ×          Analytical + fit
+                                         matrices, and repeated on-chip operand reads can all draw energy            Enskat & Wiesner [14]                               ×      ✓      ×         ×          Analytical + fit
+                                         without affecting runtime [6]. Measured A100 runs whose runtimes            WattGPU [11]                                        ✓      ×      ×         ×          Learned
+                                         match within 10% differ by up to 6.6× in energy per GPU because             PIE-P [12]                                          ✓      ×      ✓         ×          Learned
+                                         their total work differs (Figure 1a). No single average power maps
+                                         runtime to energy, so energy must be computed from activity.               TokenJoule               ✓ ✓ ✓            ✓   Analytical
+                                            Evaluating unbuilt hardware further requires pricing this activity     Inf.: Inference, Tr.: Training, Dist.: Distributed. ◦: Scales
+                                         without empirical fitting, since candidate designs have no silicon mea-   cores/BW/clock at fixed energy efficiency.
+                                         surements to calibrate against. Cycle-level GPU power simulators [7],
+                                         [8] cannot scale to distributed LLM execution, while analytical
+                                         accelerator estimators [9], [10] target per-layer spatial dataflows and   activation recomputation, and gradient collectives, whereas decode is
+                                         do not derive multi-kernel GPU or collective activity. Recent LLM         governed by small-batch underutilization and memory accesses. A
+                                         energy predictors instead rely on measured-GPU calibration: learned       design change that saves energy in one regime can be ineffective in
+                                         models [11], [12] regress measured energy on workload features,           the other, yet existing LLM predictors cover only one (Table I).
+                                         while fitted analytical models either calibrate coefficients to coarse       To support calibration-free hardware DSE across both regimes, we
+                                         utilization or traffic terms [13], [14] or map isolated-kernel activity   present TokenJoule, an analytical energy model for distributed LLM
+                                         to module busy times scaled by regressed power coefficients [6],          training and inference. Given a workload, parallelization strategy, and
+                                         [15]. Fitting onto whole-GPU power lumps per-access energy with           hardware configuration, TokenJoule derives accurate component-level
+                                         component speed and bus width, leaving knobs such as memory               activity across the full multi-kernel execution, tracking compute units
+                                         joules per bit (Figure 1b) or cache size unparameterized.                 and the memory hierarchy as hardware parameters and mappings
+                                            Hardware DSE must also cover both training and inference. De-          change. Pricing these predicted accesses directly with component en-
+                                         ployed accelerators often serve both, which stress compute, memory,       ergy constants and static power lets architects vary speeds, capacities,
+                                         and interconnects differently: training is shaped by capacity limits,     and per-access energies independently.
+      Existing                                            Energy constants                   (a) Tiled execution
+                                                                                             L2                                      Ñ                                                 zero padding
+   Inputs                                            E = Σi Ni ei + Pstatic T                                 B
+                                                          per access     per second                                                                     GN     GK slices
+  Workload                                                                                                   K̃    1        2        3         …
+Parallelization           TokenJoule
+                                                                                                                                                                            1   2   3    … GN
+ Hardware                 tiles, cache size, rates                                                                 TN                                                   C
+                                                            Activity            Graph
+                            Kernel              Tile                           execution               K̃                                                                                         I
+                                                          Matrix FLOPs         + roofline         A                 core
+ Performance               sequence            model                                                          TM                                                epilogue
+                                                                                                        I            SMEM                 WN                                                      II
+    model                    GEMM            operand      Vector FLOPs                                                                                           write
+                                                                                                        II                                     TK                                                 III
+  Task graph                                 re-reads     SMEM bytes                                                      TK
+                            softmax
+                  model                     Memory        L2 bytes                          M̃        III              WM                                                                         ⋮
+ Per-device        ops        norm         residency                                                                             matrix
+                                                          DRAM bytes                                   ⋮                          unit             TM×TN                                          GM
+  compute                                    model
+                                   buffers +              Network bytes schedule                      GM
+                                   lifetimes                            + network                                                                              ×Ncore
+  Network
+   graph                                                                                     (b) Memory residency model
+                                                                                                                                                                                                  L2
+                                                                                                C                B           A                                                           reused
+Fig. 2. Overview of TokenJoule: per-device kernel expansion, tiled                          … (write)         (read k)    (read k)                  A        hit → stays on chip
+
+execution modeling, and a step-level memory residency model predict                          operand re-reads                                       B              C (dirty)         dead (dirty)
+hardware activity, which combines with independent component                                 in launch order
+energy constants and static power.                                                                                                     miss                 eviction                 overwritten,
+                                                                                                                                (DRAM read)             (DRAM write)                no DRAM write
+                                                                                                                                                                   DRAM
+
+  Compared with prior LLM energy predictors (Table I), our contri-                          Fig. 3. (a) Across Ncore cores, each TM ×TN output tile of the zero-
+butions are:                                                                                padded GM ×GN grid stages TK slices in SMEM, feeds (WM , WN )
+  • Full-stack activity formulation: Deriving per-device compute,                           sub-tiles to the matrix unit, and writes the accumulated C tile to L2
+    memory, and collective activity across distributed LLM training                         once, re-reading row blocks of A and column blocks of B across
+    and inference without profiling (Section III).                                          the grid. (b) In the memory residency model, operand re-reads and
+  • Component and system validation: Validating activity within                             writes arrive in launch order at the fixed-size L2: hits stay on chip,
+    3.3%/6.6% mean absolute percentage error (MAPE) across                                  misses and dirty evictions become off-chip DRAM bytes, and reused
+    151 A100/H100 runs against Nsight Compute (NCU) hard-                                   dead allocations are overwritten without DRAM writes.
+    ware counters, step energy within 3.4%/4.4% (single-GPU) and
+    6.8%/3.0% (multi-GPU inference/training) with 4.3–8.4% step-                                                         III. T OKEN J OULE M ETHODOLOGY
+    time MAPE, and external inference energy within 9.5% versus
+                                                                                            A. Overview
+    16.1% for EnergyLens (Section IV).
+  • Cross-stack hardware DSE: Demonstrating parallelism co-                                    Given a workload, parallelization strategy, and target hardware, an
+    search, memory packaging trade-offs, and power-capped 3D-                               existing distributed performance model (we use RAPID-LLM [5])
+    DRAM floorplan exploration across training and inference (Sec-                          supplies the per-device task graph of logical compute and collective
+    tion V).                                                                                operations alongside collective network bytes. These task-level graphs
+                                                                                            capture inter-device transfers, but do not resolve on-device hardware
+                                                                                            activity. From each device’s operations, TokenJoule independently
+                                   II. BACKGROUND                                           derives the on-device terms of Ni : issued matrix and vector FLOPs,
+                                                                                            and SMEM, L2, and off-chip DRAM bytes.
+   Distributed LLM training and inference partition the workload                               Following Figure 2, TokenJoule reconstructs each device’s kernel
+across devices via data, tensor, pipeline, and expert parallelism (DP,                      sequence with tensor buffer sizes and lifetimes from the framework’s
+TP, PP, and EP) into per-device operations interleaved with collective                      operator-fusion, activation-recomputation, and master-weight preci-
+communication. Although training, prefill, and decode stress the sys-                       sion semantics. Alongside matrix multiplications (GEMMs, including
+tem differently, the software runtime lowers each device’s operations                       mixture-of-experts (MoE) layers), attention, and non-matrix kernels,
+into a sequence of kernels that all use the same hardware units.                            this sequence tracks weights, key-value (KV) cache state in prefill and
+Kernels compute on matrix and vector units and move data through                            decode, and activations, gradients, and optimizer states in training.
+three memory levels: per-core shared memory (SMEM), a shared                                From this sequence, TokenJoule models kernel compute and SMEM
+L2 cache, and off-chip DRAM (such as HBM on GPUs). Collective                               (Section III-B), step-level L2 and DRAM traffic (Section III-C),
+communication transfers data across inter-device links.                                     collective communication (Section III-D), and step time and energy
+   Energy per operation varies by more than an order of magnitude                           pricing (Section III-E).
+across these components. On modern GPUs, a vector FLOP costs                                B. Kernel Compute and SMEM
+roughly 18× a matrix FLOP, and DRAM access energy is roughly
+3× that of L2 and 8× that of SMEM [16]. Predicting dynamic                                      Mapping each kernel in the sequence onto hardware begins with
+energy therefore requires tracking activity Ni (FLOPs or bytes) at                          tiling, as tile dimensions determine issued FLOPs (including zero-
+each compute unit, memory level, and network link and weighting                             padding), intra-tile SMEM staging, and inter-tile L2 re-reads, each a
+it by the corresponding energy cost ei . Adding static power Pstatic                        major driver of dynamic energy.
+over step time T yields total step energy:                                                  Matrix kernels. Because tiled datapaths execute fixed-width blocks,
+                                                                                            an (M, N, K) GEMM C = AB decomposes into feasible
+                                      X                                                     (TM , TN , TK ) tiles within matrix-unit, occupancy, and SMEM limits,
+                             E=            Ni ei + Pstatic T.
+                                                                                            slicing large dimensions and zero-padding narrow ones (Figure 3a).
+                                       i
+                           (a) Tile padding                           (b) Padding energy                             TABLE II
+                  64                 TokenJoule                  25            padded FLOPs     L2 AND HBM BYTE MAPE AGAINST A100 NCU HARDWARE
+                                     NCU                                       padded SMEM
+
+                                              Share of dynamic
+                  32                                             20                               COUNTERS ACROSS THE 99 A100 RUNS (S ECTION IV-A).
+
+
+Issued / useful   16                                             15
+ matrix FLOPs                                    energy (%)
+                                                                                              Tiling    L2 Cache Model                     L2 MAPE       HBM MAPE
+                   8                                             10                           Untiled   None (size 0)                        47.8%           15.2%
+                   4                                              5                           Tiled     None (size 0)                         3.0%           263%
+                   2                                              0                           Tiled     Per-kernel ideal [6]                 3.0%            15.2%
+                       1     2   4   8 16 32                          1    2   4   8 16 32    Tiled     Infinite                              3.0%           43.5%
+                           Decode batch B                                 Decode batch B      Tiled     Finite, cold per kernel              3.0%            10.6%
+                                                                                              Tiled     Finite, persistent (TokenJoule)      3.0%            5.3%
+  Fig. 4. Llama-3.1-8B decode on A100 across small batch sizes
+  B = 1–32: (a) issued-to-useful matrix FLOP ratio from Nsight
+  Compute (NCU) hardware counters and TokenJoule, and (b) share of
+  step dynamic energy from padded matrix FLOPs and padded SMEM                                and infinite L2 (43.5%) mispredict HBM traffic, and cold per-kernel
+  traffic.                                                                                    finite-L2 error (10.6%) halves once L2 state persists across kernels
+                                                                                              in TokenJoule (5.3%).
+
+  TokenJoule analytically selects the feasible tile that maximizes useful                     D. Collective Communication
+  (unpadded) throughput. Forming a grid of Gd = ⌈d/Td ⌉ tiles
+                                                                                                 Distributed parallelisms interleave compute kernels with tensor,
+  (d ∈ {M, N, K}) pads each dimension to d˜ = Gd Td and issues
+                                                                                              expert, pipeline, and data-parallel collectives that draw energy both
+  F = 2M̃ Ñ K̃ matrix FLOPs, pricing useful (2M N K) and zero-
+                                                                                              on device and across interconnect links. On each device, reduction
+  padded (F − 2M N K) operations separately for lower zero-input
+                                                                                              collectives (AllReduce and ReduceScatter) contribute vector-priced
+  switching [16]. Staging tiles in SMEM across register (WM , WN )
+                                                                                              reduction FLOPs, while analytical collective formulas capture buffer
+  sub-tiles and writing C once generates F2 ( W1M + W1N ) element reads
+                                                                                              traffic through L2 and DRAM, displacing cached compute tensors
+  and M N element writes in SMEM, scaled by precision bytes. On
+                                                                                              in the residency model. Across devices, the distributed task graph
+  A100 Llama-3.1-8B decode (Figure 4), narrow batches (M < TM )
+                                                                                              applies the collective algorithm across each network dimension to
+  inflate issued matrix FLOPs up to 64× with matching SMEM traffic
+                                                                                              determine transmitted bytes priced at that link’s energy per byte.
+  behind HBM-bound runtime, reaching 20.5% of dynamic energy.
+                                                                                              Parallelism also feeds back into Section III-B: tensor and expert
+  Attention and vector kernels. Fused attention chains tiled GEMMs
+                                                                                              sharding narrow per-device matrix widths and token rows, altering
+  with vector-unit online softmax in SMEM via FlashAttention [17]
+                                                                                              tile padding and cache reuse.
+  without materializing intermediate score buffers. Standalone element-
+  wise, normalization, optimizer, and collective kernels (plus occasional                     E. Step Time and Energy Pricing
+  library-dispatched matrix-vector decode kernels) execute on vector
+  units without SMEM staging, issuing vector FLOPs from logical                                  Because static energy Pstatic T acts over the full step across
+  shapes.                                                                                     devices, TokenJoule predicts each kernel’s duration from its tiled
+                                                                                              GEMM or multi-level roofline model across compute, SMEM, L2,
+  C. L2 and DRAM Traffic                                                                      and DRAM, bounded below by a kernel launch floor (Figure 2). Task-
+      Vector kernels stream each tensor buffer once through L2, whereas                       graph scheduling then combines per-device kernels with collective
+  tiled matrix kernels re-read inputs across tiles that stage operands                        transfers, capturing compute-communication overlap and scheduled
+  independently in SMEM. Across the GM × GN grid, cores fetch A                               pipeline bubbles in the step completion time T .
+  from L2 GN times, fetch B GM times, and write C once (Figure 3a),                              Substituting predicted (Ni , T ) into Section II’s energy equa-
+  with analogous passes in fused attention. Summing these passes and                          tion with component parameters (ei , Pstatic ) yields step energy E,
+  writes across the kernel sequence gives total L2 bytes.                                     scaling on-device dynamic access energies with squared operating
+      Off-chip DRAM bytes come from L2 misses and dirty evictions                             voltage when clock frequency varies. Deployed accelerators obtain
+  from the fixed-size cache, both within a multi-pass GEMM and                                (ei , Pstatic ) from published microbenchmarks and idle power (Sec-
+  across consecutive kernels (Figure 3b). Because LLM kernels sweep                           tion IV), whereas unbuilt designs specify candidate architectural and
+  contiguous buffers in structured passes, TokenJoule captures both                           circuit parameters directly (Section V).
+  effects without tracking individual cache lines using a memory
+  residency model over Section III-A’s buffer sizes and lifetimes.                                                      IV. VALIDATION
+  Walking the sequence in launch order, the model tracks resident buffer
+                                                                                              A. Activity Validation
+  ranges in L2 as new passes arrive and displace older data. Compact
+  multi-pass inputs (A) and activations passed between unfused kernels                           Validating Ni directly before applying energy prices guards against
+  hit on chip when they fit, whereas large weight tensors (B) exceed                          cross-component error cancellation across architectures. Using Nsight
+  L2, evict earlier data across sweeps, and read from DRAM. Kernel                            Compute (NCU) [18] hardware counters under non-flushing full-step
+  outputs (C) remain in L2 for consumers: dirty evictions write back                          replay on NVIDIA A100 and H100 GPUs (80 GB), we measure 151
+  to DRAM, whereas freed buffers overwritten in place before eviction                         runs (99 A100, 52 H100) across vLLM prefill, vLLM decode, and
+  avoid DRAM writes.                                                                          training on dense and MoE Llama [19], [20], SmolLM2 [21], and
+      Table II motivates both stages across all 99 A100 runs: omitting                        Qwen [22], [23] models (0.36B–30B). Figure 5 compares predicted
+  tiling misses L2 tile re-reads (47.8% vs. 3.0% error), whereas under                        and measured HBM, L2, and SMEM bytes and issued matrix FLOPs,
+  tiling, zero L2 (263% HBM error), per-kernel ideal reuse [6] (15.2%),                       achieving 3.3% overall MAPE on A100 and 6.6% on H100.
+                     HBM (GB)                     L2 (GB)                         SMEM (GB)                                                                                FLOPs (TFLOP)
+                                                                            10k
+                      MAPE                         MAPE                            MAPE                                                                                      MAPE
+                      A100 5.3%                    A100 3.0%                       A100 3.7%                                                                     100         A100 1.0%
+                                             1k
+                      H100 6.1%                    H100 8.7%                       H100 10.3%                                                                                H100 1.2%
+               100                                                           1k                                                                                                                                               prefill
+                                                                                                                                                                   10
+
+
+   Predicted
+                                            100
+                                                                                                                                                                                                                              decode
+                                                                            100                                                                                                                                               training
+                                                                                                                                                                       1
+                10                                                                                                                                                                                                            A100
+                                             10
+                                                                             10                                                                                   0.1                                                         H100
+
+                 1                            1
+                                                                              1                                                                                 0.01
+                      1      10     100            1    10   100     1k           1      10         100    1k                                           10k                0.01   0.1     1    10          100
+                            Measured                     Measured                                 Measured                                                                              Measured
+
+
+  Fig. 5. Predicted versus measured hardware activity across 151 full-step runs on A100 (99 dense and MoE runs) and H100 (52 runs).
+
+
+                       TABLE III
+                                                                                                                                                             prefill        decode        |     PyTorch (HF)              Megatron
+  A100 (80 GB) HARDWARE AND ENERGY INPUTS (1410 MH Z
+                               2
+    REFERENCE [16], SCALED BY V AT RUN CLOCK [24]).
+                                                                                                                          1.4
+                                                                                                                                                             vLLM inference                                      Training
+                                                                                                                          1.3
+
+
+
+
+                                                                                           Predicted / measured energy
+               Parameter                                            Value
+                                                                                                                          1.2
+               Datasheet specifications [25]
+               HBM bandwidth (PCIe / SXM4)              1.94 / 2.04 TB/s                                                  1.1
+
+               SMEM per SM / L2 capacity               164 KB / 40 MB                                                     1.0
+
+               GPU microbenchmarks (1410 MHz) [16]                                                                        0.9
+
+               SMEM / L2 bandwidth                 14.8 / 4.3 TB/s                                                        0.8
+               SMEM / L2 / HBM latency [26] 29 / 203 / 566 cycles                                                         0.7
+               FP16 matrix / padded energy   0.70 / 0.37 pJ/FLOP
+                                                                                                                          0.6
+               FP16 vector energy                  12.97 pJ/FLOP
+               SMEM (L1 SRAM) / L2 energy      12.72 / 37.68 pJ/B                                                         0.5
+                                                                                                                                        1B              5B    7B -3B -7B -8B 13B -1B                                 .5
+                                                                                                                                                                                                                        B        7B -3B
+                                                                                                                                     2-            1.      1.       .2        5       .1         -       .2       -1          1.       2
+               HBM access energy                      104.88 pJ/B                                                                  3.        .5-        3-       -3       2.       -3        -2       -3       .5         3-        3.
+                                                                                                                              a-          n2        e n        a       e n       a       m
+                                                                                                                                                                                           a        a       n2         e n        a-
+                                                                                                                           am        e             w        am Qw              am Lla             am we             w          am
+               Interconnect and runtime                                                                                  Ll     Q
+                                                                                                                                    w            Q      L l                L l                L l
+                                                                                                                                                                                                      Q
+                                                                                                                                                                                                                  Q        L l
+
+               Inter-GPU link energy [27]               64 pJ/B (8 pJ/b)
+               Kernel launch floor [28]                            5 µs               Fig. 6. Single-GPU predicted-to-measured energy across 127 A100
+                                                                                      runs (shaded band marks ±5%): 84 vLLM prefill and decode runs
+                                                                                      (3.4% MAPE) and 43 training runs (4.4% MAPE: 23 HuggingFace
+B. Experimental Methodology                                                           PyTorch, 20 Megatron).
+    We validate end-to-end step energy on NVIDIA A100 GPUs
+using published component-level hardware and energy constants                         prediction errors vary more across decode workloads as small-batch
+(Table III). Applying these parameters with zero LLM workload                         kernels become sensitive to launch overheads and narrow-tile dis-
+fitting, we evaluate a single A100 PCIe 80 GB GPU and an 8×                           patch. In training, backward gradients, precision casts, and optimizer
+A100 SXM4 80 GB NVLink node. Inference uses vLLM (prefill                             updates introduce auxiliary kernels and fragmented launches that
+and decode) and training uses HuggingFace PyTorch and Megatron-                       cause slight underprediction on eager HuggingFace PyTorch, whereas
+Core [29]. Single-GPU runs lock the 1065 MHz base clock to avoid                      heavier fusion in Megatron keeps ratios near unity.
+boost and power-capping transients, reading NVML [30] cumulative                      Distributed inference and training. Across 59 runs sweeping TP,
+energy over synchronized windows of repeated steps after warmup                       DP, and PP configurations on an 8× A100 SXM node up to 70B
+while replaying prefill and decode separately and removing inter-                     parameters (Figure 7), TokenJoule achieves 6.8% energy MAPE
+step harness idle energy. For multi-GPU runs, measured step energy                    (5.6% step-time MAPE) on tensor-parallel vLLM inference and 3.0%
+sums NVML readings across GPUs, including on-package NVLink                           energy MAPE (4.3% step-time MAPE) on distributed Megatron
+interface power while excluding external NVSwitch chips. Following                    training. In tensor-parallel decode, sharding shrinks already tiny
+Antepara et al. [16], Pstatic is unloaded GPU idle power (using their                 kernels while adding two AllReduce synchronizations per layer,
+published A100 value for external EnergyLens runs [15]).                              so unpredictable host launch slack and barrier jitter add measured
+                                                                                      static energy. Distributed prefill and Megatron training amortize these
+C. End-to-End Energy Validation                                                       synchronization costs over much larger tensors and coarse gradient
+Single-GPU inference and training. Across 127 single-GPU runs                         collectives, keeping predictions within ∼±10%.
+sweeping batch sizes and sequence lengths on models from 1B to                        Comparison with EnergyLens. We compare TokenJoule predictions
+13B parameters (Figure 6), TokenJoule achieves 3.4% energy MAPE                       against published measurements across the 81 single- and multi-GPU
+(8.4% step-time MAPE) on vLLM inference and 4.4% energy MAPE                          inference runs with consistent per-request metrics in EnergyLens [15]
+(5.8% step-time MAPE) on training. Dense prefill tracks measured                      (Figure 8), spanning dense Llama-3-8B decode and Llama-3-70B
+energy closely because large tiles amortize runtime overheads, while                  prefill alongside MoE Qwen3-30B-A3B prefill. With zero target-
+                                                                                                                                                                                  Kept configuration      Co-searched (layout, batch, recompute)
+                                                                                prefill           decode          |            Megatron
+                                                                                                                                                                                            Training            Decode (DeepSeek-V3)
+                                                                                                                                                                                         (Llama-3-70B)               15 tok/s/user
+                                          1.4                                                                                                                                30
+                                                               vLLM inference                                                      Training
+
+                                                                                                                                                             Energy/token
+                                          1.3
+                                                                                                                                                                             20
+
+
+
+
+     Predicted / measured energy
+                                                                                                                                                             reduction (%)
+                                          1.2
+                                                                                                                                                                             10
+                                          1.1
+
+                                          1.0                                                                                                                                 0
+                                                                                                                                                                                  Capacity BW          FLOP/s Capacity BW          FLOP/s
+                                          0.9
+                                                                                                                                                                                                        (a) 2× upgrade
+                                          0.8
+                                                                                                                                                             Useful compute Tile padding Data movement (on-chip + HBM) Static
+                                          0.7
+                                                                                                                                                                              Kept
+                                          0.6
+                                                                                                                                                              Co-searched
+                                          0.5
+                                                          8B                  3B                      0B                      8B                 13
+                                                                                                                                                   B
+                                                                                                                                                                                     0         1          2            3            4
+                                                        1-               2-
+                                                                            1
+                                                                                                 1-
+                                                                                                   7                1-                       2-
+                                                   a-
+                                                     3.                a-                      3.               a-
+                                                                                                                  3.                       a-                                                Decode energy per token (J), 2× FLOP/s
+                                                                                             a-
+                                            Ll
+                                                 am             Ll
+                                                                  am
+                                                                                     am                    Ll
+                                                                                                             am                      Ll
+                                                                                                                                       am                                                    (b) Decode, 2× FLOP/s: what changes
+                                                                                   Ll
+
+                                                                                                                                                         Fig. 9. (a) Energy-per-token reduction from 2× DRAM capacity,
+Fig. 7. Distributed 2–8× A100 SXM predicted-to-measured energy                                                                                           HBM bandwidth (BW), or matrix FLOP/s over A100-80GB under
+across 59 runs (shaded band marks ±5%): 32 vLLM tensor-parallel                                                                                          kept versus co-searched configurations. (b) Per-token decode energy
+(TP = 2, 4, 8) prefill and decode runs (6.8% MAPE) and 27 Megatron                                                                                       breakdown under 2× FLOP/s.
+training runs (3.0% MAPE).
+
+                                                                                                                                                                                      TABLE IV
+                                                                 TokenJoule                  EnergyLens               |         prefill         decode         M EMORY SYSTEMS AT 1.555 TB/ S BANDWIDTH ( TOTAL
+                                                                                                                                                                  INCLUDES 8.5 P J/ B OF ON - CHIP OVERHEAD [16]).
+                                          1.4
+                                                                              Dense                                                       MoE
+                                          1.3                                                                                                            Memory                                Cap.      Total (DRAM + Link/Switch)
+
+
+
+
+            Predicted / measured energy
+                                          1.2                                                                                                            A100 HBM                            40 GB 13.1 pJ/b (4.6 [16])
+                                          1.1                                                                                                            Direct GDDR7                       128 GB 18.5 pJ/b (10.0 [33], [34])
+                                          1.0                                                                                                            Disagg. LPDDR5X                    640 GB 24.0 pJ/b (5.0 [35] + 10.5 [36], [37])
+                                          0.9
+
+                                          0.8
+
+                                          0.7                                                                                                            A. Hardware Pathfinding with Configuration Co-Search
+                                          0.6
+
+                                          0.5                                                                                                              Hardware upgrades are often evaluated under a fixed software
+                                                                  8B                                B
+                                                                                                  70 ill                                  3B l           deployment, ignoring how new resources unlock more efficient
+                                                                3- e                            3- ef                                   -A fil
+                                                              a- cod                          a- pr                                   0B pre
+                                                            m
+                                                           a d  e                                                                  -3                    parallelisms, batch sizes, or recomputation schedules. Starting from
+                                                        Ll                                am                                   3
+                                                                                        Ll                                 en
+                                                                                                                          w                              an energy-optimal baseline configuration on A100-80GB clusters for
+                                                                                                                     Q
+                                                                                                                                                         64-GPU Llama-3-70B training (8K sequence [31]) and 144-GPU
+                                                                                                                                                         DeepSeek-V3 decode (16K context, ≥15 tokens/s/user [32]), we
+Fig. 8. Predicted-to-measured inference energy for TokenJoule (zero                                                                                      double DRAM capacity, HBM bandwidth, or matrix FLOP/s one at
+workload fitting, 9.5% MAPE) versus calibrated EnergyLens [15]                                                                                           a time and compare keeping the baseline configuration against co-
+(16.1% MAPE) across 81 dense and MoE runs (shaded band marks                                                                                             searching the deployment (Figure 9).
+±5%).
+                                                                                                                                                            With the configurations kept, no upgrade saves more than 6%:
+                                                                                                                                                         added capacity sits idle, and faster bandwidth or compute finishes
+system or workload fitting, TokenJoule achieves 9.5% MAPE versus                                                                                         the same work sooner, saving only static energy (Figure 9a). Co-
+16.1% for EnergyLens’s calibrated predictor, supporting calibration-                                                                                     searching turns the same upgrades into savings of up to 31% and
+free exploration of unbuilt hardware in Section V.                                                                                                       changes which one wins. In training, doubling the capacity saves
+                                                                                                                                                         the most (28%) by removing activation recomputation and reducing
+                                          V. D ESIGN -S PACE E XPLORATION C ASE S TUDIES                                                                 tensor-parallel sharding. In decode, capacity already suffices, but
+                                                                                                                                                         latency limits batching, so 2× FLOP/s overtakes 2× bandwidth (31%
+   The following case studies illustrate early design questions Token-                                                                                   versus 26%) by permitting larger batches that amortize data move-
+Joule can answer before silicon exists. Because TokenJoule derives                                                                                       ment, narrow-tile padding (Section III-B), and static energy while
+component activity without measured-workload fitting, each study                                                                                         useful compute per token stays unchanged (Figure 9b). Upgrades
+starts from our validated A100 baseline (Table III) and varies capac-                                                                                    thus pay off mainly through the deployments they enable, which
+ity, rates, packaging, or circuit energies across candidate designs.                                                                                     TokenJoule prices component by component in both regimes.
+                 A100 HBM (40 GB, 13.1 pJ/b)    Disagg. LPDDR5X (640 GB, 24.0 pJ/b)                                           Pareto front (per cap)                           best training    best decode
+                 GDDR7 (128 GB, 18.5 pJ/b)      Same configuration                                                            No FLOP upgrade (1× FLOP rate and energy)
+
+                 400                                          (a) Throughput
+
+                                                                                                                        2.0
+
+
+
+
+                                                                                       Decode tok/s (× A100 at 400 W)
+     tok/s/GPU
+                 300                                                  HBM
+
+
+                 200         LPDDR5X                                                                                    1.8
+                                                                                                                                                                             250 W
+                 100                                                                                                    1.6
+                                                                                                                                                                                               250 W
+                                                GDDR7
+                   0                                                                                                    1.4
+           1000                                       (b) Energy efficiency
+                                                                                                                        1.2                                                200 W
+                                                                                                                                                          200 W
+                 500
+                                                                                                                        1.0                          150 W
+  tok/kJ
+                                                                                                                                                          A100            Advanced node A100
+                 200                                                                                                                                   (400 W)            (400 W)
+                 100                                                                                                                  0.6         0.8       1.0       1.2    1.4
+                                                                                                                                            Training tok/s (× A100 at 400 W)
+                  50
+                       2               5         10         20              50        Fig. 11. DeepSeek-V2-Lite [38] 8-GPU training and decode through-
+                                       Interactivity (tok/s/user)                     put (× 400 W A100) across 826 mm2 3D-DRAM floorplans under
+                                                                                      150, 200, and 250 W caps (250 W approximates A100 0.29 W/mm2
+Fig. 10. Qwen3-235B-A22B serving (4K input, 1K output) Pareto                         2.5D power density).
+frontiers across 1–16 GPUs (TP, DP, PP, and batch) at matched
+1.555 TB/s bandwidth, shaded by the energy-efficiency winner across
+interactivity: (a) throughput and (b) energy efficiency.                                 We enumerate 726 candidate systems spanning SM allocation, L2
+                                                                                      capacity (down to no L2), L2 bandwidth, and 4–6 DRAM stacks
+                                                                                      under area-scaled leakage and V 2 clock scaling [24]. Because each
+B. Memory Packaging for Serving                                                       candidate evaluation is independent, the sweep is fully parallel and
+                                                                                      completes in tens of minutes.
+   LLM serving needs capacity for weights and multi-request KV
+                                                                                         Conventional 2.5D GPUs rely on a large L2 to shield costly off-die
+caches so that larger batches can amortize weight reads and static
+                                                                                      HBM accesses, whereas low-energy 3D DRAM prompts both regimes
+power. On-package HBM caps that capacity: its wide, low-energy
+                                                                                      to shrink L2. At 250 W on the advanced node, best decode (48 SMs,
+interfaces must line the compute die’s shoreline on a reticle-limited
+                                                                                      5 stacks, 2.06× A100) removes L2 completely given low KV reuse,
+interposer. Moving DRAM off the interposer removes the cap but
+                                                                                      while best training (88 SMs, 4 stacks, 1.47× A100) pares L2 to 0.25×
+costs more energy per bit. At matched 1.555 TB/s bandwidth
+                                                                                      yet retains it to prevent a 2.6× DRAM traffic jump, with balanced
+and static power, we compare A100 HBM against board-mounted
+                                                                                      solutions within 5% of both optima. Removing the FLOP upgrade
+GDDR7 and SerDes-disaggregated LPDDR5X (Table IV) for Qwen3-
+                                                                                      (dashed fronts) confirms what drives each regime: 3D DRAM alone
+235B-A22B serving on 1–16 GPUs (Figure 10).
+                                                                                      still achieves 1.85× decode at 250 W (1.44× at 200 W) with the same
+   The winner depends on interactivity. Above 20 tokens/s/user,
+                                                                                      no-L2 floorplan, whereas training drops to 1.17× and 0.93× (near
+batches are small, so all three memories run the same configuration
+                                                                                      the 1.11× advanced-node 2.5D A100), showing 3D DRAM drives
+at the same speed. Only energy per bit separates them: HBM delivers
+                                                                                      decode while training requires co-scaling logic and 3D DRAM.
+12–15% more tokens per joule than GDDR7 and 25–29% more than
+LPDDR5X. Below 20 tokens/s/user, larger memories admit larger                                                                                      VI. C ONCLUSION
+batches: GDDR7 wins down to 6 tokens/s/user with up to 2.3×                              We presented TokenJoule, an analytical energy model for dis-
+HBM’s tokens per joule despite 1.4× higher energy per bit, and                        tributed LLM training and inference that decouples full-stack hard-
+LPDDR5X wins below that, where smaller memories run out of                            ware activity from component energy pricing. By resolving device
+capacity. TokenJoule finds this crossover for unbuilt GPU-memory                      kernel sequences, tiled compute and shared-memory staging, step-
+pairings by pricing each access while capacity reshapes the deploy-                   level L2 residency, and collective transfers without profiling, To-
+ment.                                                                                 kenJoule predicts component activity within 3.3–6.6% across GPU
+                                                                                      generations and step energy within 3.0–6.8% across single- and
+C. Power-Capped 3D-DRAM Chip Co-Design                                                multi-GPU regimes. Grounded in physical component costs with
+    3D-stacked DRAM promises high bandwidth at low energy per                         zero workload fitting, TokenJoule enables cross-regime co-design of
+bit [33], [39], yet faces acute thermal constraints and design complex-               parallel mappings, memory packaging, and power-capped 3D-DRAM
+ity [40]. Thermal coupling can degrade HBM performance in 2.5D                        accelerators. TokenJoule will be released as a freely available open-
+packages [41], and vertical stacking intensifies this limit. We use                   source tool upon acceptance.
+TokenJoule to showcase how architects can navigate these options, a
+co-design space missed by power-unaware floorplan models [3] and
+fitted single-regime predictors. Starting from an A100 die footprint
+(826 mm2 ), we stack 3D DRAM under a 250 W cap matching the
+400 W A100’s 2.5D interposer W/mm2 density (plus stricter 150 and
+200 W caps), evaluating both a 2×-faster, half-energy logic node
+and unscaled A100 compute across 8-GPU DeepSeek-V2-Lite [38]
+training and decode (Figure 11).
+                           R EFERENCES                                   [24] R. Schoonhoven et al., “Going green: Optimizing GPUs
+                                                                              for energy efficiency through model-steered auto-tuning,” in
+ [1] M. Isaev et al., “Calculon: a methodology and tool for high-level        IEEE/ACM PMBS, 2022, pp. 1–13.
+     co-design of systems and large language models,” in Proc. SC.       [25] NVIDIA Corporation, “NVIDIA A100 Tensor Core GPU:
+     ACM, 2023, pp. 71:1–71:14.                                               SXM4 and PCIe specifications,” Jun. 2021.
+ [2] N. Ardalani, S. Pal, and P. Gupta, “DeepFlow: A cross-stack         [26] W. Luo et al., “Dissecting the NVIDIA Hopper architec-
+     pathfinding framework for distributed AI systems,” ACM Trans.            ture through microbenchmarking and multiple level analysis,”
+     Des. Autom. Electron. Syst., vol. 29, no. 2, Feb. 2024.                  arXiv:2501.12084, 2025.
+ [3] H. Zhang et al., “LLMCompass: Enabling efficient hardware           [27] W. J. Dally, “GTC China 2020 keynote: Long reach signaling,”
+     design for large language model inference,” in ACM/IEEE ISCA,            NVIDIA GTC China, 2020.
+     2024, pp. 1080–1096.                                                [28] P. Vellaisamy et al., “TaxBreak: Unmasking the hidden costs
+ [4] J. Kundu et al., “Performance modeling and workload analysis             of LLM inference through overhead decomposition,” in IEEE
+     of distributed large language model training and inference,” in          ISPASS, 2026.
+     IEEE IISWC. IEEE, 2024, pp. 57–67.                                  [29] D. Narayanan et al., “Efficient large-scale language model
+ [5] G. Karfakis et al., “RAPID-LLM: Resilience-aware perfor-                 training on GPU clusters using Megatron-LM,” in Proc. SC,
+     mance analysis of infrastructure for distributed LLM training            2021, pp. 1–15.
+     and inference,” arXiv:2512.19606, 2026.                             [30] NVIDIA, NVML API Reference Guide, accessed October 6,
+ [6] K. Lee et al., “EnergAIzer: Fast and accurate GPU power                  2026.
+     estimation framework for AI workloads,” in IEEE ISPASS, 2026.       [31] NVIDIA Corporation, NVIDIA NeMo Framework 25.07 Pre-
+                                                                              Training Performance Summary, 2025.
+ [7] J. Leng et al., “GPUWattch: Enabling energy optimizations
+                                                                         [32] A. Liu et al., “DeepSeek-V3 technical report,”
+     in GPGPUs,” ACM SIGARCH Comput. Archit. News, vol. 41,
+                                                                              arXiv:2412.19437, 2024.
+     no. 3, pp. 487–498, 2013.
+                                                                         [33] M. O’Connor et al., “Fine-grained DRAM: Energy-efficient
+ [8] V. Kandiah et al., “AccelWattch: A power modeling framework
+                                                                              DRAM for extreme bandwidth systems,” in IEEE/ACM MICRO,
+     for modern GPUs,” in IEEE/ACM MICRO, 2021, p. 738–753.
+                                                                              2017, pp. 41–54.
+ [9] Y. N. Wu, J. S. Emer, and V. Sze, “Accelergy: An architecture-
+                                                                         [34] S.-Y. Cho et al., “A 16Gb 37Gb/s GDDR7 DRAM with PAM3-
+     level energy estimation methodology for accelerator designs,”
+                                                                              optimized TRX equalization and ZQ calibration,” in IEEE
+     in IEEE/ACM ICCAD, 2019.
+                                                                              ISSCC, 2024, pp. 242–244.
+[10] A. Parashar et al., “Timeloop: A systematic approach to DNN
+                                                                         [35] NVIDIA Corporation, NVIDIA Grace CPU Superchip Architec-
+     accelerator evaluation,” in IEEE ISPASS, 2019.
+                                                                              ture Whitepaper, 2023.
+[11] M. F. Argerich, J. Fürst, and M. Patiño-Martı́nez, “WattGPU:      [36] H. Park et al., “A 4.63pJ/b 112Gb/s DSP-based PAM-4
+     Predicting inference power and latency on unseen GPUs and                transceiver for a large-scale switch in 5nm FinFET,” in IEEE
+     LLMs,” IJCAI SustainAI Workshop, 2026.                                   ISSCC, 2023, pp. 112–114.
+[12] A. Dutt et al., “Fine-grained energy prediction for parallelized    [37] Credo Technology Group, OmniConnect Weaver Memory
+     LLM inference with PIE-P,” arXiv:2512.12801, 2025.                       Fanout Gearbox Product Brief, 2025.
+[13] H. P. Cavagna et al., “SweetSpot: An analytical model for           [38] A. Liu et al., “DeepSeek-V2: A strong, economical, and efficient
+     predicting energy efficiency of LLM inference,” in ACM/SPEC              mixture-of-experts language model,” arXiv:2405.04434, 2024.
+     ICPE, 2026.                                                         [39] F.-J. Bai et al., “A stacked embedded DRAM array for
+[14] N. Enskat and P. Wiesner, “Evaluating MFU as a proxy for GPU             LPDDR4/4X using hybrid bonding 3D integration with
+     power for energy-aware simulation of LLM training,” 2026,                34GB/s/1Gb 0.88pJ/b logic-to-memory interface,” in IEEE
+     mASCOTS 2026.                                                            IEDM, 2020, pp. 6.6.1–6.6.4.
+[15] Z. Song et al., “EnergyLens: Predictive energy-aware                [40] Y. Chen et al., “Breaking thermal bottleneck in 3D HBM-
+     exploration for multi-GPU LLM inference optimization,”                   on-GPU integration via system-technology co-optimization,” in
+     arXiv:2605.14249, 2026.                                                  IEEE IEDM, 2025.
+[16] O. Antepara et al., “Benchmark-driven models for energy anal-       [41] G. Karfakis et al., “Optimizing thermal performance in 2.5D
+     ysis and attribution of GPU-accelerated supercomputing,” in              systems using embedded isolators,” IEEE J. Emerg. Sel. Topics
+     Proc. SC, 2025, pp. 888–904.                                             Circuits Syst., vol. 15, no. 3, pp. 458–468, 2025.
+[17] T. Dao, “FlashAttention-2: Faster attention with better paral-
+     lelism and work partitioning,” in ICLR, 2024.
+[18] NVIDIA Corporation, NVIDIA Nsight Compute Documentation,
+     2024.
+[19] H. Touvron et al., “Llama 2: Open foundation and fine-tuned
+     chat models,” arXiv:2307.09288, 2023.
+[20] A. Grattafiori et al., “The Llama 3 herd of models,”
+     arXiv:2407.21783, 2024.
+[21] L. Ben Allal et al., “SmolLM2: When smol goes big – data-
+     centric training of a small language model,” arXiv:2502.02737,
+     2025.
+[22] A. Yang et al., “Qwen2.5 technical report,” arXiv:2412.15115,
+     2024.
+[23] ——, “Qwen3 technical report,” arXiv:2505.09388, 2025.
+

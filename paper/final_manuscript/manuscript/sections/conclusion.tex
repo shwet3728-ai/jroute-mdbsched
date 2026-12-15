@@ -1,0 +1,7 @@
+\section{Conclusion}
+
+This paper studied a practical problem in LLM serving: energy is wasted both by poor routing decisions and by poor data-placement decisions. We proposed two methods to address that problem. J-ROUTE chooses an inference action by minimizing expected end-to-end energy under a quality constraint, $P(C(x,a)=1\mid x)\ge \tau$. MDB-Sched chooses a schedule by minimizing expected high-cost bytes moved under TTFT and TBT limits.
+
+The evidence is mixed but clear. The simulations and proxy checks support the internal consistency of the formulations: 176,256 J-ROUTE combinations and 795 MDB-Sched reported case evaluations showed no constraint/math violations in the tested setup. The 10,000-question corpus cross-check produced 276,726 relevance matches out of 710,000 pairs, which confirms topic coverage but not answer correctness. The local inference runs gave useful negative results. In the 500-question Big Pickle run, J-ROUTE-proxy matched always-large and the heuristic cascade spent more proxy energy and latency without better accuracy.
+
+So the main result is not a claim of energy savings. The main result is a clear, testable formulation and an honest evidence baseline. The next step is hardware validation with measured power, measured bytes moved, real multi-model routing, calibrated quality estimates, and A/B tests under realistic serving load.
