@@ -1,0 +1,31 @@
+{
+  "generated_at_utc": "2026-12-08T04:41:33.906704Z",
+  "script": "paper/final/diagrams_source/generate_experiment_figures.py",
+  "notes": "All figures generated only from existing repository result files. No synthetic experimental data was invented.",
+  "figures": [
+    {
+      "figure": "fig16_jroute_v2_outcomes",
+      "source": "experiments/simulation/results/jroute_math_simulation_v2_summary.json",
+      "type": "bar chart",
+      "status": "simulation"
+    },
+    {
+      "figure": "fig17_mdbsched_savings_distribution",
+      "source": "experiments/simulation/results/mdbsched_math_simulation.csv",
+      "type": "histogram panels",
+      "status": "proxy simulation"
+    },
+    {
+      "figure": "fig18_real_inference_proxy_comparison",
+      "source": "experiments/real_inference/ollama/real_inference_summary.json; experiments/real_inference/bigpickle/real_inference_summary.json",
+      "type": "grouped bar panels",
+      "status": "real local inference proxy (one model per run, prompt-mode small/large)"
+    },
+    {
+      "figure": "fig19_mdbsched_sensitivity_v2",
+      "source": "experiments/simulation/results/mdbsched_sensitivity_v2.csv",
+      "type": "line chart",
+      "status": "proxy simulation"
+    }
+  ]
+}

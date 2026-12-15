@@ -1,0 +1,35 @@
+{
+  "total_questions": 10000,
+  "total_corpus_items": 71,
+  "total_pairs": 710000,
+  "matched_pairs": 276726,
+  "generated_at": "2026-12-06T11:38:08.183415",
+  "family_counts": {
+    "math_landauer": 715,
+    "math_joule": 715,
+    "math_j_per_correct": 715,
+    "jroute_constraint": 715,
+    "jroute_select": 714,
+    "cascade_energy": 714,
+    "kv_bytes": 714,
+    "deltaB": 714,
+    "bytes_energy": 714,
+    "slo_feasible": 714,
+    "prefix_reuse": 714,
+    "paper_match": 714,
+    "patent_match": 714,
+    "cross_compare": 714
+  },
+  "direction_counts": {
+    "gap1_routing_jroute": 2000,
+    "gap2_sched_mdb": 2000,
+    "measurement_validation": 2000,
+    "physics_math": 2000,
+    "cross_paper_patent": 2000
+  },
+  "per_question_output": "/Users/shwet/Device-A/research/energy-efficient-ai/experiments/corpus_crosscheck/results/questions_10k_crosschecked.jsonl",
+  "matrix_csv": "/Users/shwet/Device-A/research/energy-efficient-ai/experiments/corpus_crosscheck/results/questions_10k_crosscheck_matrix.csv",
+  "corpus_summary_csv": "/Users/shwet/Device-A/research/energy-efficient-ai/experiments/corpus_crosscheck/results/corpus_crosscheck_summary.csv",
+  "family_summary_csv": "/Users/shwet/Device-A/research/energy-efficient-ai/experiments/corpus_crosscheck/results/family_crosscheck_summary.csv",
+  "note": "For corpus-lookup questions (paper_match/patent_match/cross_compare), expected answers were resolved by scanning all corpus items. For other questions, crosscheck records topic-keyword relevance matches to all corpus items (not correctness of the paper)."
+}

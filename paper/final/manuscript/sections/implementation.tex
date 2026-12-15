@@ -1,0 +1,90 @@
+\section{Implementation and Experimental Methodology}
+
+\subsection{Experimental Environment}
+
+The available execution environment is a MacBook Air with Apple M3, 8 GB unified memory, macOS (arm64). This environment is suitable for Python simulations, small local model calls, and proxy logging. It is not suitable for final hardware-validated LLM serving energy claims because it has no NVIDIA CUDA/NVML/DCGM stack and no HBM byte counters. All physical-energy and bytes-moved instrumentation claims are therefore out of scope.
+
+The software environment used in project artifacts includes Python 3 scripts, local JSON/CSV/JSONL logs, and local model execution through Ollama (\texttt{qwen2.5-coder:3b}) and OpenCode (\texttt{opencode/big-pickle}). The Step 1 simulations use standard Python (\texttt{itertools}, \texttt{csv}, \texttt{json}). Figure generation for this manuscript uses Matplotlib. No external GPU server was used.
+
+\subsection{Implemented Artifacts}
+
+The implemented artifacts in the repository are:
+\begin{itemize}[leftmargin=*,nosep]
+    \item J-ROUTE v1 and v2 mathematical simulation scripts: \path{implementation/step1\_math\_simulation/run\_math\_simulation.py}, \path{run\_math\_simulation\_v2.py}.
+    \item MDB-Sched sensitivity scripts: \path{run\_mdbsched\_sensitivity.py}, \path{run\_mdbsched\_sensitivity\_v2.py}.
+    \item Question generator: \path{scripts/generate\_10k\_questions.py}.
+    \item Corpus cross-check script: \path{scripts/crosscheck\_questions\_corpus.py}.
+    \item Real local inference scripts: \path{scripts/\path{run\_real\_llm\_sample.py}} (Ollama) and \path{scripts/\path{run\_real\_llm\_sample\_bigpickle.py}} (Big Pickle).
+    \item Result summaries and logs under \path{experiments/simulation/results/} and \path{experiments/corpus_crosscheck/results/}.
+\end{itemize}
+The implementation is a prototype evidence pipeline, not a deployed serving system. The directories \path{implementation/step3\_jroute/} and \path{implementation/step4\_mdbsched/} are empty in the inspected repository state.
+
+\subsection{J-ROUTE Simulation Method}
+
+The J-ROUTE v1 simulation enumerates Cartesian-product parameter combinations over small/medium/large model correctness and energy proxies, thresholds $\tau$, threshold margin $t_\tau$, verification overhead, accept threshold, router overhead, and cascade permutations of length 2 and 3. It checks feasibility ($p\ge t_\tau$), computes expected proxy energy, and records fallback when no action is feasible. The v2 simulation broadens parameter regimes and uses a clearer cascade accept-gate semantic: escalate only when a stage is not accepted; if no acceptance occurs, the last stage output is used.
+
+The simulation validates constraint logic and accounting consistency. It does not validate real model correctness probabilities, real energy, or real cascade acceptance behavior.
+
+\subsection{MDB-Sched Simulation Method}
+
+The MDB-Sched grid simulation evaluates 768 cases from a Cartesian product over model size, prefix tokens, KV needed tokens, output tokens, SLO tightness, placement state, bytes-per-KV-token, HBM energy-per-byte coefficient, static power, and spill penalty bytes. Each case computes a bytes-moved proxy, a proxy energy value, and SLO feasibility; it selects the minimum-bytes feasible placement. The sensitivity v2 script evaluates 27 additional cases including slow low-bytes candidates to test whether min-bytes and min-energy diverge.
+
+\subsection{Question Corpus and Cross-Check}
+
+The question generator creates 10,000 deterministic questions across 5 directions and 14 families (Table~\ref{tab:question-families}). Each record contains a question, parameters, expected answer or corpus-lookup marker, validation type, and hash. Validation types are exact, numeric tolerance, and corpus lookup.
+
+\begin{table}[!htbp]
+\centering
+\caption{Generated question families (10,000 total).}
+\label{tab:question-families}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabularx}{\columnwidth}{|>{\raggedright\arraybackslash}X|>{\raggedleft\arraybackslash}p{0.7cm}|>{\raggedright\arraybackslash}p{1.9cm}|}
+\hline
+\textbf{Family} & \textbf{Count} & \textbf{Validation} \\
+\hline
+math\_\allowbreak landauer & 715 & numeric tol. \\
+math\_joule & 715 & exact \\
+math\_\allowbreak j\_\allowbreak per\_\allowbreak correct & 715 & numeric tol. \\
+jroute\_\allowbreak constraint & 715 & exact yes/no \\
+jroute\_\allowbreak select & 714 & exact action \\
+cascade\_\allowbreak energy & 714 & numeric tol. \\
+kv\_\allowbreak bytes & 714 & exact \\
+deltaB & 714 & exact \\
+bytes\_\allowbreak energy & 714 & numeric tol. \\
+slo\_\allowbreak feasible & 714 & exact yes/no \\
+prefix\_\allowbreak reuse & 714 & numeric tol. \\
+paper\_\allowbreak match & 714 & corpus lookup \\
+patent\_\allowbreak match & 714 & corpus lookup \\
+cross\_\allowbreak compare & 714 & corpus lookup \\
+\hline
+\end{tabularx}
+\end{table}
+
+The cross-check script scans 71 corpus items (52 papers, 19 patents) with extracted text. For paper/patent/cross-compare questions, it resolves expected matches by concept-keyword presence. For other families, it records topic-keyword relevance matches (a row counts as matched when at least two topic keywords are present). The summary reports 710,000 total question--corpus pairs and 276,726 matched pairs. This is a relevance coverage measurement, not answer correctness.
+
+\subsection{Real Local Inference Protocol}
+
+Two local inference samples were run.
+
+\textbf{Ollama sample.} Model \texttt{qwen2.5-coder:3b} via Ollama. Script: \path{run\_real\_llm\_sample.py}. Sample size: 20 questions. Two real calls per question (small prompt mode and large prompt mode) = 40 calls. The script logs wall-clock latency, prompt/response word-count proxies as token proxies, proxy energy, and routing/scheduling proxy decisions.
+
+\textbf{Big Pickle sample.} Model \texttt{opencode/big-pickle} via opencode run --model opencode/big-pickle. Script: \path{run\_real\_llm\_sample\_bigpickle.py}. Sample size: 500 questions. Two real calls per question = 1,000 calls. The script parses ANSI output, validates answers for exact/numeric questions, and logs the same proxy metrics.
+
+For both runs, \texttt{always\_small} and \texttt{always\_large} are prompt-mode proxies, not different models. \texttt{heuristic\_cascade} uses small first and escalates to large when small is not validated as correct. \texttt{jroute\_proxy} uses fixed predicted probabilities ($p_{\mathrm{small}}=0.65$, $p_{\mathrm{large}}=0.85$, $\tau=0.7$) and selects the feasible minimum-energy candidate by proxy estimate.
+
+\subsection{Metrics and Proxy Energy}
+
+The primary latency metric is wall-clock seconds measured by Python timers around the model call. The primary correctness metric in real runs is \texttt{accuracy\_on\_known}, defined as correct validations divided by rows with non-null validation outcomes. Unknown/corpus-lookup rows are excluded from the denominator.
+
+Proxy energy is computed as
+\begin{equation}
+E\_{\mathrm{proxy}} = 8.0\cdot t\_{\mathrm{latency}} + 0.005\cdot n\_{\mathrm{in}} + 0.02\cdot n\_{\mathrm{out}},
+\label{eq:eproxy-method}
+\end{equation}
+where $n_{\mathrm{in}}$ and $n_{\mathrm{out}}$ are whitespace-split token proxies. This is not calibrated to device power and not equivalent to joules measured by NVML/DCGM/RAPL. The scripts and summaries explicitly label it as proxy.
+
+\subsection{Reproducibility and Missing Configurations}
+
+Reproducible artifacts include scripts, JSON summaries, JSONL logs, and generated question/cross-check files. Missing or unavailable configurations are reported as unavailable: no CUDA device, no NVML/DCGM power logs, no HBM counters, no real multi-model endpoints, no trained $p_{\mathrm{cal}}$ calibration file, and no production trace. Because of these gaps, results support formulation/proxy consistency analysis, not physical energy-performance claims.
