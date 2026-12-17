@@ -66,6 +66,9 @@
 
 *Comparison note: paper-reported numbers are from different setups/models/workloads; our current E_proxy_j is not comparable to physical joules.*
 
+## Missing experiments / setup needed (future record)
+- `verification_report/REQUIRED_SETUP_AND_TOOLS.md`: what was not performed due to missing tools/resources, and full required setup/tools/process checklist.
+
 ## Live target tracker (update every setup)
 - MD: `paper/final/verification_report/TARGET_PROGRESS_TRACKER.md`
 - PDF: `paper/final/verification_report/TARGET_PROGRESS_TRACKER.pdf`

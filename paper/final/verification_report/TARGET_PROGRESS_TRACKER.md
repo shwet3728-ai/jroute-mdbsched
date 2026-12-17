@@ -21,6 +21,8 @@
 
 ---
 
+- Future setup/missing-tools record: `paper/final/verification_report/REQUIRED_SETUP_AND_TOOLS.md`
+
 ## How to update this tracker (when target is crossed)
 
 1. After every run/setup, update the row's **Current Reached (ours)** with the measured value + run ID/date.
